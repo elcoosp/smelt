@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-description = "Content-addressed store for SMELT-CORE: two-slot commit, segments, chunks, GC."
+description = "Content-addressed store for SMELT-CORE: two-slot commit, segments, chunks, GC, du, remote CAS."
 
 [dependencies]
 blake3.workspace = true
@@ -17,6 +17,10 @@ workspace = true
 
 [[bench]]
 name = "store"
+harness = false
+
+[[bench]]
+name = "du"
 harness = false
 
 [[bench]]
@@ -53,4 +57,8 @@ harness = false
 
 [[bench]]
 name = "test_selection"
+harness = false
+
+[[bench]]
+name = "remote"
 harness = false
