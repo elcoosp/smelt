@@ -17,11 +17,13 @@ mod error;
 mod filemap;
 mod format;
 mod index;
+mod ingot;
 mod memory;
 mod model;
 mod restore;
 mod segment;
 mod sim;
+mod watch;
 mod why;
 
 pub use chunk::{CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, Chunk, cut};
@@ -36,10 +38,12 @@ pub use format::{
     SegFooter, SegHeader, Tag, exec_bit,
 };
 pub use index::lookup;
+pub use ingot::{Ingot, IngotBuilder, IngotHeader, Reloc, RelocKind, aarch64, x86_64};
 pub use memory::MemoryStore;
 pub use model::ReferenceModel;
 pub use restore::{Method, restore_record};
 pub use sim::{Report, Violation, drive, planted_slot_crc, slot_crc_schedule};
+pub use watch::{Certificate, Watcher, no_op};
 pub use why::{Group, GroupDiff, ReadList, Why, WhyReport, explain};
 
 /// Bytes reserved for the head before the first segment.
