@@ -30,3 +30,11 @@ harness = false
 [[bench]]
 name = "content_key"
 harness = false
+
+[[bench]]
+name = "ingot"
+harness = false
+
+[[bench]]
+name = "watch"
+harness = false
