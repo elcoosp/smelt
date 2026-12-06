@@ -24,6 +24,14 @@ name = "chunk"
 harness = false
 
 [[bench]]
+name = "image"
+harness = false
+
+[[bench]]
+name = "gc"
+harness = false
+
+[[bench]]
 name = "why"
 harness = false
 
