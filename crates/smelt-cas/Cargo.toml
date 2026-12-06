@@ -22,3 +22,11 @@ harness = false
 [[bench]]
 name = "chunk"
 harness = false
+
+[[bench]]
+name = "why"
+harness = false
+
+[[bench]]
+name = "content_key"
+harness = false
