@@ -1,12 +1,6 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/smelt-cas",
-    "crates/smelt-image",
-    "crates/smelt-codegen",
-    "crates/smelt-driver",
-    "crates/smelt",
-]
+members = ["crates/smelt-cas"]
 
 [workspace.package]
 version = "1.0.0"
@@ -18,12 +12,7 @@ rust-version = "1.88"
 [workspace.dependencies]
 blake3 = "1.8"
 bytemuck = { version = "1.24", features = ["derive"] }
-ed25519-dalek = { version = "2.2", default-features = false, features = ["alloc", "std"] }
 libc = "0.2"
-smelt-cas = { path = "crates/smelt-cas" }
-smelt-codegen = { path = "crates/smelt-codegen" }
-smelt-driver = { path = "crates/smelt-driver" }
-smelt-image = { path = "crates/smelt-image" }
 
 [workspace.lints.rust]
 missing_docs = "deny"
