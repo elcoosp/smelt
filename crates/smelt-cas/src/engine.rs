@@ -94,6 +94,11 @@ pub trait Store {
     /// segment cannot be built, and the mapping errors otherwise.
     fn collect(&mut self, keep: &std::collections::BTreeSet<Key>) -> Result<usize, Error>;
     /// Number of records in the committed generation.
+    ///
+    /// This probe is unchecked: a store with no verifying generation reports
+    /// zero, indistinguishable from empty. Checked reads go through
+    /// [`Store::get`] and [`Store::contains`], which return the torn-store
+    /// error instead.
     fn len(&self) -> usize;
     /// Whether no record is committed.
     fn is_empty(&self) -> bool {
