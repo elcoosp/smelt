@@ -109,6 +109,17 @@ impl ReadList {
         }
     }
 
+    /// Record every key of `keys` under `group` in one sort — the bulk path
+    /// for an index-of-keys record that keeps tens of thousands of digests,
+    /// where a sorted [`push`](Self::push) per key would be quadratic.
+    /// Duplicates are folded.
+    pub fn push_all(&mut self, group: Group, keys: &[Key]) {
+        let bucket = &mut self.groups[group.index()];
+        bucket.extend_from_slice(keys);
+        bucket.sort_unstable();
+        bucket.dedup();
+    }
+
     /// The digests recorded under `group`, in increasing key order.
     #[must_use]
     pub fn group(&self, group: Group) -> &[Key] {
@@ -364,6 +375,19 @@ mod tests {
         assert_eq!(list.group(Group::Source), [k(2), k(5)]);
         assert_eq!(list.group(Group::Env), [k(9)]);
         assert_eq!(list.len(), 3);
+    }
+
+    #[test]
+    fn push_all_builds_the_same_sorted_set_as_push() {
+        // The bulk path must produce the identical (deterministic) record.
+        let mut bulk = ReadList::new();
+        bulk.push_all(Group::Source, &[k(9), k(1), k(9), k(1)]);
+        let mut per_key = ReadList::new();
+        for key in [k(9), k(1), k(9), k(1)] {
+            per_key.push(Group::Source, key);
+        }
+        assert_eq!(bulk.group(Group::Source), per_key.group(Group::Source));
+        assert_eq!(bulk.key(), per_key.key());
     }
 
     #[test]
