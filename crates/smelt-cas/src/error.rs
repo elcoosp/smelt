@@ -57,7 +57,9 @@ impl fmt::Display for Error {
             Self::Full => formatter.write_str("CAS mapping is full"),
             Self::Machine => formatter.write_str("remote publish contains a machine path"),
             Self::Signature => formatter.write_str("signed CAS statement failed verification"),
-            Self::Recompute => formatter.write_str("sampled recompute disagreed with the statement"),
+            Self::Recompute => {
+                formatter.write_str("sampled recompute disagreed with the statement")
+            }
             Self::Io(message) => formatter.write_str(message),
             Self::Layout => formatter.write_str("CAS record layout is not valid"),
             Self::NotFound => formatter.write_str("CAS key is not committed"),
