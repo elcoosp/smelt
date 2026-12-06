@@ -16,6 +16,8 @@ mod engine;
 mod error;
 mod filemap;
 mod format;
+mod gc;
+mod image;
 mod index;
 mod ingot;
 mod memory;
@@ -38,6 +40,15 @@ pub use filemap::FileStore;
 pub use format::{
     ARENA_OFF, EXEC_BIT, FORMAT_VERSION, HEAD_BYTES, IndexEntry, Key, NAMESPACE, SLOT_LEN,
     SegFooter, SegHeader, Tag, exec_bit,
+};
+pub use gc::{
+    CollectOp, Collection, GC_BASE_BYTES, GC_FANOUT, GC_TIERS, GcPolicy, Retired, Roots, collect,
+    drive_collect, gc_schedule, planted_root_omission, reachable, reap, tiered_merge,
+    watermark_collecting,
+};
+pub use image::{
+    Binding, EntryHandle, GOT_ENTRY_BYTES, Image, ImageLayout, ImageOp, ImagePlan, TEXT_BASE,
+    drive_image, hot_patch_schedule, planted_publish_reorder,
 };
 pub use index::lookup;
 pub use ingot::{Ingot, IngotBuilder, IngotHeader, Reloc, RelocKind, aarch64, x86_64};
