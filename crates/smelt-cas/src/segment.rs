@@ -9,8 +9,8 @@ use bytemuck::bytes_of;
 use crate::crc::{crc32c, crc32c_parts};
 use crate::error::Error;
 use crate::format::{
-    FORMAT_VERSION, IndexEntry, Key, NAMESPACE, SegFooter, SegHeader, Tag, align_up, pack_place,
-    read_u32, read_u64,
+    FORMAT_VERSION, IndexEntry, Key, NAMESPACE, SegHeader, Tag, align_up, pack_place, read_u32,
+    read_u64,
 };
 
 /// One record queued into [`build`].
@@ -35,10 +35,6 @@ pub struct Built {
 
 /// A verified view of a segment inside a larger mapping.
 pub struct Parsed<'a> {
-    /// Absolute offset of the segment in the mapping. Zero for a standalone buffer.
-    pub offset: usize,
-    /// Header.
-    pub header: SegHeader,
     /// Sorted index.
     pub index: &'a [IndexEntry],
     /// Footer digest.
@@ -62,10 +58,15 @@ pub fn build(records: &[Record<'_>]) -> Result<Built, Error> {
     let mut cursor = size_of::<SegHeader>();
     for record in records {
         cursor = align_up(cursor, 16)?;
-        cursor = cursor.checked_add(record.bytes.len()).ok_or(Error::Overflow)?;
+        cursor = cursor
+            .checked_add(record.bytes.len())
+            .ok_or(Error::Overflow)?;
     }
     let index_off = align_up(cursor, 8)?;
-    let index_bytes = records.len().checked_mul(size_of::<IndexEntry>()).ok_or(Error::Overflow)?;
+    let index_bytes = records
+        .len()
+        .checked_mul(size_of::<IndexEntry>())
+        .ok_or(Error::Overflow)?;
     let footer_off = index_off.checked_add(index_bytes).ok_or(Error::Overflow)?;
     let digest_at = footer_off.checked_add(16).ok_or(Error::Overflow)?;
     let total = align_up(digest_at.checked_add(32).ok_or(Error::Overflow)?, 16)?;
@@ -76,8 +77,14 @@ pub fn build(records: &[Record<'_>]) -> Result<Built, Error> {
     for record in records {
         cursor = align_up(cursor, 16)?;
         let end = cursor + record.bytes.len();
-        bytes.get_mut(cursor..end).ok_or(Error::Truncated)?.copy_from_slice(record.bytes);
-        let place = pack_place(u64::try_from(cursor).map_err(|_| Error::Overflow)?, record.tag)?;
+        bytes
+            .get_mut(cursor..end)
+            .ok_or(Error::Truncated)?
+            .copy_from_slice(record.bytes);
+        let place = pack_place(
+            u64::try_from(cursor).map_err(|_| Error::Overflow)?,
+            record.tag,
+        )?;
         let len = u32::try_from(record.bytes.len()).map_err(|_| Error::Overflow)?;
         index.push(IndexEntry {
             key: *record.key.as_bytes(),
@@ -88,8 +95,12 @@ pub fn build(records: &[Record<'_>]) -> Result<Built, Error> {
         cursor = end;
     }
 
-    let lowest = records.first().map(|record| *record.key.as_bytes()).unwrap_or([0_u8; 32]);
-    let highest = records.last().map(|record| *record.key.as_bytes()).unwrap_or([0_u8; 32]);
+    let lowest = records
+        .first()
+        .map_or([0_u8; 32], |record| *record.key.as_bytes());
+    let highest = records
+        .last()
+        .map_or([0_u8; 32], |record| *record.key.as_bytes());
     let header = SegHeader {
         magic: *b"SMCS",
         format: FORMAT_VERSION,
@@ -101,25 +112,38 @@ pub fn build(records: &[Record<'_>]) -> Result<Built, Error> {
         highest_key: highest,
         reserved: [0_u8; 32],
     };
-    bytes.get_mut(..size_of::<SegHeader>()).ok_or(Error::Truncated)?.copy_from_slice(bytes_of(&header));
+    bytes
+        .get_mut(..size_of::<SegHeader>())
+        .ok_or(Error::Truncated)?
+        .copy_from_slice(bytes_of(&header));
     let index_end = index_off + index_bytes;
-    let index_dst = bytes.get_mut(index_off..index_end).ok_or(Error::Truncated)?;
+    let index_dst = bytes
+        .get_mut(index_off..index_end)
+        .ok_or(Error::Truncated)?;
     index_dst.copy_from_slice(bytemuck::cast_slice(&index));
 
     let footer_len_at = footer_off;
-    bytes.get_mut(footer_len_at..footer_len_at + 4).ok_or(Error::Truncated)?.copy_from_slice(b"SMSE");
+    bytes
+        .get_mut(footer_len_at..footer_len_at + 4)
+        .ok_or(Error::Truncated)?
+        .copy_from_slice(b"SMSE");
     bytes
         .get_mut(footer_off + 4..footer_off + 8)
         .ok_or(Error::Truncated)?
         .copy_from_slice(&count.to_le_bytes());
-    let index_off_bytes = u64::try_from(index_off).map_err(|_| Error::Overflow)?.to_le_bytes();
+    let index_off_bytes = u64::try_from(index_off)
+        .map_err(|_| Error::Overflow)?
+        .to_le_bytes();
     bytes
         .get_mut(footer_off + 8..footer_off + 16)
         .ok_or(Error::Truncated)?
         .copy_from_slice(&index_off_bytes);
 
     let digest = *blake3::hash(bytes.get(..digest_at).ok_or(Error::Truncated)?).as_bytes();
-    bytes.get_mut(digest_at..digest_at + 32).ok_or(Error::Truncated)?.copy_from_slice(&digest);
+    bytes
+        .get_mut(digest_at..digest_at + 32)
+        .ok_or(Error::Truncated)?
+        .copy_from_slice(&digest);
     let crc = crc32c(&bytes);
     Ok(Built { bytes, digest, crc })
 }
@@ -147,18 +171,26 @@ pub fn validated_len(mapping: &[u8], offset: usize) -> Result<usize, Error> {
 /// Returns [`Error::Truncated`], [`Error::BadMagic`], [`Error::Integrity`],
 /// or [`Error::Align`].
 pub fn parse(mapping: &[u8], offset: usize) -> Result<Parsed<'_>, Error> {
-    let header_bytes = mapping.get(offset..offset + size_of::<SegHeader>()).ok_or(Error::Truncated)?;
-    let header: SegHeader = bytemuck::try_pod_read_unaligned(header_bytes).map_err(|_| Error::Align)?;
-    if &header.magic != b"SMCS" || header.format != FORMAT_VERSION || header.namespace != NAMESPACE {
+    let header_bytes = mapping
+        .get(offset..offset + size_of::<SegHeader>())
+        .ok_or(Error::Truncated)?;
+    let header: SegHeader =
+        bytemuck::try_pod_read_unaligned(header_bytes).map_err(|_| Error::Align)?;
+    if &header.magic != b"SMCS" || header.format != FORMAT_VERSION || header.namespace != NAMESPACE
+    {
         return Err(Error::BadMagic);
     }
     let index_off = usize::try_from(header.index_off).map_err(|_| Error::Overflow)?;
     let count = usize::try_from(header.count).map_err(|_| Error::Overflow)?;
-    let index_bytes = count.checked_mul(size_of::<IndexEntry>()).ok_or(Error::Overflow)?;
+    let index_bytes = count
+        .checked_mul(size_of::<IndexEntry>())
+        .ok_or(Error::Overflow)?;
     let footer_off = index_off.checked_add(index_bytes).ok_or(Error::Overflow)?;
     let digest_at = footer_off.checked_add(16).ok_or(Error::Overflow)?;
     let total = align_up(digest_at.checked_add(32).ok_or(Error::Overflow)?, 16)?;
-    let bytes = mapping.get(offset..offset + total).ok_or(Error::Truncated)?;
+    let bytes = mapping
+        .get(offset..offset + total)
+        .ok_or(Error::Truncated)?;
     if &bytes[footer_off..footer_off + 4] != b"SMSE" {
         return Err(Error::BadMagic);
     }
@@ -169,22 +201,26 @@ pub fn parse(mapping: &[u8], offset: usize) -> Result<Parsed<'_>, Error> {
         return Err(Error::Integrity);
     }
     let digest = *blake3::hash(&bytes[..digest_at]).as_bytes();
-    if bytes.get(digest_at..digest_at + 32).ok_or(Error::Truncated)? != digest {
+    if bytes
+        .get(digest_at..digest_at + 32)
+        .ok_or(Error::Truncated)?
+        != digest
+    {
         return Err(Error::Integrity);
     }
-    let index_raw = bytes.get(index_off..index_off + index_bytes).ok_or(Error::Truncated)?;
+    let index_raw = bytes
+        .get(index_off..index_off + index_bytes)
+        .ok_or(Error::Truncated)?;
     let index: &[IndexEntry] = bytemuck::try_cast_slice(index_raw).map_err(|_| Error::Align)?;
     if !index_sorted(index) {
         return Err(Error::Integrity);
     }
-    if count > 0 {
-        if index[0].key != header.lowest_key || index[count - 1].key != header.highest_key {
-            return Err(Error::Integrity);
-        }
+    if count > 0
+        && (index[0].key != header.lowest_key || index[count - 1].key != header.highest_key)
+    {
+        return Err(Error::Integrity);
     }
     Ok(Parsed {
-        offset,
-        header,
         index,
         digest,
         bytes,
