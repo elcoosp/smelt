@@ -9,6 +9,7 @@
 #![deny(clippy::pedantic)]
 
 mod chunk;
+mod content_key;
 mod crc;
 mod du;
 mod engine;
@@ -21,8 +22,10 @@ mod model;
 mod restore;
 mod segment;
 mod sim;
+mod why;
 
 pub use chunk::{CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, Chunk, cut};
+pub use content_key::{COMPILE_KEY_LABEL, CompileId, Panic, Producer, Target, Tier, compile_key};
 pub use crc::crc32c;
 pub use du::{Usage, usage};
 pub use engine::Store;
@@ -37,6 +40,7 @@ pub use memory::MemoryStore;
 pub use model::ReferenceModel;
 pub use restore::{Method, restore_record};
 pub use sim::{Report, Violation, drive, planted_slot_crc, slot_crc_schedule};
+pub use why::{Group, GroupDiff, ReadList, Why, WhyReport, explain};
 
 /// Bytes reserved for the head before the first segment.
 #[must_use]
