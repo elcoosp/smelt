@@ -10,8 +10,15 @@ description = "Content-addressed store for SMELT-CORE: two-slot commit, segments
 [dependencies]
 blake3.workspace = true
 bytemuck.workspace = true
-ed25519-dalek.workspace = true
 libc.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "store"
+harness = false
+
+[[bench]]
+name = "chunk"
+harness = false
