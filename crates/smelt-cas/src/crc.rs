@@ -3,14 +3,16 @@
 //! Slice-by-8 over eight precomputed tables. [`Hasher`] streams several slices
 //! without allocating a concatenation, which is the hot path for index checks.
 
+use std::sync::LazyLock;
+
 /// Reflected Castagnoli polynomial.
 const POLY: u32 = 0x82F6_3B78;
 
-const fn byte_index(index: u8) -> usize {
+fn byte_index(index: u8) -> usize {
     usize::from(index)
 }
 
-const fn tables() -> [[u32; 256]; 8] {
+fn tables() -> [[u32; 256]; 8] {
     let mut out = [[0_u32; 256]; 8];
     let mut index = 0_u8;
     loop {
@@ -47,7 +49,7 @@ const fn tables() -> [[u32; 256]; 8] {
     out
 }
 
-static TABLES: [[u32; 256]; 8] = tables();
+static TABLES: LazyLock<[[u32; 256]; 8]> = LazyLock::new(tables);
 
 fn lane(mixed: u64, shift: u32) -> usize {
     let masked = (mixed >> shift) & 0xFF;
@@ -107,9 +109,11 @@ impl Hasher {
     /// Finishes and returns the checksum. The hasher is left in the initial state.
     #[must_use]
     pub fn finish(&mut self) -> u32 {
-        if self.filled > 0 {
-            for byte in &self.pending[..self.filled] {
-                self.consume_byte(*byte);
+        let filled = self.filled;
+        if filled > 0 {
+            let pending = self.pending;
+            for &byte in pending.iter().take(filled) {
+                self.consume_byte(byte);
             }
             self.filled = 0;
         }
