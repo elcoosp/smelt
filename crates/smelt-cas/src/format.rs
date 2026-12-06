@@ -350,7 +350,10 @@ pub(crate) fn read_u32(bytes: &[u8]) -> Result<u32, Error> {
 pub(crate) fn align_up(value: usize, align: usize) -> Result<usize, Error> {
     debug_assert!(align.is_power_of_two());
     let mask = align - 1;
-    value.checked_add(mask).map(|sum| sum & !mask).ok_or(Error::Overflow)
+    value
+        .checked_add(mask)
+        .map(|sum| sum & !mask)
+        .ok_or(Error::Overflow)
 }
 
 #[cfg(test)]
