@@ -127,6 +127,11 @@ pub enum Tag {
     Rlib = 10,
     /// A native object keyed by compiler, flags, and source.
     NativeObject = 11,
+    /// A code→tests reverse index (`smelt test` postings). Maps each
+    /// [`crate::CodeId`] the test suite entered to the test keys that entered
+    /// it; [`crate::select`] returns the tests whose entered set intersects a
+    /// changed set. One root keeps every recorded test key.
+    Postings = 12,
 }
 
 impl Tag {
@@ -145,6 +150,7 @@ impl Tag {
             Self::ReadList => 9,
             Self::Rlib => 10,
             Self::NativeObject => 11,
+            Self::Postings => 12,
         }
     }
 
@@ -171,6 +177,7 @@ impl Tag {
             9 => Self::ReadList,
             10 => Self::Rlib,
             11 => Self::NativeObject,
+            12 => Self::Postings,
             _ => return None,
         };
         Some((tag, executable))
