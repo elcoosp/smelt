@@ -1,0 +1,305 @@
+//! Store engine: the two-slot flip commit, seal, lookup, and compaction that
+//! every backing buffer shares.
+//!
+//! The head is two 64-byte slots a sector apart. A commit appends a new
+//! immutable segment built from the live record set, then flips the inactive
+//! slot to point at it. The newest slot whose segment verifies is the
+//! committed generation; an older slot is served only when a newer one is
+//! torn. `verify = false` skips the slot [`Slot::decode`] CRC — the planted-bug
+//! lever the durability oracle pulls to prove the check is load-bearing.
+
+use std::collections::BTreeMap;
+
+use crate::crc::crc32c;
+use crate::error::Error;
+use crate::format::{ARENA_OFF, Key, SLOT_LEN, SLOT0_OFF, SLOT1_OFF, Slot, Tag};
+use crate::index::lookup;
+use crate::segment::{self, Record};
+
+/// First eight bytes of a segment digest, packed as the slot's `seg_id`.
+fn digest_id(digest: &[u8; 32]) -> u64 {
+    let mut buf = [0_u8; 8];
+    buf.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(buf)
+}
+
+/// Byte offset of the slot for `generation`: slot 0 at the head start, slot 1
+/// a sector later. The commit flips the inactive slot (`generation % 2`).
+fn slot_offset(generation: u64) -> usize {
+    if generation.is_multiple_of(2) {
+        0
+    } else {
+        SLOT1_OFF
+    }
+}
+
+/// The content-addressed store contract: a map from [`Key`] to bytes.
+///
+/// A value is served only when its head slot, tip segment, and record
+/// checksums all agree. Anything torn is an [`Error`], never a silent byte.
+pub trait Store {
+    /// Last committed generation. Zero before the first commit.
+    fn generation(&self) -> u64;
+    /// Stage a record under `key`. It is invisible to [`Store::get`] until
+    /// [`Store::commit`] flips it into a segment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::WrongBytes`] when a content-addressed tag is given a
+    /// key that is not the BLAKE3 of `bytes`.
+    fn insert(&mut self, key: Key, tag: u16, bytes: &[u8]) -> Result<(), Error>;
+    /// Append a cumulative segment from the live set and flip the head slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sealed`] after [`Store::seal`].
+    fn commit(&mut self) -> Result<u64, Error>;
+    /// Freeze the store so no further commit can land.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sealed`] if already sealed.
+    fn seal(&mut self) -> Result<(), Error>;
+    /// Whether `key` is part of the committed generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Torn`] when no committed generation verifies.
+    fn contains(&self, key: &Key) -> Result<bool, Error>;
+    /// Committed `(tag, bytes)` for `key`, or `None` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Torn`] when no committed generation verifies, and
+    /// [`Error::Integrity`] when the tip segment or the record checksum fails.
+    fn get(&self, key: &Key) -> Result<Option<(u16, Vec<u8>)>, Error>;
+    /// Drop historical segments, keeping only the live tip. Returns the bytes
+    /// reclaimed from the mapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Torn`] when no committed generation verifies.
+    fn compact(&mut self) -> Result<usize, Error>;
+    /// Number of records in the committed generation.
+    fn len(&self) -> usize;
+    /// Whether no record is committed.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// In-RAM store state shared by every backing buffer.
+#[derive(Debug)]
+pub(crate) struct Engine {
+    /// The head plus the segment arena.
+    pub arena: Vec<u8>,
+    /// Cumulative live record set, keyed for sorted segment builds.
+    pub live: BTreeMap<Key, (u16, Vec<u8>)>,
+    /// Last committed generation. Zero before the first commit.
+    pub generation: u64,
+    pub sealed: bool,
+    /// `false` skips the slot CRC — the planted-bug control.
+    pub verify: bool,
+}
+
+impl Engine {
+    /// A fresh empty store with the head zeroed.
+    pub(crate) fn new(verify: bool) -> Self {
+        Self {
+            arena: vec![0; ARENA_OFF],
+            live: BTreeMap::new(),
+            generation: 0,
+            sealed: false,
+            verify,
+        }
+    }
+
+    /// Reopen a store from its serialized mapping. The tip segment repopulates
+    /// the live set; a head with no verifying slot reopens empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Torn`] when a slot decodes but no segment matches it.
+    pub(crate) fn from_bytes(mut arena: Vec<u8>, verify: bool) -> Result<Self, Error> {
+        if arena.len() < ARENA_OFF {
+            arena.resize(ARENA_OFF, 0);
+        }
+        let mut engine = Self {
+            arena,
+            live: BTreeMap::new(),
+            generation: 0,
+            sealed: false,
+            verify,
+        };
+        if let Some((off, slot)) = engine.committed_tip()? {
+            engine.generation = slot.generation;
+            let parsed = segment::parse(&engine.arena, off)?;
+            for entry in parsed.index {
+                let (tag, bytes) = segment::payload(parsed.bytes, entry)?;
+                engine
+                    .live
+                    .insert(Key::from_bytes(entry.key), (tag, bytes.to_vec()));
+            }
+        }
+        Ok(engine)
+    }
+
+    /// The serialized mapping. Re-feeding it to [`Engine::from_bytes`] is
+    /// byte-identical to the store that produced it.
+    pub(crate) fn into_arena(self) -> Vec<u8> {
+        self.arena
+    }
+
+    pub(crate) fn insert(&mut self, key: Key, tag: u16, bytes: &[u8]) -> Result<(), Error> {
+        let Some((kind, _)) = Tag::unpack(tag) else {
+            return Err(Error::Integrity);
+        };
+        if kind.content_addressed() && Key::of(bytes) != key {
+            return Err(Error::WrongBytes);
+        }
+        self.live.insert(key, (tag, bytes.to_vec()));
+        Ok(())
+    }
+
+    pub(crate) fn commit(&mut self) -> Result<u64, Error> {
+        if self.sealed {
+            return Err(Error::Sealed);
+        }
+        let records: Vec<Record<'_>> = self
+            .live
+            .iter()
+            .map(|(key, (tag, bytes))| Record {
+                key: *key,
+                tag: *tag,
+                bytes: bytes.as_slice(),
+            })
+            .collect();
+        let built = segment::build(&records)?;
+        self.arena.extend_from_slice(&built.bytes);
+        let new_gen = self.generation.checked_add(1).ok_or(Error::Overflow)?;
+        let slot = Slot {
+            generation: new_gen,
+            seg_id: digest_id(&built.digest),
+            seg_len: u64::try_from(built.bytes.len()).map_err(|_| Error::Overflow)?,
+            seg_crc: built.crc,
+        };
+        let slot_off = slot_offset(new_gen);
+        let encoded = slot.encode();
+        self.arena[slot_off..slot_off + encoded.len()].copy_from_slice(&encoded);
+        self.generation = new_gen;
+        Ok(new_gen)
+    }
+
+    pub(crate) fn seal(&mut self) -> Result<(), Error> {
+        if self.sealed {
+            return Err(Error::Sealed);
+        }
+        self.sealed = true;
+        Ok(())
+    }
+
+    /// Corrupt the active slot's CRC byte, leaving `seg_id` intact. The
+    /// reference model must roll back: this is the planted-bug lever.
+    pub(crate) fn tear_active_slot_crc(&mut self) {
+        if self.generation == 0 {
+            return;
+        }
+        let slot_off = slot_offset(self.generation);
+        let crc_byte = slot_off + 60;
+        if crc_byte < self.arena.len() {
+            self.arena[crc_byte] ^= 0xFF;
+        }
+    }
+
+    pub(crate) fn contains(&self, key: &Key) -> Result<bool, Error> {
+        Ok(self
+            .tip()?
+            .is_some_and(|parsed| lookup(parsed.index, key).is_some()))
+    }
+
+    pub(crate) fn get(&self, key: &Key) -> Result<Option<(u16, Vec<u8>)>, Error> {
+        let Some(parsed) = self.tip()? else {
+            return Ok(None);
+        };
+        let Some(idx) = lookup(parsed.index, key) else {
+            return Ok(None);
+        };
+        let (tag, bytes) = segment::payload(parsed.bytes, &parsed.index[idx])?;
+        Ok(Some((tag, bytes.to_vec())))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self.tip() {
+            Ok(Some(parsed)) => parsed.index.len(),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn compact(&mut self) -> Result<usize, Error> {
+        let Some(parsed) = self.tip()? else {
+            return Ok(0);
+        };
+        let mut compacted = vec![0_u8; ARENA_OFF + parsed.bytes.len()];
+        compacted[ARENA_OFF..ARENA_OFF + parsed.bytes.len()].copy_from_slice(parsed.bytes);
+        let slot_off = slot_offset(self.generation);
+        let active = self
+            .arena
+            .get(slot_off..slot_off + SLOT_LEN)
+            .ok_or(Error::Truncated)?;
+        compacted[slot_off..slot_off + SLOT_LEN].copy_from_slice(active);
+        let reclaimed = self.arena.len().saturating_sub(compacted.len());
+        self.arena = compacted;
+        Ok(reclaimed)
+    }
+
+    /// Parsed tip segment, or `None` when the store has no verifying slot.
+    fn tip(&self) -> Result<Option<segment::Parsed<'_>>, Error> {
+        let Some((off, _slot)) = self.committed_tip()? else {
+            return Ok(None);
+        };
+        segment::parse(&self.arena, off).map(Some)
+    }
+
+    /// The highest-generation slot whose segment verifies, with its offset.
+    fn committed_tip(&self) -> Result<Option<(usize, Slot)>, Error> {
+        let mut best: Option<(usize, Slot)> = None;
+        let mut decoded_any = false;
+        for slot_off in [SLOT0_OFF, SLOT1_OFF] {
+            let Some(raw) = self.arena.get(slot_off..slot_off + SLOT_LEN) else {
+                continue;
+            };
+            let Ok(slot) = Slot::decode(raw, !self.verify) else {
+                continue;
+            };
+            decoded_any = true;
+            let Some(off) = find_segment(&self.arena, slot.seg_id, slot.seg_len, slot.seg_crc)
+            else {
+                continue;
+            };
+            match best {
+                Some((_, prior)) if prior.generation >= slot.generation => {}
+                _ => best = Some((off, slot)),
+            }
+        }
+        if best.is_none() && decoded_any && self.arena.len() > ARENA_OFF {
+            return Err(Error::Torn);
+        }
+        Ok(best)
+    }
+}
+
+/// Walks the arena for the segment whose digest prefix, length, and CRC match
+/// the slot's claim. Absent when no segment agrees.
+fn find_segment(arena: &[u8], seg_id: u64, seg_len: u64, seg_crc: u32) -> Option<usize> {
+    let end = segment::discover_end(arena);
+    let mut off = ARENA_OFF;
+    while off < end {
+        let parsed = segment::parse(arena, off).ok()?;
+        let len_matches = u64::try_from(parsed.bytes.len()).is_ok_and(|n| n == seg_len);
+        if len_matches && digest_id(&parsed.digest) == seg_id && crc32c(parsed.bytes) == seg_crc {
+            return Some(off);
+        }
+        off += parsed.bytes.len();
+    }
+    None
+}
