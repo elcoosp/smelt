@@ -119,7 +119,9 @@ pub enum Tag {
     Certificate = 7,
     /// A commit manifest chaining the previous tip to a data segment.
     Manifest = 8,
-    /// A concatenation of keys. One root keeps every listed record.
+    /// A grouped read-list of input digests, partitioned into the five
+    /// plan-named groups (source, deps, env, link, flags). One root keeps every
+    /// listed record; [`crate::why`] diffs two read-lists group by group.
     ReadList = 9,
     /// An immutable `.rlib`. Eligible for hardlink restore.
     Rlib = 10,
