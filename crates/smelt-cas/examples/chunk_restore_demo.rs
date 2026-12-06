@@ -39,8 +39,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         on_disk,
         shared: saved,
         file_count,
+        shared_extents,
+        sparse,
     } = usage(&dir)?;
-    println!("du: {file_count} files, {logical} logical, {on_disk} on-disk, {saved} saved");
+    println!(
+        "du: {file_count} files, {logical} logical, {on_disk} on-disk, {saved} saved \
+         ({sparse} sparse, {shared_extents} shared extents)"
+    );
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
