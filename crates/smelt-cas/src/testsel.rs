@@ -122,6 +122,13 @@ impl Postings {
         self.map.len()
     }
 
+    /// Every test key recorded in the index, in code order. `smelt gc`'s
+    /// reachability uses this to expand a postings root (§1.4: "Indexes-of-
+    /// keys let one root keep 100k records").
+    pub fn test_keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.map.values().flatten().copied()
+    }
+
     /// Whether no code identity is recorded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
