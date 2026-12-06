@@ -8,6 +8,8 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::{Seek, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -120,9 +122,122 @@ fn du_reports_logical_on_disk_and_file_count() {
         on_disk,
         shared,
         file_count,
+        ..
     } = usage(&dir).unwrap();
     assert_eq!(logical, 4096 + 2048 + 1024);
     assert_eq!(file_count, 3);
     assert!(on_disk > 0, "on-disk must account for allocated blocks");
     assert_eq!(shared, logical.saturating_sub(on_disk));
+}
+
+#[test]
+fn du_counts_a_hardlinked_clone_once() {
+    // Plan §1.4 `smelt du`: "Report logical vs on-disk, and dedup savings.
+    // Counts shared clones ONCE." A hardlinked clone is the portable shared
+    // clone: two paths, one inode, one physical copy. The on-disk total must
+    // stay at one copy's allocation even though both paths are walked, and the
+    // clone's storage must be reported as shared, counted once.
+    let dir = tempfile_dir("du-hardlink");
+    let body = entropy(16 * 1024);
+    fs::write(dir.join("original"), &body).unwrap();
+    fs::hard_link(dir.join("original"), dir.join("clone")).unwrap();
+    let blocks_bytes = fs::metadata(dir.join("original")).unwrap().blocks() * 512;
+
+    let Usage {
+        logical,
+        on_disk,
+        shared,
+        shared_extents,
+        sparse,
+        file_count,
+    } = usage(&dir).unwrap();
+    assert_eq!(file_count, 2, "both paths are walked");
+    assert_eq!(logical, 2 * u64::try_from(body.len()).unwrap_or(0));
+    assert_eq!(
+        on_disk, blocks_bytes,
+        "on-disk must stay at one copy's allocation, not two"
+    );
+    assert!(
+        on_disk < logical,
+        "a shared clone must be counted once: on-disk below logical"
+    );
+    assert_eq!(
+        shared_extents, blocks_bytes,
+        "the clone's storage is the shared portion, counted once"
+    );
+    assert_eq!(sparse + shared_extents, shared, "savings decomposition");
+    assert_eq!(shared, logical - on_disk);
+}
+
+#[test]
+fn du_splits_savings_into_sparse_and_shared_extents() {
+    // Plan §1.4 `smelt du`: "for each artifact query the filesystem's
+    // private-byte count ... Report logical vs on-disk, and dedup savings."
+    // With no shared clone in the tree every saved byte is a hole, so the
+    // savings must decompose as sparse only, shared_extents zero.
+    let dir = tempfile_dir("du-sparse");
+    fs::write(dir.join("solid"), entropy(16 * 1024)).unwrap();
+    let sparse_path = dir.join("holed");
+    let mut file = fs::File::create(&sparse_path).unwrap();
+    file.set_len(1024 * 1024).unwrap();
+    file.seek(std::io::SeekFrom::Start(1024 * 1024)).unwrap();
+    file.write_all(&entropy(4096)).unwrap();
+    drop(file);
+
+    let Usage {
+        logical,
+        on_disk,
+        shared,
+        shared_extents,
+        sparse,
+        file_count,
+    } = usage(&dir).unwrap();
+    assert_eq!(file_count, 2);
+    assert_eq!(logical, 16 * 1024 + 1024 * 1024 + 4096);
+    assert_eq!(shared_extents, 0, "no clone: nothing is shared");
+    assert!(on_disk > 0);
+    assert!(on_disk < logical, "the hole must not count as storage");
+    assert_eq!(sparse, shared, "every saved byte here is a hole");
+    assert_eq!(shared, logical - on_disk);
+}
+
+#[test]
+fn du_counts_a_reflinked_clone_once_when_supported() {
+    // Plan §2.2.4 restores via FICLONERANGE/clonefile; §1.4 `smelt du` must
+    // count the resulting shared extents once. On filesystems without reflink
+    // support the restore ladder falls back to a byte copy and the probe is a
+    // no-op, so the assertion runs only where the clone actually shared.
+    let dir = tempfile_dir("du-reflink");
+    let body = entropy(64 * 1024);
+    fs::write(dir.join("original"), &body).unwrap();
+    let dest = dir.join("cloned");
+    let used = restore_record(&body, false, &dest, Method::Clone).unwrap();
+    let blocks_bytes = fs::metadata(dir.join("original")).unwrap().blocks() * 512;
+    if used != Method::Clone {
+        assert_eq!(
+            usage(&dir).unwrap().file_count,
+            2,
+            "the fallback copy is still accounted"
+        );
+        eprintln!("reflink unavailable here ({used:?}); shared-extent probe skipped");
+        return;
+    }
+
+    let Usage {
+        logical,
+        on_disk,
+        shared,
+        shared_extents,
+        sparse,
+        file_count,
+    } = usage(&dir).unwrap();
+    assert_eq!(file_count, 2);
+    assert_eq!(logical, 2 * u64::try_from(body.len()).unwrap_or(0));
+    assert!(
+        on_disk <= blocks_bytes,
+        "one physical copy holds both files"
+    );
+    assert!(shared_extents >= u64::try_from(body.len()).unwrap_or(0));
+    assert_eq!(sparse + shared_extents, shared);
+    assert_eq!(shared, logical - on_disk);
 }
