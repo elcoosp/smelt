@@ -20,9 +20,11 @@ mod index;
 mod ingot;
 mod memory;
 mod model;
+mod release;
 mod restore;
 mod segment;
 mod sim;
+mod testsel;
 mod watch;
 mod why;
 
@@ -41,8 +43,10 @@ pub use index::lookup;
 pub use ingot::{Ingot, IngotBuilder, IngotHeader, Reloc, RelocKind, aarch64, x86_64};
 pub use memory::MemoryStore;
 pub use model::ReferenceModel;
+pub use release::{Link, Release, ReleaseHeader};
 pub use restore::{Method, restore_record};
 pub use sim::{Report, Violation, drive, planted_slot_crc, slot_crc_schedule};
+pub use testsel::{CodeId, Postings, Select, select};
 pub use watch::{Certificate, Watcher, no_op};
 pub use why::{Group, GroupDiff, ReadList, Why, WhyReport, explain};
 
