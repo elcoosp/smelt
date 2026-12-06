@@ -5,6 +5,9 @@
 //! is a memory probe: interpolation over the segment index, then bisection.
 //! A commit flips the inactive head slot only after the segment digest and
 //! `CRC32C` are in place, so a torn write is ignored and never served.
+//! Around the store, the crate carries the plan's other stable seams:
+//! `smelt du`'s private-byte accounting counts shared clones once, and the
+//! remote CAS verifies a signed statement before a byte is fetched.
 
 #![deny(clippy::pedantic)]
 
@@ -23,6 +26,7 @@ mod ingot;
 mod memory;
 mod model;
 mod release;
+mod remote;
 mod restore;
 mod segment;
 mod sim;
@@ -39,7 +43,7 @@ pub use error::Error;
 pub use filemap::FileStore;
 pub use format::{
     ARENA_OFF, EXEC_BIT, FORMAT_VERSION, HEAD_BYTES, IndexEntry, Key, NAMESPACE, SLOT_LEN,
-    SegFooter, SegHeader, Tag, exec_bit,
+    SegFooter, SegHeader, Tag, exec_bit, pack_place, unpack_place,
 };
 pub use gc::{
     CollectOp, Collection, GC_BASE_BYTES, GC_FANOUT, GC_TIERS, GcPolicy, Retired, Roots, collect,
@@ -55,6 +59,11 @@ pub use ingot::{Ingot, IngotBuilder, IngotHeader, Reloc, RelocKind, aarch64, x86
 pub use memory::MemoryStore;
 pub use model::ReferenceModel;
 pub use release::{Link, Release, ReleaseHeader};
+pub use remote::{
+    Hit, MachineScan, Recompute, RemoteOp, RemoteReport, RemoteViolation, ShardBuilder, SigningKey,
+    Statement, VerifiedStatement, drive_remote, open_statement, planted_remote_recompute,
+    planted_remote_signature, remote_forge_schedule, remote_schedule,
+};
 pub use restore::{Method, restore_record};
 pub use sim::{Report, Violation, drive, planted_slot_crc, slot_crc_schedule};
 pub use testsel::{CodeId, Postings, Select, select};
