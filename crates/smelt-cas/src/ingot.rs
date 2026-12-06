@@ -1,0 +1,632 @@
+//! Ingot record + relocation encoders — the codegen→image boundary seam.
+//!
+//! §2.5.6 "Ingot record + zero-copy link" of `docs/ARCHITECTURE.md`:
+//!
+//! > "Emit `IngotHeader + code + Reloc[] + rodata + unwind + stackmap` into the
+//! > CAS (§2.5.6)."
+//! > "#[repr(C)] struct IngotHeader {           // 128 bytes ... }
+//! >  #[repr(C)] struct Reloc {                 // 16 bytes, sorted by code_off }"
+//! > "All `bytemuck::Pod+Zeroable` ... cast with `bytemuck::cast_ref` after a
+//! > one-time layout assert — no deserialize."
+//!
+//! §2.5.3 "Relocation patching — exact encodings":
+//!
+//! > "AArch64 (assert these base words in tests): fn adrp(...) fn add(...)
+//! > fn ldr(...) fn bl(...) fn b(...) fn br(...)
+//! > x86-64 RIP-relative: CALL rel32 ...; MOV r64,[RIP+disp32] ..."
+//!
+//! This module is the stable, fully-testable half of `smelt-image`: the record
+//! layout a codegen backend emits and the runtime links, plus the exact
+//! instruction encoders the patcher writes into the RW view. The dual-map W^X
+//! runtime and GOT release-store publish (§2.5.2, §2.5.4) are the runtime half,
+//! gated by the "hot-patch soundness DST" of M3; they are not implemented here
+//! and do not need nightly seams — `mmap`/`memfd_create` are stable `libc`.
+//!
+//! An [`Ingot`] is a CAS record under [`Tag::Ingot`](crate::Tag::Ingot), keyed
+//! by the compile identity ([`compile_key`](crate::compile_key)); the header's
+//! `key` field carries that BLAKE3 so a reopened ingot is verifiable against
+//! the key it was stored under.
+
+use bytemuck::{Pod, Zeroable, bytes_of, try_pod_read_unaligned};
+
+use crate::error::Error;
+use crate::format::Key;
+
+/// On-media magic for an ingot record. §2.5.6: `magic:[u8;4] // 0..4 "INGT"`.
+pub const MAGIC: [u8; 4] = *b"INGT";
+
+/// Current ingot record version. §2.5.6: `version:u32 // 4..8`.
+pub const VERSION: u32 = 1;
+
+/// Relocation kind, the §2.5.6 `Reloc.kind` discriminant:
+/// `AdrpAdd|AdrpLdrGot|Bl|B|LdrLit|RipRel|RodataPtr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum RelocKind {
+    /// `AArch64` `ADRP` + `ADD` pair addressing rodata or a symbol.
+    AdrpAdd = 0,
+    /// `AArch64` `ADRP` + `LDR` (GOT-indirect call) addressing a GOT entry.
+    AdrpLdrGot = 1,
+    /// `AArch64` `BL` (branch with link) — a direct call.
+    Bl = 2,
+    /// `AArch64` `B` (branch) — a direct jump.
+    B = 3,
+    /// `AArch64` `LDR` literal — a PC-relative load.
+    LdrLit = 4,
+    /// `x86-64` RIP-relative `CALL rel32` / `MOV r64,[RIP+disp32]`.
+    RipRel = 5,
+    /// A pointer to rodata, patched as an `ADRP+ADD` (`AArch64`) or RIP-relative
+    /// load (`x86-64`).
+    RodataPtr = 6,
+}
+
+impl RelocKind {
+    /// Numeric discriminant written into [`Reloc::kind`].
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Inverse of [`code`](Self::code). Unknown codes are rejected.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::AdrpAdd),
+            1 => Some(Self::AdrpLdrGot),
+            2 => Some(Self::Bl),
+            3 => Some(Self::B),
+            4 => Some(Self::LdrLit),
+            5 => Some(Self::RipRel),
+            6 => Some(Self::RodataPtr),
+            _ => None,
+        }
+    }
+}
+
+/// 128-byte ingot header. §2.5.6 layout, every field at its plan-named offset.
+///
+/// `bytemuck::Pod+Zeroable` so the runtime casts it in place with
+/// `bytemuck::cast_ref` after a one-time layout assert — no deserialize.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct IngotHeader {
+    /// `"INGT"`.
+    pub magic: [u8; 4],
+    /// [`VERSION`].
+    pub version: u32,
+    /// BLAKE3 compile identity the ingot is keyed under.
+    pub key: [u8; 32],
+    /// Stable symbol id (ICF/dedup).
+    pub symbol: u64,
+    /// Code length in bytes.
+    pub code_len: u32,
+    /// Number of [`Reloc`] entries.
+    pub reloc_count: u32,
+    /// Rodata length in bytes.
+    pub rodata_len: u32,
+    /// Unwind table length in bytes.
+    pub unwind_len: u32,
+    /// Stack map length in bytes.
+    pub stackmap_len: u32,
+    /// `tier|pic|panic` flags packed per §2.5.6.
+    pub flags: u32,
+    /// Byte offset of the code from the start of the record.
+    pub code_off: u32,
+    /// Byte offset of the reloc table.
+    pub reloc_off: u32,
+    /// Byte offset of the rodata.
+    pub rodata_off: u32,
+    /// Byte offset of the unwind table.
+    pub unwind_off: u32,
+    /// Byte offset of the stack map.
+    pub stackmap_off: u32,
+    /// `log2` of the code alignment.
+    pub align_log2: u32,
+    /// Reserved, always zero.
+    pub reserved: [u8; 32],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<IngotHeader>() == 128);
+    assert!(core::mem::offset_of!(IngotHeader, magic) == 0);
+    assert!(core::mem::offset_of!(IngotHeader, version) == 4);
+    assert!(core::mem::offset_of!(IngotHeader, key) == 8);
+    assert!(core::mem::offset_of!(IngotHeader, symbol) == 40);
+    assert!(core::mem::offset_of!(IngotHeader, code_len) == 48);
+    assert!(core::mem::offset_of!(IngotHeader, reloc_count) == 52);
+    assert!(core::mem::offset_of!(IngotHeader, rodata_len) == 56);
+    assert!(core::mem::offset_of!(IngotHeader, unwind_len) == 60);
+    assert!(core::mem::offset_of!(IngotHeader, stackmap_len) == 64);
+    assert!(core::mem::offset_of!(IngotHeader, flags) == 68);
+    assert!(core::mem::offset_of!(IngotHeader, code_off) == 72);
+    assert!(core::mem::offset_of!(IngotHeader, reloc_off) == 76);
+    assert!(core::mem::offset_of!(IngotHeader, rodata_off) == 80);
+    assert!(core::mem::offset_of!(IngotHeader, unwind_off) == 84);
+    assert!(core::mem::offset_of!(IngotHeader, stackmap_off) == 88);
+    assert!(core::mem::offset_of!(IngotHeader, align_log2) == 92);
+    assert!(core::mem::offset_of!(IngotHeader, reserved) == 96);
+};
+
+/// 16-byte relocation entry, sorted by `code_off`. §2.5.6 layout.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct Reloc {
+    /// Code offset the patch applies at.
+    pub code_off: u32,
+    /// [`RelocKind`] discriminant.
+    pub kind: u8,
+    /// Reserved, always zero.
+    pub pad: [u8; 3],
+    /// Symbol id, rodata offset, or addend the encoder consumes.
+    pub target: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Reloc>() == 16);
+    assert!(core::mem::offset_of!(Reloc, code_off) == 0);
+    assert!(core::mem::offset_of!(Reloc, kind) == 4);
+    assert!(core::mem::offset_of!(Reloc, target) == 8);
+};
+
+impl Reloc {
+    /// Build a relocation from its kind and target, zeroing the reserved pad.
+    #[must_use]
+    pub const fn new(code_off: u32, kind: RelocKind, target: u64) -> Self {
+        Self {
+            code_off,
+            kind: kind.code(),
+            pad: [0; 3],
+            target,
+        }
+    }
+
+    /// The relocation kind, or `None` when the stored discriminant is unknown.
+    #[must_use]
+    pub const fn kind_enum(self) -> Option<RelocKind> {
+        RelocKind::from_code(self.kind)
+    }
+}
+
+/// An ingot: the header plus its code, relocs, and rodata, ready for the CAS.
+///
+/// Built with [`IngotBuilder`] and reopened with [`Ingot::from_bytes`]. The
+/// serialized form is `IngotHeader + code + Reloc[] + rodata` (unwind and
+/// stackmap slots are reserved and zero-filled; §2.5.6 lists them but the
+/// runtime link does not require them on this seam).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ingot {
+    header: IngotHeader,
+    code: Vec<u8>,
+    relocs: Vec<Reloc>,
+    rodata: Vec<u8>,
+}
+
+impl Ingot {
+    /// The 128-byte header, with the compile identity the ingot is keyed under.
+    #[must_use]
+    pub fn header(&self) -> IngotHeader {
+        self.header
+    }
+
+    /// The code bytes.
+    #[must_use]
+    pub fn code(&self) -> &[u8] {
+        &self.code
+    }
+
+    /// The relocation table, sorted by `code_off`.
+    #[must_use]
+    pub fn relocs(&self) -> &[Reloc] {
+        &self.relocs
+    }
+
+    /// The rodata bytes.
+    #[must_use]
+    pub fn rodata(&self) -> &[u8] {
+        &self.rodata
+    }
+
+    /// Serialize the ingot as `IngotHeader + code + Reloc[] + rodata`.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(128 + self.code.len() + self.relocs.len() * 16 + self.rodata.len());
+        out.extend_from_slice(bytes_of(&self.header));
+        out.extend_from_slice(&self.code);
+        out.extend_from_slice(bytemuck::cast_slice(&self.relocs));
+        out.extend_from_slice(&self.rodata);
+        out
+    }
+
+    /// Parse the ingot record. The header is verified and the slices are
+    /// borrowed from `bytes`; relocs are copied out so the table is owned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] when the buffer is too short,
+    /// [`Error::BadMagic`] when the magic or version is wrong, and
+    /// [`Error::Integrity`] when the header's length/offset fields disagree
+    /// with the buffer or a reloc kind is unknown.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let header_bytes = bytes.get(..128).ok_or(Error::Truncated)?;
+        let header: IngotHeader = try_pod_read_unaligned(header_bytes).map_err(|_| Error::Align)?;
+        if header.magic != MAGIC {
+            return Err(Error::BadMagic);
+        }
+        if header.version != VERSION {
+            return Err(Error::BadMagic);
+        }
+        let code_off = usize::try_from(header.code_off).map_err(|_| Error::Overflow)?;
+        let code_len = usize::try_from(header.code_len).map_err(|_| Error::Overflow)?;
+        let reloc_off = usize::try_from(header.reloc_off).map_err(|_| Error::Overflow)?;
+        let reloc_count = usize::try_from(header.reloc_count).map_err(|_| Error::Overflow)?;
+        let rodata_off = usize::try_from(header.rodata_off).map_err(|_| Error::Overflow)?;
+        let rodata_len = usize::try_from(header.rodata_len).map_err(|_| Error::Overflow)?;
+
+        // The record is header(128) + code + relocs + rodata, laid out in that
+        // order, so the offsets must agree with the lengths and tiling.
+        if code_off != 128
+            || reloc_off != code_off + code_len
+            || rodata_off != reloc_off + reloc_count * 16
+        {
+            return Err(Error::Integrity);
+        }
+        let code = bytes
+            .get(code_off..code_off + code_len)
+            .ok_or(Error::Truncated)?
+            .to_vec();
+        let reloc_bytes = bytes
+            .get(reloc_off..reloc_off + reloc_count * 16)
+            .ok_or(Error::Truncated)?;
+        // Read each 16-byte reloc with `try_pod_read_unaligned`: the reloc table
+        // is not guaranteed to be aligned to `Reloc` (4-byte) within `bytes`,
+        // so a single `cast_slice` would refuse an unaligned slice. The per-entry
+        // read is the same zero-copy cast the runtime does at link time.
+        let mut relocs = Vec::with_capacity(reloc_count);
+        for i in 0..reloc_count {
+            let entry = reloc_bytes
+                .get(i * 16..i * 16 + 16)
+                .ok_or(Error::Truncated)?;
+            let reloc: Reloc = try_pod_read_unaligned(entry).map_err(|_| Error::Align)?;
+            if RelocKind::from_code(reloc.kind).is_none() {
+                return Err(Error::Integrity);
+            }
+            relocs.push(reloc);
+        }
+        let rodata = bytes
+            .get(rodata_off..rodata_off + rodata_len)
+            .ok_or(Error::Truncated)?
+            .to_vec();
+        // Reverify the header tile against the actual buffer length.
+        let end = rodata_off + rodata_len;
+        if end != bytes.len() {
+            return Err(Error::Integrity);
+        }
+        Ok(Self {
+            header,
+            code,
+            relocs,
+            rodata,
+        })
+    }
+}
+
+/// Builds an [`Ingot`] from its parts. Relocs are kept sorted by `code_off`
+/// (§2.5.6: "sorted by `code_off`") and the offsets/lengths are filled in.
+#[derive(Debug)]
+pub struct IngotBuilder {
+    key: Key,
+    symbol: u64,
+    code: Vec<u8>,
+    relocs: Vec<Reloc>,
+    rodata: Vec<u8>,
+    align_log2: u32,
+    flags: u32,
+}
+
+impl IngotBuilder {
+    /// Start building an ingot keyed under `key` (the compile identity).
+    #[must_use]
+    pub fn new(key: Key) -> Self {
+        Self {
+            key,
+            symbol: 0,
+            code: Vec::new(),
+            relocs: Vec::new(),
+            rodata: Vec::new(),
+            align_log2: 4,
+            flags: 0,
+        }
+    }
+
+    /// Set the stable symbol id (ICF/dedup).
+    pub fn symbol(&mut self, symbol: u64) -> &mut Self {
+        self.symbol = symbol;
+        self
+    }
+
+    /// Set the code bytes.
+    pub fn code(&mut self, code: &[u8]) -> &mut Self {
+        self.code = code.to_vec();
+        self
+    }
+
+    /// Set the rodata bytes.
+    pub fn rodata(&mut self, rodata: &[u8]) -> &mut Self {
+        self.rodata = rodata.to_vec();
+        self
+    }
+
+    /// Set the `log2` code alignment. Defaults to 4 (16-byte aligned code).
+    pub fn align_log2(&mut self, align: u32) -> &mut Self {
+        self.align_log2 = align;
+        self
+    }
+
+    /// Set the packed `tier|pic|panic` flags.
+    pub fn flags(&mut self, flags: u32) -> &mut Self {
+        self.flags = flags;
+        self
+    }
+
+    /// Add a relocation. Relocs are sorted by `code_off` on [`finish`].
+    pub fn reloc(&mut self, reloc: Reloc) -> &mut Self {
+        self.relocs.push(reloc);
+        self
+    }
+
+    /// Finalize the ingot. Relocs are sorted by `code_off` and the header's
+    /// offsets/lengths are filled in from the actual slices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Overflow`] when a length or count does not fit a
+    /// `u32`, and [`Error::Integrity`] when two relocs share a `code_off`.
+    pub fn finish(mut self) -> Result<Ingot, Error> {
+        self.relocs.sort_by_key(|r| r.code_off);
+        // §2.5.6: relocs are "sorted by code_off"; duplicates would collide at
+        // the same patch site, which is not a valid record.
+        for pair in self.relocs.windows(2) {
+            if pair[0].code_off == pair[1].code_off {
+                return Err(Error::Integrity);
+            }
+        }
+        for r in &self.relocs {
+            if RelocKind::from_code(r.kind).is_none() {
+                return Err(Error::Integrity);
+            }
+            if r.pad != [0; 3] {
+                return Err(Error::Integrity);
+            }
+        }
+
+        let code_len = u32::try_from(self.code.len()).map_err(|_| Error::Overflow)?;
+        let reloc_count = u32::try_from(self.relocs.len()).map_err(|_| Error::Overflow)?;
+        let rodata_len = u32::try_from(self.rodata.len()).map_err(|_| Error::Overflow)?;
+
+        let code_off = 128_u32;
+        let reloc_off = code_off.checked_add(code_len).ok_or(Error::Overflow)?;
+        let rodata_off = reloc_off
+            .checked_add(reloc_count.checked_mul(16).ok_or(Error::Overflow)?)
+            .ok_or(Error::Overflow)?;
+
+        let header = IngotHeader {
+            magic: MAGIC,
+            version: VERSION,
+            key: *self.key.as_bytes(),
+            symbol: self.symbol,
+            code_len,
+            reloc_count,
+            rodata_len,
+            unwind_len: 0,
+            stackmap_len: 0,
+            flags: self.flags,
+            code_off,
+            reloc_off,
+            rodata_off,
+            unwind_off: 0,
+            stackmap_off: 0,
+            align_log2: self.align_log2,
+            reserved: [0; 32],
+        };
+
+        Ok(Ingot {
+            header,
+            code: self.code,
+            relocs: self.relocs,
+            rodata: self.rodata,
+        })
+    }
+}
+
+/// `AArch64` relocation encoders. §2.5.3 "assert these base words in tests".
+///
+/// Every function is a pure bit-arithmetic over `(pc, target)` → `u32`, so the
+/// encoders are testable on any host without an `AArch64` target or execution.
+/// The plan writes branch offsets as signed shifts (`(t-pc)>>2`); the encoders
+/// below compute the same words with unsigned two's-complement wrapping
+/// arithmetic (`target.wrapping_sub(pc) >> 2`) and mask to the instruction's
+/// immediate field, which is bit-identical to the signed form — a backwards
+/// branch wraps to a large `u64` whose low bits equal the negative offset's
+/// two's-complement encoding.
+pub mod aarch64 {
+    /// `ADRP Xd`: base `0x9000_0000`; `imm21=((target&~0xFFF)-(pc&~0xFFF))>>12`.
+    #[must_use]
+    pub fn adrp(rd: u32, pc: u64, target: u64) -> u32 {
+        // Two's-complement page offset, mirroring the plan's signed shift.
+        let imm = (target & !0xFFF).wrapping_sub(pc & !0xFFF) >> 12;
+        let lo = u32::try_from(imm & 3).unwrap_or(0);
+        let hi = u32::try_from((imm >> 2) & 0x7FFF).unwrap_or(0);
+        (1 << 31) | (lo << 29) | (0b10000 << 24) | (hi << 5) | rd
+    }
+
+    /// `ADD Xd, Xn, #imm12` (immediate): `0x9100_0000|(imm12<<10)|(rn<<5)|rd`.
+    #[must_use]
+    pub fn add(rd: u32, rn: u32, imm12: u32) -> u32 {
+        0x9100_0000 | (imm12 << 10) | (rn << 5) | rd
+    }
+
+    /// `LDR Xt, [Xn, #imm12*8]`: `0xF940_0000|(imm12<<10)|(rn<<5)|rt`.
+    #[must_use]
+    pub fn ldr(rt: u32, rn: u32, imm12: u32) -> u32 {
+        0xF940_0000 | (imm12 << 10) | (rn << 5) | rt
+    }
+
+    /// `BL target` (branch with link): `0x9400_0000|(((t-pc)>>2) & 0x3FF_FFFF)`.
+    #[must_use]
+    pub fn bl(pc: u64, target: u64) -> u32 {
+        let offset = target.wrapping_sub(pc) >> 2 & 0x3FF_FFFF;
+        0x9400_0000 | u32::try_from(offset).unwrap_or(0)
+    }
+
+    /// `B target` (branch): `0x1400_0000|(((t-pc)>>2) & 0x3FF_FFFF)`.
+    #[must_use]
+    pub fn b(pc: u64, target: u64) -> u32 {
+        let offset = target.wrapping_sub(pc) >> 2 & 0x3FF_FFFF;
+        0x1400_0000 | u32::try_from(offset).unwrap_or(0)
+    }
+
+    /// `BR Xn`: `0xD61F_0000|(rn<<5)`.
+    #[must_use]
+    pub fn br(rn: u32) -> u32 {
+        0xD61F_0000 | (rn << 5)
+    }
+}
+
+/// x86-64 RIP-relative relocation encoders. §2.5.3.
+pub mod x86_64 {
+    /// `CALL rel32`: `0xE8 || le32(target-(pc+5))`. Returns 5 bytes.
+    ///
+    /// The displacement is a signed 32-bit value; it wraps modulo 2³².
+    #[must_use]
+    pub fn call(pc: u64, target: u64) -> [u8; 5] {
+        let disp = u32::try_from(target.wrapping_sub(pc + 5) & 0xFFFF_FFFF).unwrap_or(0);
+        let mut out = [0_u8; 5];
+        out[0] = 0xE8;
+        out[1..5].copy_from_slice(&disp.to_le_bytes());
+        out
+    }
+
+    /// `MOV r64, [RIP+disp32]`: `REX.W + 0x8B + ModRM(00,reg,101) || le32(target-(pc+7))`.
+    ///
+    /// `reg` is the 3-bit register index (0–7) loaded into. Returns 7 bytes.
+    /// The displacement is a signed 32-bit value; it wraps modulo 2³².
+    #[must_use]
+    pub fn load_rip(reg: u8, pc: u64, target: u64) -> [u8; 7] {
+        let disp = u32::try_from(target.wrapping_sub(pc + 7) & 0xFFFF_FFFF).unwrap_or(0);
+        let mut out = [0_u8; 7];
+        out[0] = 0x48; // REX.W
+        out[1] = 0x8B;
+        out[2] = 0x05 | ((reg & 0x7) << 3); // ModRM(00, reg, rm=101)
+        out[3..7].copy_from_slice(&disp.to_le_bytes());
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IngotBuilder, Key, Reloc, RelocKind, aarch64, x86_64};
+
+    fn key(seed: u8) -> Key {
+        let mut raw = [0_u8; 32];
+        raw[0] = seed;
+        Key::from_bytes(raw)
+    }
+
+    #[test]
+    fn adrp_base_word_matches_plan() {
+        // Plan §2.5.3: base 0x9000_0000; imm=1 ⇒ (1<<29) ⇒ 0xB000_0000.
+        assert_eq!(aarch64::adrp(0, 0x4000_0000, 0x4000_1000), 0xB000_0000);
+    }
+
+    #[test]
+    fn add_and_ldr_pack_their_immediates() {
+        assert_eq!(
+            aarch64::add(0, 1, 0x42),
+            0x9100_0000 | (0x42 << 10) | (1 << 5)
+        );
+        assert_eq!(
+            aarch64::ldr(2, 3, 8),
+            0xF940_0000 | (8 << 10) | (3 << 5) | 2
+        );
+    }
+
+    #[test]
+    fn bl_and_b_encode_signed_offsets() {
+        // Forward and backward branches both encode via two's-complement
+        // wrapping arithmetic, bit-identical to the plan's signed shift.
+        assert_eq!(
+            aarch64::bl(0x1000, 0x1100),
+            0x9400_0000
+                | u32::try_from(0x1100_u64.wrapping_sub(0x1000) >> 2 & 0x3FF_FFFF).unwrap_or(0)
+        );
+        assert_eq!(
+            aarch64::b(0x2000, 0x1FF0),
+            0x1400_0000
+                | u32::try_from(0x1FF0_u64.wrapping_sub(0x2000) >> 2 & 0x3FF_FFFF).unwrap_or(0)
+        );
+    }
+
+    #[test]
+    fn br_packs_register() {
+        assert_eq!(aarch64::br(16), 0xD61F_0000 | (16 << 5));
+    }
+
+    #[test]
+    fn x86_64_call_and_load_rip_match_plan() {
+        let call = x86_64::call(0x1000, 0x1230);
+        assert_eq!(call[0], 0xE8);
+        assert_eq!(&call[1..5], (0x1230_u32.wrapping_sub(0x1005)).to_le_bytes());
+
+        let mov = x86_64::load_rip(0, 0x2000, 0x2030);
+        assert_eq!(mov[0], 0x48);
+        assert_eq!(mov[1], 0x8B);
+        assert_eq!(mov[2], 0x05);
+        assert_eq!(&mov[3..7], (0x2030_u32.wrapping_sub(0x2007)).to_le_bytes());
+    }
+
+    #[test]
+    fn ingot_round_trips() {
+        let k = key(1);
+        let mut builder = IngotBuilder::new(k);
+        builder.symbol(0x99);
+        builder.code(&[0x10, 0x20, 0x30, 0x40]);
+        builder.rodata(b"abc");
+        builder.reloc(Reloc::new(0, RelocKind::Bl, 0x42));
+        let ingot = builder.finish().unwrap();
+        let bytes = ingot.to_bytes();
+        let reopened = super::Ingot::from_bytes(&bytes).unwrap();
+        assert_eq!(reopened, ingot);
+    }
+
+    #[test]
+    fn relocs_must_be_sorted_and_unique_by_code_off() {
+        let k = key(2);
+        let mut builder = IngotBuilder::new(k);
+        // Inserted out of order; finish() sorts them.
+        builder.reloc(Reloc::new(4, RelocKind::Bl, 0));
+        builder.reloc(Reloc::new(0, RelocKind::Bl, 0));
+        let ingot = builder.finish().unwrap();
+        assert_eq!(ingot.relocs()[0].code_off, 0);
+        assert_eq!(ingot.relocs()[1].code_off, 4);
+    }
+
+    #[test]
+    fn duplicate_code_off_is_rejected() {
+        let k = key(3);
+        let mut builder = IngotBuilder::new(k);
+        builder.reloc(Reloc::new(0, RelocKind::Bl, 0));
+        builder.reloc(Reloc::new(0, RelocKind::Bl, 1));
+        assert!(builder.finish().is_err());
+    }
+
+    #[test]
+    fn from_bytes_rejects_truncated_and_bad_magic() {
+        assert!(super::Ingot::from_bytes(&[]).is_err());
+        let k = key(4);
+        let ingot = IngotBuilder::new(k).finish().unwrap();
+        let mut bytes = ingot.to_bytes();
+        bytes[0] = 0; // corrupt magic
+        assert!(super::Ingot::from_bytes(&bytes).is_err());
+    }
+}
