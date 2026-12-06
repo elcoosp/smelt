@@ -263,7 +263,7 @@ impl<S: Store + ?Sized> Link for S {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAGIC, RELEASE_LABEL, Release, ReleaseHeader};
+    use super::{MAGIC, Release, ReleaseHeader};
     use crate::format::Key;
 
     #[test]
@@ -277,10 +277,20 @@ mod tests {
         let a = Release::uuid_of(body);
         let b = Release::uuid_of(body);
         assert_eq!(a, b);
-        // The label keeps a release UUID out of the blob key space.
+        // The label keeps a release UUID out of the blob key space and out of
+        // the read-list key space.
         assert_ne!(a, Key::of(body));
         assert_ne!(a, Key::domain("smelt readlist", &[body]));
-        let _ = RELEASE_LABEL;
-        let _ = MAGIC;
+        let header = ReleaseHeader {
+            magic: MAGIC,
+            version: 1,
+            ingot_count: 0,
+            pad: 0,
+            uuid: *a.as_bytes(),
+            total_len: 0,
+            reserved: [0; 8],
+        };
+        assert_eq!(header.magic, *b"SMRX", "the on-media magic is pinned");
+        assert_eq!(header.uuid, *a.as_bytes());
     }
 }
