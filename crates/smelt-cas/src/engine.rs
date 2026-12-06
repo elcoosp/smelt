@@ -8,7 +8,7 @@
 //! torn. `verify = false` skips the slot [`Slot::decode`] CRC — the planted-bug
 //! lever the durability oracle pulls to prove the check is load-bearing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::crc::crc32c;
 use crate::error::Error;
@@ -80,6 +80,19 @@ pub trait Store {
     ///
     /// Returns [`Error::Torn`] when no committed generation verifies.
     fn compact(&mut self) -> Result<usize, Error>;
+    /// Reclaim every record outside `keep`: the survivors are rewritten into
+    /// one cumulative tip segment, historical segments are dropped, and
+    /// staged-but-kept records stay staged. The generation is preserved —
+    /// collection is not a commit — and the next commit never resurrects a
+    /// collected record. Returns the bytes reclaimed from the mapping.
+    ///
+    /// This is `smelt gc`'s rewrite step (`crate::gc` computes the keep set).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Overflow`] or [`Error::Layout`] when the survivor
+    /// segment cannot be built, and the mapping errors otherwise.
+    fn collect(&mut self, keep: &std::collections::BTreeSet<Key>) -> Result<usize, Error>;
     /// Number of records in the committed generation.
     fn len(&self) -> usize;
     /// Whether no record is committed.
@@ -249,6 +262,42 @@ impl Engine {
         compacted[slot_off..slot_off + SLOT_LEN].copy_from_slice(active);
         let reclaimed = self.arena.len().saturating_sub(compacted.len());
         self.arena = compacted;
+        Ok(reclaimed)
+    }
+
+    pub(crate) fn collect(&mut self, keep: &BTreeSet<Key>) -> Result<usize, Error> {
+        // Collection acts on committed generations; a staged-only store keeps
+        // its staged set (filtered) and its (empty) arena.
+        self.live.retain(|key, _| keep.contains(key));
+        if self.generation == 0 {
+            return Ok(0);
+        }
+        let survivors: Vec<Record<'_>> = self
+            .live
+            .iter()
+            .map(|(key, (tag, bytes))| Record {
+                key: *key,
+                tag: *tag,
+                bytes: bytes.as_slice(),
+            })
+            .collect();
+        let before = self.arena.len();
+        let built = segment::build(&survivors)?;
+        let mut arena = vec![0_u8; ARENA_OFF];
+        arena.extend_from_slice(&built.bytes);
+        // The head must keep pointing at the tip: re-encode the active slot
+        // against the rewritten segment, preserving the generation.
+        let slot_off = slot_offset(self.generation);
+        let slot = Slot {
+            generation: self.generation,
+            seg_id: digest_id(&built.digest),
+            seg_len: u64::try_from(built.bytes.len()).map_err(|_| Error::Overflow)?,
+            seg_crc: built.crc,
+        };
+        let encoded = slot.encode();
+        arena[slot_off..slot_off + encoded.len()].copy_from_slice(&encoded);
+        let reclaimed = before.saturating_sub(arena.len());
+        self.arena = arena;
         Ok(reclaimed)
     }
 
