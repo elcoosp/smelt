@@ -1,4 +1,6 @@
 /target
 **/*.rs.bk
-.github/pr-body.md
+
+# Ship handoff artifacts — delivered in the zip but not tracked.
 ship.toml
+.github/pr-body.md
