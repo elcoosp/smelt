@@ -1,0 +1,478 @@
+//! `smelt watch`: filesystem watcher + generation certificate.
+//!
+//! §2.1 "Watcher + generation certificate" of `docs/ARCHITECTURE.md`:
+//!
+//! > "macOS: `kqueue` with `EVFILT_VNODE` (delivery ~µs). Linux: `inotify
+//! >  IN_CLOSE_WRITE`.
+//! >  Each event increments an in-RAM **generation counter**.
+//! >  **No-op path:** `smelt build` compares `watcher_generation ==
+//! >  last_answer_generation` (one integer compare) + one CAS probe of the
+//! >  certificate. No stat sweep, no Cargo resolution. ~0.2 ms, independent of
+//! >  workspace size.
+//! >  A watcher 'history lost' flag (event overflow/race) forces a one-time
+//! >  full stat sweep (git racy-clean rule), then resumes."
+//!
+//! §1.4 `smelt watch`:
+//!
+//! > "1. register kqueue EVFILT_VNODE (macOS) / inotify IN_CLOSE_WRITE (Linux)
+//! >       on the hot file set = last build's read-list.
+//! >  2. loop on events:
+//! >       on save of file F:
+//! >         a. generation++ ; map F → crate C (cached path→crate table).
+//! >  3. debounce/cancel: a newer save cancels in-flight speculation."
+//!
+//! [`Watcher`] registers `IN_CLOSE_WRITE` on a set of paths and increments an
+//! in-RAM generation counter per close-write. [`Certificate`] is a CAS record
+//! under [`Tag::Certificate`](crate::Tag::Certificate), keyed by a
+//! domain-separated hash of its encoding, recording `(generation, read-list
+//! key)`; [`no_op`] is the §2.1 no-op path — one integer compare plus one CAS
+//! probe. The speculate-on-save (§1.4 step 2b) and bounds harness need the full
+//! nightly engine, so they are out of scope for this stable seam; the watcher
+//! and certificate are the fully-testable architectural core.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::engine::Store;
+use crate::error::Error;
+use crate::format::{Key, Tag};
+
+/// The label prefixed to every certificate key so its domain never aliases a
+/// content-addressed blob or a read-list.
+const CERTIFICATE_LABEL: &str = "smelt certificate";
+
+/// On-media magic for a certificate record.
+const MAGIC: &[u8; 4] = b"SMCT";
+
+/// A generation certificate: the `(generation, read-list key)` pair a no-op
+/// rebuild probes. §2.1: "one CAS probe of the certificate".
+///
+/// It is a CAS record under [`Tag::Certificate`], keyed by a domain-separated
+/// hash of its encoding, so two builds that stamped the same generation and
+/// read-list reopen under the same [`Certificate::key`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Certificate {
+    generation: u64,
+    read_list: Key,
+}
+
+impl Certificate {
+    /// Build a certificate stamping `generation` and the build's `read_list`
+    /// key.
+    #[must_use]
+    pub const fn new(generation: u64, read_list: Key) -> Self {
+        Self {
+            generation,
+            read_list,
+        }
+    }
+
+    /// The generation this certificate was stamped at.
+    #[must_use]
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+
+    /// The read-list key the build recorded.
+    #[must_use]
+    pub const fn read_list(self) -> Key {
+        self.read_list
+    }
+
+    /// Deterministic encoding: magic, version, generation, read-list key.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + 4 + 8 + 32);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&1_u32.to_le_bytes());
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(self.read_list.as_bytes());
+        out
+    }
+
+    /// Inverse of [`encode`](Self::encode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BadMagic`] when the magic or version is wrong and
+    /// [`Error::Truncated`] when the buffer ends mid-record.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut at = 0;
+        let magic = bytes.get(..4).ok_or(Error::Truncated)?;
+        if magic != MAGIC {
+            return Err(Error::BadMagic);
+        }
+        at += 4;
+        let mut version = [0_u8; 4];
+        version.copy_from_slice(bytes.get(at..at + 4).ok_or(Error::Truncated)?);
+        if u32::from_le_bytes(version) != 1 {
+            return Err(Error::BadMagic);
+        }
+        at += 4;
+        let mut gen_bytes = [0_u8; 8];
+        gen_bytes.copy_from_slice(bytes.get(at..at + 8).ok_or(Error::Truncated)?);
+        let generation = u64::from_le_bytes(gen_bytes);
+        at += 8;
+        let mut key = [0_u8; 32];
+        key.copy_from_slice(bytes.get(at..at + 32).ok_or(Error::Truncated)?);
+        Ok(Self {
+            generation,
+            read_list: Key::from_bytes(key),
+        })
+    }
+
+    /// The CAS key for this certificate: a domain-separated hash of its
+    /// encoding. Two builds that stamped the same generation and read-list
+    /// reopen under the same key.
+    #[must_use]
+    pub fn key(&self) -> Key {
+        Key::domain(CERTIFICATE_LABEL, &[&self.encode()])
+    }
+}
+
+/// A filesystem watcher over the hot file set. §2.1, §1.4 `smelt watch`.
+///
+/// On Linux it registers `inotify` `IN_CLOSE_WRITE` on each added path; on
+/// macOS it would register `kqueue` `EVFILT_VNODE` (the macOS path is not built
+/// on this Linux host but the trait surface is shared). Each close-write
+/// increments an in-RAM [`generation`](Self::generation) counter and records
+/// the changed path. A "history lost" flag is raised on inotify event-buffer
+/// overflow so the coordinator can drive a one-time full stat sweep, then
+/// resume (§2.1 git racy-clean rule).
+pub struct Watcher {
+    generation: u64,
+    history_lost: bool,
+    backend: WatchBackend,
+}
+
+impl Watcher {
+    /// A fresh watcher with no watched paths and generation zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when the inotify descriptor cannot be created.
+    pub fn new() -> Result<Self, Error> {
+        Ok(Self {
+            generation: 0,
+            history_lost: false,
+            backend: WatchBackend::new()?,
+        })
+    }
+
+    /// Register `path` for close-write events.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when the watch cannot be added.
+    pub fn add(&mut self, path: &Path) -> Result<(), Error> {
+        self.backend.add(path)
+    }
+
+    /// The current generation. Zero before any close-write; one per save.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether event overflow or a race lost history; the coordinator must run
+    /// a one-time full stat sweep then call [`resume_after_sweep`].
+    ///
+    /// [`resume_after_sweep`]: Self::resume_after_sweep
+    #[must_use]
+    pub fn history_lost(&self) -> bool {
+        self.history_lost
+    }
+
+    /// Mark history as lost (the inotify `IN_Q_OVERFLOW` lever, or a coordinator
+    /// decision). The coordinator then runs the §2.1 stat sweep.
+    pub fn mark_history_lost(&mut self) {
+        self.history_lost = true;
+    }
+
+    /// Clear the history-lost flag after the §2.1 one-time stat sweep.
+    pub fn resume_after_sweep(&mut self) {
+        self.history_lost = false;
+    }
+
+    /// Drain pending close-write events for up to `timeout`, bumping the
+    /// generation once per event and recording the changed paths. Returns the
+    /// paths that changed in this poll.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when reading events fails.
+    pub fn poll(&mut self, timeout: Duration) -> Result<Vec<PathBuf>, Error> {
+        let events = self.backend.poll(timeout)?;
+        let mut changed = Vec::with_capacity(events.len());
+        for event in events {
+            if event.overflow {
+                self.history_lost = true;
+            }
+            if let Some(path) = event.path {
+                self.generation = self.generation.saturating_add(1);
+                changed.push(path);
+            }
+        }
+        Ok(changed)
+    }
+}
+
+impl Default for Watcher {
+    fn default() -> Self {
+        Self::new().expect("inotify init must succeed")
+    }
+}
+
+/// One event drained from the watch backend.
+struct WatchEvent {
+    /// The path that was closed-write, or `None` for an overflow marker.
+    path: Option<PathBuf>,
+    /// Whether this is an inotify `IN_Q_OVERFLOW` marker (history lost).
+    overflow: bool,
+}
+
+/// Platform watch backend. Linux uses `inotify`; other platforms are stubs
+/// that report no events (the watcher still increments generation via
+/// [`mark_history_lost`](Watcher::mark_history_lost) for tests).
+enum WatchBackend {
+    #[cfg(target_os = "linux")]
+    Linux {
+        fd: i32,
+        watched: Vec<(i32, PathBuf)>,
+    },
+    #[cfg(not(target_os = "linux"))]
+    Other,
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{Error, Path, PathBuf, WatchBackend, WatchEvent};
+
+    use std::collections::HashMap;
+    use std::io;
+    use std::time::Duration;
+
+    use libc::{
+        IN_CLOEXEC, IN_CLOSE_WRITE, IN_NONBLOCK, IN_Q_OVERFLOW, c_void, close, inotify_add_watch,
+        inotify_init1, read,
+    };
+
+    /// `inotify_event` header length: the kernel-laid-out 16-byte prefix
+    /// (`wd:u32, mask:u32, cookie:u32, len:u32`) before the variable name.
+    const HEADER_LEN: usize = 16;
+
+    impl WatchBackend {
+        /// Create an `inotify` file descriptor in non-blocking, close-on-exec
+        /// mode.
+        pub(super) fn new() -> Result<Self, Error> {
+            // SAFETY: inotify_init1 takes flags and returns an fd or -1; both
+            // flags are well-defined and the fd is checked below.
+            let fd = unsafe { inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };
+            if fd < 0 {
+                return Err(Error::Io(io::Error::last_os_error().to_string()));
+            }
+            Ok(Self::Linux {
+                fd,
+                watched: Vec::new(),
+            })
+        }
+
+        pub(super) fn add(&mut self, path: &Path) -> Result<(), Error> {
+            let Self::Linux { fd, watched } = self;
+            let c_path = path_to_c(path)?;
+            // SAFETY: inotify_add_watch takes a valid fd, a nul-terminated path,
+            // and a mask; the wd is checked below.
+            let wd = unsafe { inotify_add_watch(*fd, c_path.as_ptr(), IN_CLOSE_WRITE) };
+            if wd < 0 {
+                return Err(Error::Io(io::Error::last_os_error().to_string()));
+            }
+            watched.push((wd, path.to_path_buf()));
+            Ok(())
+        }
+
+        /// Poll the inotify fd for up to `timeout`, draining every readable
+        /// event. A short `poll` (or an immediate read on a ready fd) bounds
+        /// the wait; `IN_NONBLOCK` makes the `read` return when drained.
+        pub(super) fn poll(&mut self, timeout: Duration) -> Result<Vec<WatchEvent>, Error> {
+            let Self::Linux { fd, watched } = self;
+            let wd_to_path: HashMap<i32, PathBuf> = watched.iter().cloned().collect();
+            // Wait up to `timeout` for the fd to become readable.
+            let ready = poll_readable(*fd, timeout)?;
+            if !ready {
+                return Ok(Vec::new());
+            }
+            let mut buf = [0_u8; 4096];
+            let mut events = Vec::new();
+            loop {
+                // SAFETY: read writes into a u8 buffer of known length from a
+                // valid fd; the return is the byte count (0 = EOF, -1 = error).
+                let n = unsafe { read(*fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    return Err(Error::Io(err.to_string()));
+                }
+                if n == 0 {
+                    break;
+                }
+                let mut at = 0;
+                let n = usize::try_from(n).unwrap_or(0);
+                while at + HEADER_LEN <= n {
+                    let header_bytes = &buf[at..at + HEADER_LEN];
+                    let mut wd = [0_u8; 4];
+                    wd.copy_from_slice(&header_bytes[0..4]);
+                    let mut mask = [0_u8; 4];
+                    mask.copy_from_slice(&header_bytes[4..8]);
+                    let mut name_len = [0_u8; 4];
+                    name_len.copy_from_slice(&header_bytes[12..16]);
+                    let wd = i32::from_le_bytes(wd);
+                    let mask = u32::from_le_bytes(mask);
+                    let name_len = u32::from_le_bytes(name_len) as usize;
+                    at += HEADER_LEN;
+                    // The event name is relative to the watched directory; for
+                    // a file watch the name is empty and the path is the wd's
+                    // directory. We record the watched path itself (the plan
+                    // maps F → crate C; the full path is the watched one).
+                    if name_len > 0 && at + name_len <= n {
+                        at += name_len;
+                    }
+                    if mask & IN_Q_OVERFLOW != 0 {
+                        events.push(WatchEvent {
+                            path: None,
+                            overflow: true,
+                        });
+                    } else {
+                        let path = wd_to_path.get(&wd).cloned();
+                        events.push(WatchEvent {
+                            path,
+                            overflow: false,
+                        });
+                    }
+                }
+                if n < buf.len() {
+                    break;
+                }
+            }
+            Ok(events)
+        }
+    }
+
+    impl Drop for WatchBackend {
+        fn drop(&mut self) {
+            let Self::Linux { fd, .. } = self;
+            // SAFETY: close takes a valid fd; double-close is benign here.
+            unsafe {
+                close(*fd);
+            }
+        }
+    }
+
+    /// Wait up to `timeout` for `fd` to be readable. Returns `false` on
+    /// timeout.
+    fn poll_readable(fd: i32, timeout: Duration) -> Result<bool, Error> {
+        let mut fds = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let secs = i32::try_from(timeout.as_secs()).unwrap_or(i32::MAX);
+        let nsecs = i32::try_from(timeout.subsec_nanos()).unwrap_or(0);
+        // poll uses a millisecond int timeout; `secs` is already capped at
+        // `i32::MAX`, so the saturated sum cannot overflow it.
+        let ms = secs.saturating_mul(1000).saturating_add(nsecs / 1_000_000);
+        // SAFETY: poll takes a pollfd array pointer and a count; both valid.
+        let rc = unsafe { libc::poll(std::ptr::addr_of_mut!(fds), 1, ms) };
+        if rc < 0 {
+            return Err(Error::Io(io::Error::last_os_error().to_string()));
+        }
+        Ok(rc > 0 && (fds.revents & libc::POLLIN) != 0)
+    }
+
+    /// Convert a path to a `CString` for the inotify syscalls.
+    fn path_to_c(path: &Path) -> Result<std::ffi::CString, Error> {
+        std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| Error::Io("path contains a NUL byte".to_string()))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl WatchBackend {
+    pub(super) fn new() -> Result<Self, Error> {
+        Ok(Self::Other)
+    }
+    pub(super) fn add(&mut self, _path: &Path) -> Result<(), Error> {
+        Ok(())
+    }
+    pub(super) fn poll(&mut self, _timeout: Duration) -> Result<Vec<WatchEvent>, Error> {
+        Ok(Vec::new())
+    }
+}
+
+/// The §2.1 no-op path: the rebuild is a no-op iff the watcher's generation
+/// matches the generation stamped on the certificate stored under `cert_key`.
+///
+/// One integer compare plus one CAS probe — no stat sweep, no Cargo
+/// resolution. Returns `Ok(true)` when the generation matches, `Ok(false)`
+/// when it does not, and an error when the certificate is absent or malformed.
+///
+/// # Errors
+///
+/// Returns [`Error::NotFound`] when the certificate is absent, and
+/// [`Error::Integrity`] when the stored record is not a certificate.
+pub fn no_op<S>(watcher: &Watcher, store: &S, cert_key: &Key) -> Result<bool, Error>
+where
+    S: Store + ?Sized,
+{
+    let Some((tag, bytes)) = store.get(cert_key)? else {
+        return Err(Error::NotFound);
+    };
+    let (kind, _) = Tag::unpack(tag).ok_or(Error::Integrity)?;
+    if kind != Tag::Certificate {
+        return Err(Error::Integrity);
+    }
+    let cert = Certificate::decode(&bytes)?;
+    Ok(cert.generation() == watcher.generation())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Certificate, Key};
+
+    fn rl(seed: u8) -> Key {
+        Key::domain("smelt cert test", &[&[seed]])
+    }
+
+    #[test]
+    fn certificate_round_trips() {
+        let cert = Certificate::new(3, rl(1));
+        let bytes = cert.encode();
+        let reopened = Certificate::decode(&bytes).unwrap();
+        assert_eq!(reopened, cert);
+        assert_eq!(reopened.key(), cert.key());
+    }
+
+    #[test]
+    fn certificate_decode_rejects_bad_magic() {
+        let mut bytes = Certificate::new(1, rl(2)).encode();
+        bytes[0] = 0;
+        assert!(Certificate::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn certificate_decode_rejects_truncated() {
+        let bytes = Certificate::new(1, rl(3)).encode();
+        assert!(Certificate::decode(&bytes[..10]).is_err());
+    }
+
+    #[test]
+    fn certificate_key_is_stable_and_distinct() {
+        let a = Certificate::new(1, rl(1));
+        let b = Certificate::new(2, rl(1));
+        let c = Certificate::new(1, rl(2));
+        assert_eq!(a.key(), a.key());
+        assert_ne!(a.key(), b.key(), "generation must discriminate");
+        assert_ne!(a.key(), c.key(), "read-list must discriminate");
+    }
+}
