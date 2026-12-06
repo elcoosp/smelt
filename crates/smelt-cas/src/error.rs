@@ -1,0 +1,75 @@
+//! Store errors. A value is returned only when its slot, segment, and record
+//! checks agree. Anything torn or rotten is an error, never a silent byte.
+
+use std::fmt;
+
+/// Failure from the content-addressed store or a filesystem helper it owns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The buffer ended before a header, index, or payload.
+    Truncated,
+    /// A magic or format field was not a version this crate writes.
+    BadMagic,
+    /// A checksum did not match the bytes it covers.
+    BadCrc,
+    /// An offset was not aligned to the format's granule.
+    Align,
+    /// A length or offset did not fit in the field that stores it.
+    Overflow,
+    /// A segment or record failed an internal consistency check.
+    Integrity,
+    /// Served bytes did not match the key or the reference model.
+    WrongBytes,
+    /// Every checksum-valid slot failed segment verification.
+    Torn,
+    /// A commit was attempted after [`crate::MemoryStore::seal`].
+    Sealed,
+    /// The mapping could not grow to hold the next segment.
+    Full,
+    /// A remote publish contained a machine-local path.
+    Machine,
+    /// A signed statement failed verification before its body was fetched.
+    Signature,
+    /// The statement body did not match the signed digest.
+    Recompute,
+    /// A filesystem call failed. The string is the source message.
+    Io(String),
+    /// A record claimed a layout this decoder does not accept.
+    Layout,
+    /// The caller asked for a key that is not committed.
+    NotFound,
+    /// Two restores or publishes disagreed on an immutable record.
+    Conflict,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => formatter.write_str("truncated CAS record"),
+            Self::BadMagic => formatter.write_str("unrecognized CAS magic"),
+            Self::BadCrc => formatter.write_str("CAS checksum mismatch"),
+            Self::Align => formatter.write_str("CAS offset is not aligned"),
+            Self::Overflow => formatter.write_str("CAS length overflowed its field"),
+            Self::Integrity => formatter.write_str("CAS segment failed verification"),
+            Self::WrongBytes => formatter.write_str("CAS served bytes that disagree with the key"),
+            Self::Torn => formatter.write_str("torn CAS head; no committed generation verified"),
+            Self::Sealed => formatter.write_str("CAS generation is sealed"),
+            Self::Full => formatter.write_str("CAS mapping is full"),
+            Self::Machine => formatter.write_str("remote publish contains a machine path"),
+            Self::Signature => formatter.write_str("signed CAS statement failed verification"),
+            Self::Recompute => formatter.write_str("sampled recompute disagreed with the statement"),
+            Self::Io(message) => formatter.write_str(message),
+            Self::Layout => formatter.write_str("CAS record layout is not valid"),
+            Self::NotFound => formatter.write_str("CAS key is not committed"),
+            Self::Conflict => formatter.write_str("CAS record conflict"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value.to_string())
+    }
+}

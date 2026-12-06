@@ -1,0 +1,48 @@
+//! `smelt-cas` is the single storage primitive for SMELT-CORE.
+//!
+//! One mapping holds the two-slot head, immutable segments, the chunk tier,
+//! and every record the rest of the engine stores. Lookup of a committed key
+//! is a memory probe: interpolation over the segment index, then bisection.
+//! A commit flips the inactive head slot only after the segment digest and
+//! `CRC32C` are in place, so a torn write is ignored and never served.
+
+#![deny(clippy::pedantic)]
+
+mod cert;
+mod chunk;
+mod crc;
+mod du;
+mod engine;
+mod error;
+mod filemap;
+mod format;
+mod index;
+mod memory;
+mod model;
+mod remote;
+mod restore;
+mod segment;
+mod sim;
+
+pub use cert::{Certificate, Groups};
+pub use chunk::{CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, Chunk, cut};
+pub use crc::crc32c;
+pub use du::{Usage, usage};
+pub use error::Error;
+pub use filemap::FileStore;
+pub use format::{
+    ARENA_OFF, EXEC_BIT, FORMAT_VERSION, HEAD_BYTES, IndexEntry, Key, NAMESPACE, SLOT_LEN,
+    SegFooter, SegHeader, Tag, exec_bit,
+};
+pub use index::lookup;
+pub use memory::MemoryStore;
+pub use model::ReferenceModel;
+pub use remote::{RemoteClient, SignedStatement, SigningSecret};
+pub use restore::{Method, restore_record};
+pub use sim::{Report, Violation, drive, planted_slot_crc};
+
+/// Bytes reserved for the head before the first segment.
+#[must_use]
+pub const fn head_gap() -> usize {
+    ARENA_OFF
+}

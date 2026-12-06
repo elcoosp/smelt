@@ -1,0 +1,17 @@
+[package]
+name = "smelt-cas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Content-addressed store for SMELT-CORE: two-slot commit, segments, chunks, GC."
+
+[dependencies]
+blake3.workspace = true
+bytemuck.workspace = true
+ed25519-dalek.workspace = true
+libc.workspace = true
+
+[lints]
+workspace = true
