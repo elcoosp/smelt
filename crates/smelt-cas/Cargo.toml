@@ -38,3 +38,11 @@ harness = false
 [[bench]]
 name = "watch"
 harness = false
+
+[[bench]]
+name = "release"
+harness = false
+
+[[bench]]
+name = "test_selection"
+harness = false
