@@ -84,6 +84,9 @@ impl Store for FileStore {
     fn compact(&mut self) -> Result<usize, Error> {
         self.engine.compact()
     }
+    fn collect(&mut self, keep: &std::collections::BTreeSet<Key>) -> Result<usize, Error> {
+        self.engine.collect(keep)
+    }
     fn len(&self) -> usize {
         self.engine.len()
     }
