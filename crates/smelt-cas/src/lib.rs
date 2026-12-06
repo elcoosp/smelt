@@ -8,7 +8,6 @@
 
 #![deny(clippy::pedantic)]
 
-mod cert;
 mod chunk;
 mod crc;
 mod du;
@@ -19,15 +18,14 @@ mod format;
 mod index;
 mod memory;
 mod model;
-mod remote;
 mod restore;
 mod segment;
 mod sim;
 
-pub use cert::{Certificate, Groups};
 pub use chunk::{CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, Chunk, cut};
 pub use crc::crc32c;
 pub use du::{Usage, usage};
+pub use engine::Store;
 pub use error::Error;
 pub use filemap::FileStore;
 pub use format::{
@@ -37,9 +35,8 @@ pub use format::{
 pub use index::lookup;
 pub use memory::MemoryStore;
 pub use model::ReferenceModel;
-pub use remote::{RemoteClient, SignedStatement, SigningSecret};
 pub use restore::{Method, restore_record};
-pub use sim::{Report, Violation, drive, planted_slot_crc};
+pub use sim::{Report, Violation, drive, planted_slot_crc, slot_crc_schedule};
 
 /// Bytes reserved for the head before the first segment.
 #[must_use]
