@@ -129,17 +129,11 @@ mod tests {
             *byte = u8::try_from((s ^ u64::try_from(i).unwrap_or(0)) >> 56).unwrap_or(0);
         }
         let chunks = cut(&body);
+        let max_len = u32::try_from(CHUNK_MAX).expect("CHUNK_MAX fits u32");
+        let min_len = u32::try_from(CHUNK_MIN).expect("CHUNK_MIN fits u32");
+        assert!(chunks.iter().all(|c| c.len <= max_len));
         assert!(
-            chunks
-                .iter()
-                .all(|c| c.len <= u32::try_from(CHUNK_MAX).unwrap_or_default())
-        );
-        assert!(
-            chunks
-                .iter()
-                .rev()
-                .skip(1)
-                .all(|c| c.len >= u32::try_from(CHUNK_MIN).unwrap_or_default()),
+            chunks.iter().rev().skip(1).all(|c| c.len >= min_len),
             "every non-final chunk must respect CHUNK_MIN"
         );
         assert_eq!(
