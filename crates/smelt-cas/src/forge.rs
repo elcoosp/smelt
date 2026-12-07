@@ -962,7 +962,16 @@ fn encode_aarch64_inst(
         // verify() rejects unknown discriminants before encode runs.
         return Err(Error::Integrity);
     };
-    let reg = |handle: u32| -> u32 { aarch64_reg(alloc.reg_of(handle).unwrap_or(0)) };
+    // verify() proved every used handle is defined, and the allocator bound
+    // every defined handle — a miss here is an invariant break, never a
+    // silent register 0 in the machine code (§3.6 invariant 5).
+    let reg = |handle: u32| -> u32 {
+        aarch64_reg(
+            alloc
+                .reg_of(handle)
+                .expect("verify() proved every used handle is allocated"),
+        )
+    };
     match op {
         Op::Nop => {
             out.push(0xD503_201F);
@@ -1036,7 +1045,16 @@ fn encode_aarch64_control(
     let Some(op) = inst.op_enum() else {
         return Err(Error::Integrity);
     };
-    let reg = |handle: u32| -> u32 { aarch64_reg(alloc.reg_of(handle).unwrap_or(0)) };
+    // verify() proved every used handle is defined, and the allocator bound
+    // every defined handle — a miss here is an invariant break, never a
+    // silent register 0 in the machine code (§3.6 invariant 5).
+    let reg = |handle: u32| -> u32 {
+        aarch64_reg(
+            alloc
+                .reg_of(handle)
+                .expect("verify() proved every used handle is allocated"),
+        )
+    };
     let target_block = |inst: &Inst| -> Result<u64, Error> {
         let target = u32::try_from(inst.imm).map_err(|_| Error::Layout)?;
         block_starts.get(&target).copied().ok_or(Error::Layout)
@@ -1106,8 +1124,14 @@ fn encode_x86_64_inst(
         // verify() rejects unknown discriminants before encode runs.
         return Err(Error::Integrity);
     };
+    // verify() proved every used handle is defined, and the allocator bound
+    // every defined handle — a miss here is an invariant break, never a
+    // silent register 0 in the machine code (§3.6 invariant 5).
     let reg = |handle: u32| -> u8 {
-        X86_REGS[usize::try_from(alloc.reg_of(handle).unwrap_or(0)).unwrap_or(0)]
+        let index = alloc
+            .reg_of(handle)
+            .expect("verify() proved every used handle is allocated");
+        X86_REGS[usize::try_from(index).unwrap_or(0)]
     };
     match op {
         Op::Nop => {
@@ -1196,8 +1220,14 @@ fn encode_x86_64_control(
     let Some(op) = inst.op_enum() else {
         return Err(Error::Integrity);
     };
+    // verify() proved every used handle is defined, and the allocator bound
+    // every defined handle — a miss here is an invariant break, never a
+    // silent register 0 in the machine code (§3.6 invariant 5).
     let reg = |handle: u32| -> u8 {
-        X86_REGS[usize::try_from(alloc.reg_of(handle).unwrap_or(0)).unwrap_or(0)]
+        let index = alloc
+            .reg_of(handle)
+            .expect("verify() proved every used handle is allocated");
+        X86_REGS[usize::try_from(index).unwrap_or(0)]
     };
     let mov_rr = |out: &mut Vec<u8>, dst: u8, src: u8| {
         // MOV r/m64, r64: REX.W 89 /r — src in the reg field, dst in rm.
@@ -1281,6 +1311,14 @@ fn encode_x86_64_control(
 /// Returns [`Error::Ssa`] when the body fails SSA verification,
 /// [`Error::Pressure`] when live values exceed [`REGISTERS`], and
 /// [`Error::Layout`] when a branch offset does not fit its immediate field.
+///
+/// # Panics
+///
+/// Panics only on an allocator invariant break — a used handle the regalloc
+/// never bound. [`verify`] proves every used handle is defined and the
+/// allocator binds every defined handle, so the panic names a broken
+/// invariant rather than letting the encoding serve a silent register 0
+/// (§3.6 invariant 5).
 pub fn emit(
     body: &Body,
     compile_id: &CompileId,
@@ -1352,7 +1390,7 @@ pub fn emit(
                 let assigned = X86_REGS[usize::try_from(
                     alloc
                         .reg_of(u32::try_from(arg).unwrap_or(NO_VALUE))
-                        .unwrap_or(0),
+                        .expect("the fixture allocates every argument slot"),
                 )
                 .unwrap_or(0)];
                 // Arrival registers (rdi/rsi) are never in the allocatable
