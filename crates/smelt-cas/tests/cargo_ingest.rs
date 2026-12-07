@@ -226,7 +226,7 @@ fn demo_index(graph: &Graph, key: smelt_cas::Key) -> usize {
 #[test]
 fn graph_encodes_and_stores_deterministically() {
     let graph = ingest(LOCK, MANIFEST);
-    let bytes = graph.encode();
+    let bytes = graph.encode().expect("a real graph fits its fields");
 
     let mut store = MemoryStore::new();
     let key = smelt_cas::Key::of(&bytes);
