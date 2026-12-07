@@ -104,3 +104,11 @@ harness = false
 [[bench]]
 name = "fallback"
 harness = false
+
+[[bench]]
+name = "metadata"
+harness = false
+
+[[bench]]
+name = "incremental"
+harness = false
