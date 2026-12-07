@@ -226,7 +226,8 @@ pub struct SegHeader {
 pub struct IndexEntry {
     /// Record key.
     pub key: [u8; 32],
-    /// `offset >> 4` in bits 0..40 and the packed tag in bits 40..56.
+    /// `offset >> 4` in bits 0..40, the packed tag in bits 40..56, and
+    /// [`COLD_BIT`] in bit 56.
     pub place: u64,
     /// Payload length in bytes.
     pub len: u32,
@@ -280,6 +281,24 @@ pub fn unpack_place(place: u64) -> (u64, u16) {
     let tag_bits = (place >> PLACE_OFFSET_BITS) & u64::from(u16::MAX);
     let tag = u16::try_from(tag_bits).unwrap_or(0);
     (offset, tag)
+}
+
+/// Bit 56 of a packed place: the record's payload is stored in the cold
+/// tier — zstd-compressed on the wire, decompressed before it is served
+/// (§2.2.5 "Cold tier zstd; edit-loop records raw"). The bit sits above the
+/// packed tag, so [`unpack_place`] never sees it.
+pub const COLD_BIT: u64 = 1 << 56;
+
+/// Marks a packed place as cold-tier stored.
+#[must_use]
+pub const fn place_mark_cold(place: u64) -> u64 {
+    place | COLD_BIT
+}
+
+/// Whether a packed place marks a cold-tier record.
+#[must_use]
+pub const fn place_is_cold(place: u64) -> bool {
+    place & COLD_BIT != 0
 }
 
 /// On-media head slot.
