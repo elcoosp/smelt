@@ -70,3 +70,11 @@ harness = false
 [[bench]]
 name = "sched"
 harness = false
+
+[[bench]]
+name = "speculate"
+harness = false
+
+[[bench]]
+name = "bounds"
+harness = false
