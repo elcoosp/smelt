@@ -25,7 +25,7 @@ pub enum Method {
 
 /// Restore `bytes` to `dest`, preferring `method`, and set the executable bit
 /// when `executable` is set. Returns the method used, which may differ from
-/// the preference when the filesystem refuses the [`CoW`](CoW) path (then
+/// the preference when the filesystem refuses the `CoW` path (then
 /// [`Copy`]).
 ///
 /// [`Copy`]: Method::Copy
