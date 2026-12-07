@@ -79,6 +79,8 @@ fn main() {
         slots: PATCHES as usize * 128,
         rodata: 4096,
         got_entries: 8,
+        data: 64,
+        unwind: 8192,
     };
     let mut image = Image::in_memory(plan).expect("the bench image must map");
     image.link(&fixture(1)).expect("the bench link must bind");
