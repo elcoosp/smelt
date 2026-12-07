@@ -110,8 +110,12 @@ fn set_exec_bit_unix(_dest: &Path, _executable: bool) -> Result<(), Error> {
     Ok(())
 }
 
+/// The §2.2.4 ladder's zero-copy clone rung: `FICLONERANGE` on Linux,
+/// `clonefile` on macOS, `None` where neither is available (the caller falls
+/// back to the copy rung). Shared with the §2.5.6 incremental release
+/// export's `clonefile(prev)` rung.
 #[cfg(unix)]
-fn clone_file(src: &Path, dest: &Path, len: usize) -> Option<()> {
+pub(crate) fn clone_file(src: &Path, dest: &Path, len: usize) -> Option<()> {
     clone_file_platform(src, dest, len)
 }
 
