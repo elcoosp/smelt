@@ -1,0 +1,111 @@
+//! The `smelt why [crate]` command: §1.4's recorded-reads explanation.
+//!
+//! > "read the record's read-list + key; diff against the prior build's key
+//! >  group by group (source, deps, env, link, flags); print the group(s)
+//! >  that changed and the specific input digests. Answers 'why did this
+//! >  rerun' from recorded reads, never by guessing."
+//!
+//! The diff is the cas `explain` decision core over the two latest
+//! generations' records; this module renders it, and with a `[crate]`
+//! argument scopes the answer to one package.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use smelt_cas::Group;
+use smelt_driver::{DriverError, WhySummary, run_why};
+
+/// Run `smelt why [package]` over the working directory and render the
+/// recorded diff.
+///
+/// # Errors
+///
+/// Returns the driver's failure (no generation yet, broken certificate
+/// chain, storage failure).
+pub fn run(package: Option<String>) -> Result<String, DriverError> {
+    let root = std::env::current_dir().map_err(|error| {
+        DriverError::Io(format!("the working directory is unreadable: {error}"))
+    })?;
+    run_at(&root, package)
+}
+
+/// Run `smelt why` over an explicit root (the tests' entry).
+///
+/// # Errors
+///
+/// Returns the driver's failure.
+pub fn run_at(root: &PathBuf, package: Option<String>) -> Result<String, DriverError> {
+    let summary = run_why(root)?;
+    Ok(render(&root, &summary, package.as_deref()))
+}
+
+/// The report the command prints: one block per unit, the changed groups
+/// first, the rerun verdict attached.
+fn render(root: &std::path::Path, summary: &WhySummary, package: Option<&str>) -> String {
+    let mut text = String::new();
+    let _ = writeln!(text, "smelt why {}", root.display());
+    let reran = summary.units.len();
+    let _ = writeln!(text, "units in the latest generation: {reran}");
+    let mut scoped = 0_usize;
+    for unit in &summary.units {
+        if let Some(package) = package
+            && unit.package != package
+        {
+            continue;
+        }
+        scoped += 1;
+        let _ = writeln!(
+            text,
+            "  {} {} ({}): {}",
+            unit.package,
+            unit.name,
+            if unit.rebuilt { "reran" } else { "unchanged" },
+            group_line(&unit.report)
+        );
+        for group in Group::ALL {
+            let diff = unit.report.group(group);
+            if let smelt_cas::GroupDiff::Changed { added, removed } = diff {
+                let _ = writeln!(
+                    text,
+                    "    {} changed: +{} -{}",
+                    group_name(group),
+                    added.len(),
+                    removed.len()
+                );
+                for key in removed {
+                    let _ = writeln!(text, "      - {key}");
+                }
+                for key in added {
+                    let _ = writeln!(text, "      + {key}");
+                }
+            }
+        }
+    }
+    if let Some(package) = package {
+        let _ = writeln!(text, "scoped to package `{package}`: {scoped} unit(s)");
+    }
+    text
+}
+
+fn group_line(report: &smelt_cas::WhyReport) -> String {
+    let changed = report.changed();
+    if changed.is_empty() {
+        "no group changed".to_owned()
+    } else {
+        changed
+            .iter()
+            .map(|group| group_name(*group))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn group_name(group: Group) -> &'static str {
+    match group {
+        Group::Source => "source",
+        Group::Deps => "deps",
+        Group::Env => "env",
+        Group::Link => "link",
+        Group::Flags => "flags",
+    }
+}
