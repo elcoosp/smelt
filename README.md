@@ -1,4 +1,4 @@
-# smelt-cas
+# smelt
 
 The single storage primitive and stable seam set for SMELT-CORE, a
 speed-of-light Rust build & run engine. `docs/ARCHITECTURE.md` is the
