@@ -10,11 +10,15 @@
 //! (§2.1), the two-phase FE/CG scheduler gates a crate's front-end on its
 //! dependencies' metadata — never their codegen — so codegen overlaps the
 //! next front-end (§2.3.6), `smelt du`'s private-byte accounting counts
-//! shared clones once, and the remote CAS verifies a signed statement before
-//! a byte is fetched.
+//! shared clones once, the remote CAS verifies a signed statement before
+//! a byte is fetched, `smelt watch`'s speculate-on-save restarts the edited
+//! crate's speculative front-end per save and hands a build its already-done
+//! front-end (§1.4 2b–3), and the §4.2 launch-gate bounds harness checks
+//! every §4.1 budget against its measurement.
 
 #![deny(clippy::pedantic)]
 
+mod bounds;
 mod chunk;
 mod content_key;
 mod crc;
@@ -36,10 +40,15 @@ mod restore;
 mod sched;
 mod segment;
 mod sim;
+mod speculate;
 mod testsel;
 mod watch;
 mod why;
 
+pub use bounds::{
+    BLAZE_TOLERANCE_PCT, BoundsReport, BoundsViolation, Measurement, Metric, bounds_fixture,
+    bounds_key, drive_bounds, planted_over_budget,
+};
 pub use chunk::{CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, Chunk, cut};
 pub use content_key::{COMPILE_KEY_LABEL, CompileId, Panic, Producer, Target, Tier, compile_key};
 pub use crc::crc32c;
@@ -80,6 +89,11 @@ pub use sched::{
     planted_partial_visible, planted_wrong_edge,
 };
 pub use sim::{Report, Violation, drive, planted_slot_crc, slot_crc_schedule};
+pub use speculate::{
+    SPECULATE_STEPS, SpecOp, SpecReport, SpecSession, SpecViolation, drive_speculate,
+    planted_rebuild, planted_stale_serve, speculate_debounce_schedule, speculate_schedule,
+    speculation_key,
+};
 pub use testsel::{CodeId, Postings, Select, select};
 pub use watch::{Certificate, Watcher, no_op};
 pub use why::{Group, GroupDiff, ReadList, Why, WhyReport, explain};
