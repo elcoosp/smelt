@@ -1,0 +1,1609 @@
+//! The Forge SSA IR and the `-O0` emit pipeline — `smelt-codegen`'s stable seam.
+//!
+//! §2.4.3 "Forge SSA emitter, two opt levels" of `docs/ARCHITECTURE.md`:
+//!
+//! > "-O0 (dev): MIR → Forge SSA IR (32-byte insts, u32 handles) → isel →
+//! >  regalloc → direct encoding. ~30–50 µs/function. No assembler, no
+//! >  textual round-trip."
+//!
+//! §4.2's M2 deliverable names the emitter outright: "`smelt-codegen`
+//! (content-key, Forge `-O0`)". [`compile_key`] ships the compile identity
+//! that keys the emitted record; this module ships the emitter that produces
+//! it. Producing the normalized MIR body from live rustc is the nightly
+//! `rustc_middle` work of the backend (the same deferral [`testsel.rs`]
+//! documents for `CodeId`); everything from that body onward is here and runs
+//! on stable Rust: the 32-byte [`Inst`] record with `u32` value handles, the
+//! SSA verifier ([`verify`]), the linear-scan register allocator over
+//! last-use live ranges ([`regalloc`]), and [`emit`], which writes machine
+//! encodings straight into an [`Ingot`] — no assembler, no textual
+//! round-trip, and a second run emits byte-identical bytes (§3.6 invariant
+//! 3). Cross-function calls reserve the §2.5.3 GOT-trampoline span and carry
+//! an `AdrpLdrGot` (`AArch64`) or `RipRel` (x86-64) relocation naming the
+//! callee symbol, so the §2.5 image links a forged ingot without any
+//! emitter-side knowledge of placement ([`Image::link`] writes the §2.5.3
+//! trampoline at the reserved span).
+//!
+//! Design decisions where the plan names a mechanism but not a rule:
+//!
+//! * **The ISA subset is minimal and asserted.** §2.5.3 pins the relocation
+//!   encoders ("assert these base words in tests"); it does not pin the
+//!   arithmetic subset. The `-O0` isel selects one fixed encoding per SSA op
+//!   (`MOVZ`/`MOVK` materialization, shifted-register `ADD`/`SUB`, `MUL`,
+//!   `SUBS`+`CSET` compare, `LDR`/`STR`, `SUBS`+`B.LT`+`BRK` bounds check,
+//!   `CBZ`/`B`/`RET` control flow; x86-64 `MOV`/`ADD`/`SUB`/`IMUL`/`CMP`/
+//!   `SETL`/`TEST`+`JE`/`JMP`/`UD2`/`CALL`/`RET`), and the acceptance tests
+//!   assert every base word, so a wrong encoding fails in `tests/m2_forge.rs`
+//!   rather than on the target.
+//! * **Registers.** Eight values are allocatable (`AArch64` x2–x9, x86-64
+//!   rbx/rbp/r8–r13); incoming args arrive in x0/x1 or rdi/rsi and move out
+//!   in a two-move prologue, and call machinery clobbers x0/x1/x16 or
+//!   rax/rcx/rdx — none of those are ever allocated. Pressure beyond eight
+//!   is [`ForgeViolation::RegisterPressure`]; spilling is the nightly
+//!   backend's register allocator, not this seam.
+//! * **Calls.** A call site reserves the §2.5.3 trampoline span (12 B
+//!   `AArch64`) or the `CALL rel32` span (5 B x86-64) as nops plus one
+//!   relocation naming the callee symbol; the §2.5 image writes the real
+//!   encoding at link. The plan's "args in x0/x1, result in x0" convention
+//!   (§2.5.3 trampoline target register) is this seam's mini-ABI, documented
+//!   here because no plan section names one.
+//! * **Branches are position-independent.** Intra-body `Br`/`Bz` carry their
+//!   offset in the instruction word itself (§2.5.3 relocations address
+//!   cross-image patching, not intra-image control flow), so the emitted
+//!   bytes are pure functions of the body — the determinism invariant.
+//!
+//! The oracle ([`drive_forge`]) holds the pipeline to §3.6 invariant 3
+//! (determinism) and §3.7's planted-bug discipline: the SSA verifier catches
+//! a read-before-def, a double assign, and a dangling handle
+//! ([`planted_read_before_def`], [`planted_double_assign`],
+//! [`planted_dangling_handle`]), and the register allocator's liveness check
+//! catches an allocator that ignores live ranges
+//! ([`planted_register_overwrite`]).
+//!
+//! [`compile_key`]: crate::compile_key
+//! [`testsel.rs`]: crate::CodeId
+//! [`Image::link`]: crate::Image::link
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::content_key::CompileId;
+use crate::content_key::{Panic, Producer, Target, Tier, compile_key};
+use crate::error::Error;
+use crate::format::Key;
+use crate::ingot::{Ingot, IngotBuilder, Reloc, RelocKind};
+
+/// The byte length of one Forge SSA instruction. §2.4.3: "(32-byte insts,
+/// u32 handles)".
+pub const INST_BYTES: usize = 32;
+
+/// The number of allocatable registers. §2.4.3 names regalloc as a stage but
+/// no register count; the seam allocates eight values (`AArch64` x2–x9,
+/// x86-64 rbx/rbp/r8–r13).
+pub const REGISTERS: usize = 8;
+
+/// The maximum incoming-argument count: args arrive in x0/x1 (or rdi/rsi),
+/// the two call-argument registers this seam's mini-ABI reserves.
+pub const MAX_ARGS: usize = 2;
+
+/// The fixture callee symbol the §2.5.3 relocation targets.
+pub const CALLED_SYMBOL: u64 = 0x5E17;
+
+/// The dst sentinel: an instruction that produces no value.
+pub const NO_VALUE: u32 = u32::MAX;
+
+/// A Forge SSA opcode. §2.4.3: "MIR → Forge SSA IR (32-byte insts, u32
+/// handles)". The set covers the ops the `-O0` isel selects for: pure
+/// arithmetic, memory through a pointer, a bounds-style guard, a GOT call,
+/// and intra-body control flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum Op {
+    /// Nothing; the `-O2` passes ([`crate::passes`]) replace dead
+    /// instructions with it.
+    Nop = 0,
+    /// `dst = imm` — a 64-bit constant.
+    Const = 1,
+    /// `dst = a + b`.
+    Add = 2,
+    /// `dst = a - b`.
+    Sub = 3,
+    /// `dst = a * b`.
+    Mul = 4,
+    /// `dst = (a < b) as u64`.
+    CmpLt = 5,
+    /// `dst = memory[a]` — a load through a pointer value.
+    Load = 6,
+    /// `memory[a] = b` — a store through a pointer value; no dst.
+    Store = 7,
+    /// Trap unless `a < b` — the bounds-style guard; no dst.
+    Check = 8,
+    /// `dst = call symbol(a, b)` — a GOT-indirect call (§2.5.1 invariant 1).
+    Call = 9,
+    /// Jump to block `imm`; no dst, terminator.
+    Br = 10,
+    /// Jump to block `imm` when `a == 0`, else fall through; no dst,
+    /// terminator.
+    Bz = 11,
+    /// Return `a`; no dst, terminator.
+    Ret = 12,
+}
+
+impl Op {
+    /// Numeric discriminant written into [`Inst::op`].
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        self as u32
+    }
+
+    /// Inverse of [`code`](Self::code). Unknown codes are rejected.
+    #[must_use]
+    pub const fn from_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Nop),
+            1 => Some(Self::Const),
+            2 => Some(Self::Add),
+            3 => Some(Self::Sub),
+            4 => Some(Self::Mul),
+            5 => Some(Self::CmpLt),
+            6 => Some(Self::Load),
+            7 => Some(Self::Store),
+            8 => Some(Self::Check),
+            9 => Some(Self::Call),
+            10 => Some(Self::Br),
+            11 => Some(Self::Bz),
+            12 => Some(Self::Ret),
+            _ => None,
+        }
+    }
+
+    /// Whether the op reads the `a` operand.
+    #[must_use]
+    pub const fn reads_a(self) -> bool {
+        match self {
+            Self::Nop | Self::Const | Self::Br => false,
+            Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::CmpLt
+            | Self::Load
+            | Self::Store
+            | Self::Check
+            | Self::Call
+            | Self::Bz
+            | Self::Ret => true,
+        }
+    }
+
+    /// Whether the op reads the `b` operand.
+    #[must_use]
+    pub const fn reads_b(self) -> bool {
+        match self {
+            Self::Nop | Self::Const | Self::Br | Self::Bz | Self::Ret | Self::Load => false,
+            Self::Add
+            | Self::Sub
+            | Self::Mul
+            | Self::CmpLt
+            | Self::Store
+            | Self::Check
+            | Self::Call => true,
+        }
+    }
+
+    /// Whether the op defines a value (its `dst`).
+    #[must_use]
+    pub const fn defines_dst(self) -> bool {
+        matches!(
+            self,
+            Self::Const | Self::Add | Self::Sub | Self::Mul | Self::CmpLt | Self::Load | Self::Call
+        )
+    }
+
+    /// Whether the op ends its block (§2.4.3 control flow).
+    #[must_use]
+    pub const fn is_terminator(self) -> bool {
+        matches!(self, Self::Br | Self::Bz | Self::Ret)
+    }
+
+    /// The ops whose effect depends on how many times they run — the set
+    /// the `-O2` passes ([`crate::passes`]) may neither merge nor hoist.
+    #[must_use]
+    pub const fn is_impure(self) -> bool {
+        matches!(self, Self::Load | Self::Store | Self::Call | Self::Check)
+    }
+}
+
+/// One Forge SSA instruction: the fixed 32-byte record §2.4.3 pins.
+///
+/// `bytemuck::Pod+Zeroable` so a body moves as a flat slice exactly like the
+/// ingot header — no deserialize. The fields a given op does not use are
+/// zero; [`Op`] documents which operands each op reads and whether it
+/// defines `dst`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct Inst {
+    /// The [`Op`] discriminant.
+    pub op: u32,
+    /// The block the instruction sits in. Blocks are contiguous ascending
+    /// runs; a block ends at its terminator ([`Op::Br`], [`Op::Bz`],
+    /// [`Op::Ret`]).
+    pub block: u32,
+    /// 64-bit immediate: the [`Op::Const`] value, the [`Op::Br`]/[`Op::Bz`]
+    /// target block, or the [`Op::Call`] callee symbol. Aligned to 8 so the
+    /// record carries no padding.
+    pub imm: u64,
+    /// The value the op defines, or [`NO_VALUE`] when it defines none.
+    pub dst: u32,
+    /// First operand: a value handle (or, for [`Op::Br`], unused).
+    pub a: u32,
+    /// Second operand: a value handle.
+    pub b: u32,
+    /// Reserved for op-specific extension; always zero on this seam.
+    pub aux: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Inst>() == INST_BYTES);
+    assert!(core::mem::offset_of!(Inst, op) == 0);
+    assert!(core::mem::offset_of!(Inst, block) == 4);
+    assert!(core::mem::offset_of!(Inst, imm) == 8);
+    assert!(core::mem::offset_of!(Inst, dst) == 16);
+    assert!(core::mem::offset_of!(Inst, a) == 20);
+    assert!(core::mem::offset_of!(Inst, b) == 24);
+    assert!(core::mem::offset_of!(Inst, aux) == 28);
+};
+
+impl Inst {
+    /// The opcode, or `None` when the stored discriminant is unknown.
+    #[must_use]
+    pub const fn op_enum(self) -> Option<Op> {
+        Op::from_code(self.op)
+    }
+
+    /// The handle the instruction defines, when its op defines one.
+    #[must_use]
+    pub const fn defines(&self) -> Option<u32> {
+        match Op::from_code(self.op) {
+            Some(op) if op.defines_dst() => Some(self.dst),
+            _ => None,
+        }
+    }
+
+    /// Rewrite the defined handle (the `-O2` passes re-number bodies).
+    #[must_use]
+    pub const fn with_dst(self, dst: u32) -> Self {
+        let mut inst = self;
+        inst.dst = dst;
+        inst
+    }
+
+    /// Rewrite the `a` operand.
+    #[must_use]
+    pub const fn with_a(self, a: u32) -> Self {
+        let mut inst = self;
+        inst.a = a;
+        inst
+    }
+
+    /// Rewrite the `b` operand.
+    #[must_use]
+    pub const fn with_b(self, b: u32) -> Self {
+        let mut inst = self;
+        inst.b = b;
+        inst
+    }
+
+    /// A [`Op::Nop`] in `block`.
+    #[must_use]
+    pub const fn nop(block: u32) -> Self {
+        Self {
+            op: Op::Nop.code(),
+            block,
+            imm: 0,
+            dst: NO_VALUE,
+            a: 0,
+            b: 0,
+            aux: 0,
+        }
+    }
+
+    /// A [`Op::Const`] in `block` defining `imm`.
+    #[must_use]
+    pub const fn const_(block: u32, imm: u64) -> Self {
+        Self {
+            op: Op::Const.code(),
+            block,
+            imm,
+            dst: NO_VALUE,
+            a: 0,
+            b: 0,
+            aux: 0,
+        }
+    }
+
+    /// A binary arithmetic op (`Add`/`Sub`/`Mul`) in `block` over `a`, `b`.
+    #[must_use]
+    pub const fn add(block: u32, a: u32, b: u32) -> Self {
+        Self {
+            op: Op::Add.code(),
+            block,
+            imm: 0,
+            dst: NO_VALUE,
+            a,
+            b,
+            aux: 0,
+        }
+    }
+
+    /// A [`Op::Sub`] in `block` over `a`, `b`.
+    #[must_use]
+    pub const fn sub(block: u32, a: u32, b: u32) -> Self {
+        let mut inst = Self::add(block, a, b);
+        inst.op = Op::Sub.code();
+        inst
+    }
+
+    /// A [`Op::Mul`] in `block` over `a`, `b`.
+    #[must_use]
+    pub const fn mul(block: u32, a: u32, b: u32) -> Self {
+        let mut inst = Self::add(block, a, b);
+        inst.op = Op::Mul.code();
+        inst
+    }
+
+    /// A [`Op::CmpLt`] in `block` comparing `a`, `b`.
+    #[must_use]
+    pub const fn cmp_lt(block: u32, a: u32, b: u32) -> Self {
+        Self {
+            op: Op::CmpLt.code(),
+            block,
+            imm: 0,
+            dst: NO_VALUE,
+            a,
+            b,
+            aux: 0,
+        }
+    }
+
+    /// A [`Op::Load`] in `block` reading through pointer `addr`.
+    #[must_use]
+    pub const fn load(block: u32, addr: u32) -> Self {
+        Self {
+            op: Op::Load.code(),
+            block,
+            imm: 0,
+            dst: NO_VALUE,
+            a: addr,
+            b: 0,
+            aux: 0,
+        }
+    }
+
+    /// A [`Op::Store`] in `block` writing `val` through pointer `addr`.
+    #[must_use]
+    pub const fn store(block: u32, addr: u32, val: u32) -> Self {
+        Self {
+            op: Op::Store.code(),
+            block,
+            imm: 0,
+            dst: NO_VALUE,
+            a: addr,
+            b: val,
+            aux: 0,
+        }
+    }
+
+    /// A [`Op::Check`] in `block` trapping unless `val < limit`.
+    #[must_use]
+    pub const fn check(block: u32, val: u32, limit: u32) -> Self {
+        Self {
+            op: Op::Check.code(),
+            block,
+            imm: 0,
+            dst: NO_VALUE,
+            a: val,
+            b: limit,
+            aux: 0,
+        }
+    }
+
+    /// A [`Op::Call`] in `block` calling `symbol(a, b)` into `dst`.
+    #[must_use]
+    pub const fn call(block: u32, symbol: u64, a: u32, b: u32) -> Self {
+        Self {
+            op: Op::Call.code(),
+            block,
+            imm: symbol,
+            dst: NO_VALUE,
+            a,
+            b,
+            aux: 0,
+        }
+    }
+
+    /// A [`Op::Br`] in `block` jumping to `target`.
+    #[must_use]
+    pub fn br(block: u32, target: u32) -> Self {
+        Self {
+            op: Op::Br.code(),
+            block,
+            imm: u64::from(target),
+            dst: NO_VALUE,
+            a: 0,
+            b: 0,
+            aux: 0,
+        }
+    }
+
+    /// A [`Op::Bz`] in `block` jumping to `target` when `cond == 0`.
+    #[must_use]
+    pub fn bz(block: u32, cond: u32, target: u32) -> Self {
+        Self {
+            op: Op::Bz.code(),
+            block,
+            imm: u64::from(target),
+            dst: NO_VALUE,
+            a: cond,
+            b: 0,
+            aux: 0,
+        }
+    }
+
+    /// A [`Op::Ret`] in `block` returning `val`.
+    #[must_use]
+    pub const fn ret(block: u32, val: u32) -> Self {
+        Self {
+            op: Op::Ret.code(),
+            block,
+            imm: 0,
+            dst: NO_VALUE,
+            a: val,
+            b: 0,
+            aux: 0,
+        }
+    }
+}
+
+/// A Forge SSA body: `arity` incoming arguments (handles `0..arity`) followed
+/// by pushed instructions in block order.
+///
+/// Every `push` hands out the next free `u32` handle — SSA by construction:
+/// a handle is defined exactly once, at the instruction that produced it,
+/// and every operand names a handle defined earlier ([`verify`] holds the
+/// rule even for bodies built through the raw mutation levers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Body {
+    arity: u32,
+    next: u32,
+    insts: Vec<Inst>,
+}
+
+impl Body {
+    /// A body taking `arity` incoming arguments (handles `0..arity`).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `arity` exceeds [`MAX_ARGS`] — the prologue moves each
+    /// arriving argument out of the two call-argument registers, so a body
+    /// with more arguments has nowhere to arrive.
+    #[must_use]
+    pub fn new(arity: u32) -> Self {
+        assert!(
+            usize::try_from(arity).is_ok_and(|a| a <= MAX_ARGS),
+            "a Forge body takes at most {MAX_ARGS} arguments"
+        );
+        Self {
+            arity,
+            next: arity,
+            insts: Vec::new(),
+        }
+    }
+
+    /// The incoming-argument count.
+    #[must_use]
+    pub const fn arity(&self) -> u32 {
+        self.arity
+    }
+
+    /// The next handle `push` would hand out — the SSA value count.
+    #[must_use]
+    pub const fn values(&self) -> u32 {
+        self.next
+    }
+
+    /// The instructions in block order.
+    #[must_use]
+    pub fn insts(&self) -> &[Inst] {
+        &self.insts
+    }
+
+    /// The mutable instruction slice: the harness lever the planted-bug
+    /// controls (§3.7) mutate through. Every mutation must keep the body
+    /// verifiable or [`verify`] will say so.
+    pub fn insts_mut(&mut self) -> &mut [Inst] {
+        &mut self.insts
+    }
+
+    /// Reserve the next free handle without pushing — the `-O2` passes
+    /// splice instructions with pre-chosen handles through
+    /// [`Body::insert_raw`].
+    pub fn alloc_handle(&mut self) -> u32 {
+        let handle = self.next;
+        self.next = self.next.saturating_add(1);
+        handle
+    }
+
+    /// Push an instruction whose defining handle is assigned here; returns
+    /// the handle, or [`NO_VALUE`] when the op defines none.
+    pub fn push(&mut self, inst: Inst) -> u32 {
+        let mut inst = inst;
+        if Op::from_code(inst.op).is_some_and(Op::defines_dst) {
+            let handle = self.alloc_handle();
+            inst.dst = handle;
+            self.insts.push(inst);
+            handle
+        } else {
+            inst.dst = NO_VALUE;
+            self.insts.push(inst);
+            NO_VALUE
+        }
+    }
+
+    /// Push an instruction that already carries its defining handle — the
+    /// raw form the `-O2` passes and the harness use. Bumps the handle
+    /// counter past `inst.dst` so later pushes cannot alias it.
+    pub fn push_raw(&mut self, inst: Inst) -> u32 {
+        let handle = inst.defines().unwrap_or(NO_VALUE);
+        if let Some(dst) = inst.defines() {
+            self.next = self.next.max(dst.saturating_add(1));
+        }
+        self.insts.push(inst);
+        handle
+    }
+
+    /// Insert an instruction at position `at`, keeping its pre-chosen
+    /// handle (see [`Body::push_raw`]).
+    pub fn insert_raw(&mut self, at: usize, inst: Inst) {
+        if let Some(dst) = inst.defines() {
+            self.next = self.next.max(dst.saturating_add(1));
+        }
+        self.insts.insert(at, inst);
+    }
+
+    /// Remove and return the instruction at position `at`.
+    pub fn remove(&mut self, at: usize) -> Option<Inst> {
+        if at < self.insts.len() {
+            Some(self.insts.remove(at))
+        } else {
+            None
+        }
+    }
+
+    /// Drop every instruction the predicate rejects, keeping the order of
+    /// the rest — the `-O2` passes' removal primitive.
+    pub fn retain(&mut self, keep: impl FnMut(&Inst) -> bool) {
+        self.insts.retain(keep);
+    }
+}
+
+/// An invariant the SSA verifier or the register allocator found broken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgeViolation {
+    /// An instruction's op discriminant does not name an [`Op`].
+    UnknownOpcode,
+    /// A handle was defined twice — SSA assigns each value once.
+    DoubleAssign,
+    /// An operand names a handle nothing defines.
+    DanglingHandle,
+    /// An operand names a handle defined at or after the reading
+    /// instruction — SSA reads reach backwards.
+    ReadBeforeDef,
+    /// A block did not end with its terminator, or code followed a
+    /// terminator inside a block.
+    MissingTerminator,
+    /// A branch names a block the body does not contain.
+    UnknownBlock,
+    /// The body takes more arriving arguments than the two call-argument
+    /// registers this seam's mini-ABI reserves.
+    TooManyArgs,
+    /// Live values exceeded the eight allocatable registers.
+    RegisterPressure,
+    /// Two live values shared a register: the allocator ignored live
+    /// ranges (§3.7 planted control).
+    RegisterOverwrite,
+    /// A branch's offset does not fit its immediate field.
+    BranchOutOfRange,
+}
+
+/// Verify a body's SSA and block shape. §2.4.3's IR is SSA ("MIR → Forge
+/// SSA IR"): every handle is defined exactly once, every operand names a
+/// handle defined strictly earlier, every block ends at its terminator, and
+/// every branch names a contained block. Returns every violation in
+/// detection order; an empty vector means the body is emit-ready.
+#[must_use]
+pub fn verify(body: &Body) -> Vec<ForgeViolation> {
+    let mut violations = Vec::new();
+    if usize::try_from(body.arity).is_ok_and(|a| a > MAX_ARGS) {
+        violations.push(ForgeViolation::TooManyArgs);
+    }
+    // Pass one: collect every definition (SSA single assignment), so pass
+    // two checks reads against the complete map and a forward reference is
+    // a read-before-def, not a dangling handle.
+    let mut def_at: BTreeMap<u32, usize> = BTreeMap::new();
+    for (position, inst) in body.insts.iter().enumerate() {
+        let Some(op) = inst.op_enum() else {
+            violations.push(ForgeViolation::UnknownOpcode);
+            continue;
+        };
+        if op.defines_dst() {
+            if def_at.insert(inst.dst, position).is_some() {
+                violations.push(ForgeViolation::DoubleAssign);
+            }
+        } else if inst.dst != NO_VALUE {
+            violations.push(ForgeViolation::DoubleAssign);
+        }
+    }
+    for (position, inst) in body.insts.iter().enumerate() {
+        let Some(op) = inst.op_enum() else {
+            continue;
+        };
+        // Operand rules: a read names a defined handle, strictly earlier.
+        for (reads, operand) in [(op.reads_a(), inst.a), (op.reads_b(), inst.b)] {
+            if !reads {
+                continue;
+            }
+            let is_arg = operand < body.arity;
+            match def_at.get(&operand) {
+                Some(&def) if def >= position => {
+                    violations.push(ForgeViolation::ReadBeforeDef);
+                }
+                Some(_) => {}
+                None => {
+                    if !is_arg {
+                        violations.push(ForgeViolation::DanglingHandle);
+                    }
+                }
+            }
+        }
+    }
+    // Block rules: every block ends at its terminator; branches name
+    // contained blocks.
+    let mut blocks: BTreeSet<u32> = BTreeSet::new();
+    for inst in &body.insts {
+        blocks.insert(inst.block);
+    }
+    let mut current: Option<u32> = None;
+    let mut terminated = true;
+    for inst in &body.insts {
+        if current != Some(inst.block) {
+            if let Some(previous) = current {
+                if !terminated {
+                    violations.push(ForgeViolation::MissingTerminator);
+                }
+                if inst.block <= previous {
+                    violations.push(ForgeViolation::MissingTerminator);
+                }
+            }
+            current = Some(inst.block);
+            terminated = false;
+        } else if terminated {
+            // Code after a terminator inside the same block.
+            violations.push(ForgeViolation::MissingTerminator);
+        }
+        if inst.op_enum().is_some_and(Op::is_terminator) {
+            terminated = true;
+        }
+        if inst
+            .op_enum()
+            .is_some_and(|op| matches!(op, Op::Br | Op::Bz))
+        {
+            let named = u32::try_from(inst.imm).ok();
+            if named.is_none_or(|target| !blocks.contains(&target)) {
+                violations.push(ForgeViolation::UnknownBlock);
+            }
+        }
+    }
+    if !terminated {
+        violations.push(ForgeViolation::MissingTerminator);
+    }
+    violations
+}
+
+/// The register allocation one body got: handle → register index over the
+/// eight allocatable registers, the peak pressure, and any violation the
+/// allocator's own liveness check found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alloc {
+    assigns: BTreeMap<u32, u32>,
+    pressure: usize,
+    /// Violations the allocation committed ([`ForgeViolation::RegisterPressure`]
+    /// when live values exceeded [`REGISTERS`]).
+    pub violations: Vec<ForgeViolation>,
+}
+
+impl Alloc {
+    /// The register index a handle was bound to, when it was allocated.
+    #[must_use]
+    pub fn reg_of(&self, handle: u32) -> Option<u32> {
+        self.assigns.get(&handle).copied()
+    }
+
+    /// The peak number of simultaneously-live values.
+    #[must_use]
+    pub const fn pressure(&self) -> usize {
+        self.pressure
+    }
+}
+
+/// Per-handle live range: defined at `def` (0 for the incoming arguments,
+/// which live from the prologue), last read at `last_use`.
+#[derive(Clone, Copy)]
+struct LiveRange {
+    def: usize,
+    last_use: usize,
+}
+
+/// The live ranges of every value in the body: one per handle below
+/// [`Body::values`]. Handles nothing reads stay live for one position.
+fn live_ranges(body: &Body) -> Vec<LiveRange> {
+    let values = usize::try_from(body.values()).unwrap_or(usize::MAX);
+    let mut ranges = vec![
+        LiveRange {
+            def: 0,
+            last_use: 0,
+        };
+        values
+    ];
+    for (position, inst) in body.insts().iter().enumerate() {
+        let Some(op) = inst.op_enum() else {
+            continue;
+        };
+        if op.reads_a() {
+            let h = usize::try_from(inst.a).unwrap_or(usize::MAX);
+            if h < values {
+                ranges[h].last_use = ranges[h].last_use.max(position);
+            }
+        }
+        if op.reads_b() {
+            let h = usize::try_from(inst.b).unwrap_or(usize::MAX);
+            if h < values {
+                ranges[h].last_use = ranges[h].last_use.max(position);
+            }
+        }
+        if let Some(dst) = inst.defines() {
+            let h = usize::try_from(dst).unwrap_or(usize::MAX);
+            if h < values {
+                ranges[h].def = position;
+                ranges[h].last_use = ranges[h].last_use.max(position);
+            }
+        }
+    }
+    ranges
+}
+
+/// Allocate registers by linear scan over last-use live ranges: at every
+/// definition the allocator takes the lowest free register, freeing every
+/// range that ended strictly before it. Args are ordinary values. Pressure
+/// above [`REGISTERS`] is [`ForgeViolation::RegisterPressure`] — spilling
+/// is the nightly backend's register allocator, not this seam.
+#[must_use]
+pub fn regalloc(body: &Body) -> Alloc {
+    let ranges = live_ranges(body);
+    let mut assigns: BTreeMap<u32, u32> = BTreeMap::new();
+    let register_count = u32::try_from(REGISTERS).unwrap_or(u32::MAX);
+    let mut free: Vec<u32> = (0..register_count).rev().collect();
+    let mut live: Vec<(usize, u32)> = Vec::new(); // (last_use, reg)
+    let mut pressure = 0_usize;
+    let mut violations = Vec::new();
+
+    // Args are defined at the prologue, before the first instruction.
+    let arg_count = usize::try_from(body.arity()).unwrap_or(0).min(ranges.len());
+    for (handle, range) in ranges.iter().take(arg_count).enumerate() {
+        let Some(reg) = free.pop() else {
+            violations.push(ForgeViolation::RegisterPressure);
+            continue;
+        };
+        assigns.insert(u32::try_from(handle).unwrap_or(NO_VALUE), reg);
+        live.push((range.last_use, reg));
+        pressure = pressure.max(live.len());
+    }
+
+    for (position, inst) in body.insts().iter().enumerate() {
+        // Retire ranges that ended strictly before this position.
+        live.retain(|(last_use, reg)| {
+            if *last_use < position {
+                free.push(*reg);
+                free.sort_unstable_by(|a, b| b.cmp(a)); // lowest pops first
+                false
+            } else {
+                let _ = reg;
+                true
+            }
+        });
+        let Some(dst) = inst.defines() else {
+            continue;
+        };
+        let h = usize::try_from(dst).unwrap_or(usize::MAX);
+        if h >= ranges.len() {
+            continue;
+        }
+        let Some(reg) = free.pop() else {
+            violations.push(ForgeViolation::RegisterPressure);
+            continue;
+        };
+        assigns.insert(dst, reg);
+        live.push((ranges[h].last_use, reg));
+        pressure = pressure.max(live.len());
+    }
+
+    // The oracle's liveness-overlap check: no register may hold two values
+    // whose live ranges overlap. The linear scan cannot produce one; the
+    // lever allocator (§3.7) can, and must be caught.
+    violations.extend(overlap_violations(&ranges, &assigns));
+
+    Alloc {
+        assigns,
+        pressure,
+        violations,
+    }
+}
+
+/// One violation per register the allocation bound to two overlapping
+/// live ranges — the bug an allocator that ignores live ranges commits.
+fn overlap_violations(ranges: &[LiveRange], assigns: &BTreeMap<u32, u32>) -> Vec<ForgeViolation> {
+    let mut collided: Vec<u32> = Vec::new();
+    for (first, range_first) in ranges.iter().enumerate() {
+        let Some(reg_first) = assigns.get(&u32::try_from(first).unwrap_or(NO_VALUE)) else {
+            continue;
+        };
+        if collided.contains(reg_first) {
+            continue;
+        }
+        for (second, range_second) in ranges.iter().enumerate().skip(first + 1) {
+            if assigns.get(&u32::try_from(second).unwrap_or(NO_VALUE)) != Some(reg_first) {
+                continue;
+            }
+            let overlaps = range_second.def <= range_first.last_use
+                && range_first.def <= range_second.last_use;
+            if overlaps {
+                collided.push(*reg_first);
+                break;
+            }
+        }
+    }
+    let mut violations = Vec::new();
+    for _reg in collided {
+        violations.push(ForgeViolation::RegisterOverwrite);
+    }
+    violations
+}
+
+/// The signed word distance between two code offsets.
+fn word_distance(from: u64, to: u64) -> i64 {
+    i64::try_from(to).unwrap_or(0) - i64::try_from(from).unwrap_or(0)
+}
+
+/// `AArch64` allocatable registers: index `r` maps to `x(r+2)` — the
+/// mini-ABI keeps x0/x1 for arriving/call arguments and x16 for the §2.5.3
+/// trampoline, none of which the allocator ever binds.
+const fn aarch64_reg(r: u32) -> u32 {
+    r + 2
+}
+
+/// x86-64 allocatable registers: rbx, rbp, r8–r13 — the mini-ABI keeps
+/// rdi/rsi for arriving arguments and rax/rcx/rdx as call clobbers, none of
+/// which the allocator ever binds.
+const X86_REGS: [u8; REGISTERS] = [3, 5, 8, 9, 10, 11, 12, 13];
+
+/// `REX` prefix byte: `w` (64-bit), `r`/`x`/`b` register-extension bits.
+fn rex(w: bool, r: bool, b: bool) -> u8 {
+    0x40 | (u8::from(w) << 3) | (u8::from(r) << 2) | u8::from(b)
+}
+
+/// `ModRM(11, reg, rm)` — register-to-register addressing.
+const fn mod_rm(reg: u8, rm: u8) -> u8 {
+    0xC0 | ((reg & 0x7) << 3) | (rm & 0x7)
+}
+
+/// The byte length one instruction contributes, given its allocation and
+/// target — the pre-pass that places blocks before the encoders run.
+fn inst_bytes(inst: &Inst, _alloc: &Alloc, target: Target) -> usize {
+    let Some(op) = inst.op_enum() else {
+        return 0;
+    };
+    match target {
+        Target::AppleSilicon | Target::LinuxArm64 => match op {
+            // One word per fixed encoding.
+            Op::Nop | Op::Add | Op::Sub | Op::Mul | Op::Load | Op::Store | Op::Br | Op::Bz => 4,
+            // CmpLt is SUBS + CSET; Ret is the move into x0 plus RET — the
+            // value never sits in the return register (x0 is the
+            // arriving/call-argument register), so the move is unconditional.
+            Op::CmpLt | Op::Ret => 8,
+            Op::Const => {
+                // MOVZ plus a MOVK for every non-zero half above the first.
+                let mut words = 1;
+                for half in 1..4_u64 {
+                    if (inst.imm >> (16 * half)) & 0xFFFF != 0 {
+                        words += 1;
+                    }
+                }
+                words * 4
+            }
+            Op::Check => 12, // SUBS + B.LT + BRK
+            Op::Call => 24,  // two arg moves + the 12-byte trampoline span + result move
+        },
+        Target::LinuxX86_64 => match op {
+            Op::Nop => 1,
+            Op::Const => 10, // MOV r64, imm64
+            Op::Add | Op::Sub | Op::Load | Op::Store => 3,
+            // Mul: REX 0F AF; Ret: move into rax + RET — the value never
+            // sits in rax (the call-clobbered return register).
+            Op::Mul | Op::Ret => 4,
+            Op::Check => 11, // CMP + JGE + UD2
+            Op::Br => 5,     // JMP rel32
+            Op::Bz => 9,     // TEST + JE rel32
+            // CmpLt (MOV imm32 + CMP + SETL) and Call (two arg moves + the
+            // 5-byte CALL span + result move) both weigh 14 bytes.
+            Op::CmpLt | Op::Call => 14,
+        },
+    }
+}
+
+/// Encode one instruction into the `AArch64` word buffer at `offset`.
+/// Returns the relocation a call site contributes.
+fn encode_aarch64_inst(
+    inst: &Inst,
+    alloc: &Alloc,
+    offset: u64,
+    block_starts: &BTreeMap<u32, u64>,
+    out: &mut Vec<u32>,
+) -> Result<Option<Reloc>, Error> {
+    let Some(op) = inst.op_enum() else {
+        // verify() rejects unknown discriminants before encode runs.
+        return Err(Error::Integrity);
+    };
+    let reg = |handle: u32| -> u32 { aarch64_reg(alloc.reg_of(handle).unwrap_or(0)) };
+    match op {
+        Op::Nop => {
+            out.push(0xD503_201F);
+            Ok(None)
+        }
+        Op::Const => {
+            let rd = reg(inst.dst);
+            out.push(0xD280_0000 | (u32::try_from(inst.imm & 0xFFFF).unwrap_or(0) << 5) | rd);
+            for half in 1..4_u64 {
+                let half_word = (inst.imm >> (16 * half)) & 0xFFFF;
+                if half_word != 0 {
+                    out.push(
+                        0xF280_0000
+                            | (u32::try_from(half).unwrap_or(0) << 21)
+                            | (u32::try_from(half_word).unwrap_or(0) << 5)
+                            | rd,
+                    );
+                }
+            }
+            Ok(None)
+        }
+        Op::Add => {
+            out.push(0x8B00_0000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
+            Ok(None)
+        }
+        Op::Sub => {
+            out.push(0xCB00_0000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
+            Ok(None)
+        }
+        Op::Mul => {
+            out.push(0x9B00_7C00 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
+            Ok(None)
+        }
+        Op::CmpLt => {
+            out.push(0xEB00_0000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | 31);
+            out.push(
+                0x9A80_0000
+                    | (31 << 16)
+                    | (0xA << 12) // CSET Xd, LT = CSINC Xd, XZR, XZR, GE
+                    | (1 << 10)
+                    | (31 << 5)
+                    | reg(inst.dst),
+            );
+            Ok(None)
+        }
+        Op::Load => {
+            out.push(0xF940_0000 | (reg(inst.a) << 5) | reg(inst.dst));
+            Ok(None)
+        }
+        Op::Store => {
+            out.push(0xF900_0000 | (reg(inst.a) << 5) | reg(inst.b));
+            Ok(None)
+        }
+        // The guard, the call, and the terminators share the block map and
+        // the branch-range checks; they encode in one place.
+        Op::Check | Op::Call | Op::Br | Op::Bz | Op::Ret => {
+            encode_aarch64_control(inst, alloc, offset, block_starts, out)
+        }
+    }
+}
+
+/// Encode the `AArch64` guard, call, and terminator ops — everything that
+/// touches the branch encoders or the §2.5.3 GOT-trampoline span.
+fn encode_aarch64_control(
+    inst: &Inst,
+    alloc: &Alloc,
+    offset: u64,
+    block_starts: &BTreeMap<u32, u64>,
+    out: &mut Vec<u32>,
+) -> Result<Option<Reloc>, Error> {
+    let Some(op) = inst.op_enum() else {
+        return Err(Error::Integrity);
+    };
+    let reg = |handle: u32| -> u32 { aarch64_reg(alloc.reg_of(handle).unwrap_or(0)) };
+    let target_block = |inst: &Inst| -> Result<u64, Error> {
+        let target = u32::try_from(inst.imm).map_err(|_| Error::Layout)?;
+        block_starts.get(&target).copied().ok_or(Error::Layout)
+    };
+    match op {
+        Op::Check => {
+            out.push(0xEB00_0000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | 31);
+            out.push(0x5400_0000 | (2 << 5) | 0xB); // B.LT over the trap
+            out.push(0xD420_0000); // BRK #0
+            Ok(None)
+        }
+        Op::Call => {
+            // Mini-ABI: args move into x0/x1, the §2.5.3 trampoline span is
+            // reserved as three nops, the result moves out of x0.
+            out.push(0xAA00_0000 | (reg(inst.a) << 16) | (31 << 5));
+            out.push(0xAA00_0000 | (reg(inst.b) << 16) | (31 << 5) | 1);
+            let span = u32::try_from(offset).map_err(|_| Error::Overflow)? + 8;
+            out.push(0xD503_201F);
+            out.push(0xD503_201F);
+            out.push(0xD503_201F);
+            out.push(0xAA00_0000 | (31 << 5) | reg(inst.dst));
+            Ok(Some(Reloc::new(span, RelocKind::AdrpLdrGot, inst.imm)))
+        }
+        Op::Br => {
+            let target = target_block(inst)?;
+            // imm26 spans ±32 MiB of words; a body that big is a bug.
+            let words = word_distance(offset, target) / 4;
+            if words.abs() >= (1 << 25) {
+                return Err(Error::Layout);
+            }
+            out.push(crate::ingot::aarch64::b(offset, target));
+            Ok(None)
+        }
+        Op::Bz => {
+            let target = target_block(inst)?;
+            // imm19 spans ±1 MiB of words.
+            let words = word_distance(offset, target) / 4;
+            if words.abs() >= (1 << 18) {
+                return Err(Error::Layout);
+            }
+            let field = i32::try_from(words).map_or(u32::MAX, i32::cast_unsigned) & 0x7_FFFF;
+            out.push(0xB400_0000 | (field << 5) | reg(inst.a));
+            Ok(None)
+        }
+        Op::Ret => {
+            let ra = reg(inst.a);
+            if ra != 0 {
+                out.push(0xAA00_0000 | (ra << 16) | (31 << 5));
+            }
+            out.push(0xD65F_03C0); // RET x30
+            Ok(None)
+        }
+        _ => Err(Error::Integrity),
+    }
+}
+
+/// Encode one instruction into the x86-64 byte buffer at `offset`. Returns
+/// the relocation a call site contributes.
+fn encode_x86_64_inst(
+    inst: &Inst,
+    alloc: &Alloc,
+    offset: u64,
+    block_starts: &BTreeMap<u32, u64>,
+    out: &mut Vec<u8>,
+) -> Result<Option<Reloc>, Error> {
+    let Some(op) = inst.op_enum() else {
+        // verify() rejects unknown discriminants before encode runs.
+        return Err(Error::Integrity);
+    };
+    let reg = |handle: u32| -> u8 {
+        X86_REGS[usize::try_from(alloc.reg_of(handle).unwrap_or(0)).unwrap_or(0)]
+    };
+    match op {
+        Op::Nop => {
+            out.push(0x90);
+            Ok(None)
+        }
+        Op::Const => {
+            // MOV r64, imm64: REX.W(B) B8+robc imm64 — one fixed 10-byte
+            // form, so the encoding never depends on the value's width.
+            let dst = reg(inst.dst);
+            out.push(rex(true, false, dst >= 8));
+            out.push(0xB8 | (dst & 0x7));
+            out.extend_from_slice(&inst.imm.to_le_bytes());
+            Ok(None)
+        }
+        Op::Add => {
+            let (dst, src) = (reg(inst.dst), reg(inst.b));
+            out.push(rex(true, src >= 8, dst >= 8));
+            out.push(0x01); // ADD r/m64, r64
+            out.push(mod_rm(src, dst));
+            Ok(None)
+        }
+        Op::Sub => {
+            let (dst, src) = (reg(inst.dst), reg(inst.b));
+            out.push(rex(true, src >= 8, dst >= 8));
+            out.push(0x29); // SUB r/m64, r64
+            out.push(mod_rm(src, dst));
+            Ok(None)
+        }
+        Op::Mul => {
+            let (dst, src) = (reg(inst.dst), reg(inst.b));
+            out.push(rex(true, dst >= 8, src >= 8));
+            out.push(0x0F);
+            out.push(0xAF); // IMUL r64, r/m64
+            out.push(mod_rm(dst, src));
+            Ok(None)
+        }
+        Op::CmpLt => {
+            let dst = reg(inst.dst);
+            // Zero the destination, compare, SETL the low byte.
+            out.push(rex(true, false, dst >= 8));
+            out.push(0xC7); // MOV r/m64, imm32 (sign-extended)
+            out.push(mod_rm(0, dst));
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            let (dst_cmp, src_cmp) = (reg(inst.a), reg(inst.b));
+            out.push(rex(true, src_cmp >= 8, dst_cmp >= 8));
+            out.push(0x3B); // CMP r/m64, r64
+            out.push(mod_rm(src_cmp, dst_cmp));
+            out.push(rex(true, false, dst >= 8));
+            out.push(0x0F);
+            out.push(0x9C); // SETL r/m8
+            out.push(mod_rm(0, dst));
+            Ok(None)
+        }
+        Op::Load => {
+            let (dst, addr) = (reg(inst.dst), reg(inst.a));
+            out.push(rex(true, dst >= 8, addr >= 8));
+            out.push(0x8B); // MOV r64, r/m64
+            out.push(mod_rm(dst, addr));
+            Ok(None)
+        }
+        Op::Store => {
+            let (addr, val) = (reg(inst.a), reg(inst.b));
+            out.push(rex(true, val >= 8, addr >= 8));
+            out.push(0x89); // MOV r/m64, r64
+            out.push(mod_rm(val, addr));
+            Ok(None)
+        }
+        // The guard, the call, and the terminators share the branch
+        // encoders and the §2.5.3 CALL span; they encode in one place.
+        Op::Check | Op::Call | Op::Br | Op::Bz | Op::Ret => {
+            encode_x86_64_control(inst, alloc, offset, block_starts, out)
+        }
+    }
+}
+
+/// Encode the x86-64 guard, call, and terminator ops — everything that
+/// touches the branch encoders or the §2.5.3 `CALL rel32` span.
+fn encode_x86_64_control(
+    inst: &Inst,
+    alloc: &Alloc,
+    offset: u64,
+    block_starts: &BTreeMap<u32, u64>,
+    out: &mut Vec<u8>,
+) -> Result<Option<Reloc>, Error> {
+    let Some(op) = inst.op_enum() else {
+        return Err(Error::Integrity);
+    };
+    let reg = |handle: u32| -> u8 {
+        X86_REGS[usize::try_from(alloc.reg_of(handle).unwrap_or(0)).unwrap_or(0)]
+    };
+    let mov_rr = |out: &mut Vec<u8>, dst: u8, src: u8| {
+        // MOV r/m64, r64: REX.W 89 /r — src in the reg field, dst in rm.
+        out.push(rex(true, src >= 8, dst >= 8));
+        out.push(0x89);
+        out.push(mod_rm(src, dst));
+    };
+    let target_block = |inst: &Inst| -> Result<u64, Error> {
+        let target = u32::try_from(inst.imm).map_err(|_| Error::Layout)?;
+        block_starts.get(&target).copied().ok_or(Error::Layout)
+    };
+    match op {
+        Op::Check => {
+            let (a, b) = (reg(inst.a), reg(inst.b));
+            out.push(rex(true, b >= 8, a >= 8));
+            out.push(0x3B); // CMP a, b
+            out.push(mod_rm(b, a));
+            out.push(0x0F);
+            out.push(0x8D); // JGE over the trap
+            out.extend_from_slice(&2_u32.to_le_bytes());
+            out.push(0x0F);
+            out.push(0x0B); // UD2
+            Ok(None)
+        }
+        Op::Call => {
+            // Mini-ABI: args move into rcx/rdx, the CALL rel32 span is
+            // reserved as five nops, the result moves out of rax.
+            mov_rr(out, 1, reg(inst.a)); // mov rcx, a
+            mov_rr(out, 2, reg(inst.b)); // mov rdx, b
+            let span = u32::try_from(offset).map_err(|_| Error::Overflow)? + 6;
+            out.extend_from_slice(&[0x90; 5]);
+            mov_rr(out, reg(inst.dst), 0); // mov dst, rax
+            Ok(Some(Reloc::new(span, RelocKind::RipRel, inst.imm)))
+        }
+        Op::Br => {
+            let target = target_block(inst)?;
+            let rel = word_distance(offset, target) - 5;
+            let Ok(rel32) = i32::try_from(rel) else {
+                return Err(Error::Layout);
+            };
+            out.push(0xE9); // JMP rel32
+            out.extend_from_slice(&rel32.to_le_bytes());
+            Ok(None)
+        }
+        Op::Bz => {
+            let target = target_block(inst)?;
+            let a = reg(inst.a);
+            out.push(rex(true, a >= 8, a >= 8));
+            out.push(0x85); // TEST a, a
+            out.push(mod_rm(a, a));
+            let rel = word_distance(offset, target) - 9;
+            let Ok(rel32) = i32::try_from(rel) else {
+                return Err(Error::Layout);
+            };
+            out.push(0x0F);
+            out.push(0x84); // JE rel32
+            out.extend_from_slice(&rel32.to_le_bytes());
+            Ok(None)
+        }
+        Op::Ret => {
+            let ra = reg(inst.a);
+            if ra != 0 {
+                mov_rr(out, 0, ra); // mov rax, a
+            }
+            out.push(0xC3); // RET
+            Ok(None)
+        }
+        _ => Err(Error::Integrity),
+    }
+}
+
+/// Emit the `-O0` pipeline for one verified body: isel, regalloc, and the
+/// direct encoding into an [`Ingot`] keyed by the §2.4.2 compile key at the
+/// [`Tier::Dev`] level. No assembler, no textual round-trip: the machine
+/// encodings are written straight into the code buffer, cross-function
+/// calls reserve the §2.5.3 span and carry one relocation naming the callee
+/// symbol, and the same inputs emit byte-identical bytes (§3.6 invariant 3).
+///
+/// # Errors
+///
+/// Returns [`Error::Ssa`] when the body fails SSA verification,
+/// [`Error::Pressure`] when live values exceed [`REGISTERS`], and
+/// [`Error::Layout`] when a branch offset does not fit its immediate field.
+pub fn emit(
+    body: &Body,
+    compile_id: &CompileId,
+    symbol: u64,
+    target: Target,
+    panic: Panic,
+    producer: Producer,
+) -> Result<Ingot, Error> {
+    /// x86-64 arriving-argument registers, in argument order.
+    const ARG_REGS: [u8; MAX_ARGS] = [7, 6]; // rdi, rsi
+
+    if !verify(body).is_empty() {
+        return Err(Error::Ssa);
+    }
+    let alloc = regalloc(body);
+    if !alloc.violations.is_empty() {
+        return Err(Error::Pressure);
+    }
+
+    // Pre-pass: byte lengths place every block before the encoders run.
+    let prologue_words = usize::try_from(body.arity()).unwrap_or(0).min(MAX_ARGS);
+    let mut block_starts: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut offset = match target {
+        Target::AppleSilicon | Target::LinuxArm64 => u64::try_from(prologue_words).unwrap_or(0) * 4,
+        Target::LinuxX86_64 => u64::try_from(prologue_words * 3).unwrap_or(0),
+    };
+    for inst in body.insts() {
+        block_starts.entry(inst.block).or_insert(offset);
+        offset += u64::try_from(inst_bytes(inst, &alloc, target)).unwrap_or(0);
+    }
+
+    let key = compile_key(compile_id, Tier::Dev, target, panic, producer);
+    let mut relocs = Vec::new();
+    match target {
+        Target::AppleSilicon | Target::LinuxArm64 => {
+            let mut words = Vec::new();
+            // Prologue: move each arriving arg out of its call-argument
+            // register (x0/x1) into its allocated register.
+            for arg in 0..prologue_words {
+                let arrival = u32::try_from(arg).unwrap_or(NO_VALUE);
+                let assigned = aarch64_reg(
+                    alloc
+                        .reg_of(u32::try_from(arg).unwrap_or(NO_VALUE))
+                        .unwrap_or(0),
+                );
+                // Arrival registers are x0/x1, never in the allocatable set,
+                // so every argument moves once.
+                words.push(0xAA00_0000 | (arrival << 16) | (31 << 5) | assigned);
+            }
+            let mut offset = u64::try_from(words.len()).unwrap_or(0) * 4;
+            for inst in body.insts() {
+                if let Some(reloc) =
+                    encode_aarch64_inst(inst, &alloc, offset, &block_starts, &mut words)?
+                {
+                    relocs.push(reloc);
+                }
+                offset += u64::try_from(inst_bytes(inst, &alloc, target)).unwrap_or(0);
+            }
+            let mut bytes = Vec::with_capacity(words.len() * 4);
+            for word in &words {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            build_ingot(key, symbol, &bytes, relocs)
+        }
+        Target::LinuxX86_64 => {
+            let mut bytes = Vec::new();
+            for arg in 0..prologue_words {
+                let arrival = ARG_REGS[arg];
+                let assigned = X86_REGS[usize::try_from(
+                    alloc
+                        .reg_of(u32::try_from(arg).unwrap_or(NO_VALUE))
+                        .unwrap_or(0),
+                )
+                .unwrap_or(0)];
+                // Arrival registers (rdi/rsi) are never in the allocatable
+                // set, so every argument moves once.
+                bytes.push(rex(true, arrival >= 8, assigned >= 8));
+                bytes.push(0x89); // MOV r/m64, r64
+                bytes.push(mod_rm(arrival, assigned));
+            }
+            let mut offset = u64::try_from(bytes.len()).unwrap_or(0);
+            for inst in body.insts() {
+                if let Some(reloc) =
+                    encode_x86_64_inst(inst, &alloc, offset, &block_starts, &mut bytes)?
+                {
+                    relocs.push(reloc);
+                }
+                offset += u64::try_from(inst_bytes(inst, &alloc, target)).unwrap_or(0);
+            }
+            build_ingot(key, symbol, &bytes, relocs)
+        }
+    }
+}
+
+/// Assemble the ingot record: header keyed by the compile identity, the
+/// code bytes, and the sorted relocation table.
+fn build_ingot(key: Key, symbol: u64, code: &[u8], mut relocs: Vec<Reloc>) -> Result<Ingot, Error> {
+    relocs.sort_by_key(|reloc| reloc.code_off);
+    let mut builder = IngotBuilder::new(key);
+    builder.symbol(symbol);
+    builder.code(code);
+    for reloc in &relocs {
+        builder.reloc(*reloc);
+    }
+    builder.finish()
+}
+
+/// The facts one driven `-O0` pipeline run reports: the verifier's and
+/// allocator's verdict, the register pressure, the emitted code length,
+/// the relocation count, and the record key the emitted ingot carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgeReport {
+    /// Every violation, in detection order. An honest run is empty.
+    pub violations: Vec<ForgeViolation>,
+    /// The peak number of simultaneously-live values.
+    pub pressure: usize,
+    /// The emitted code length in bytes (0 when a violation stopped the
+    /// pipeline before emit).
+    pub code_len: usize,
+    /// The relocation count — one per cross-function call (§2.5.1
+    /// invariant 1: calls reach their target through the GOT).
+    pub relocs: usize,
+    /// The §2.4.2 compile key the emitted ingot is stored under.
+    pub key: Key,
+}
+
+/// Drive the `-O0` pipeline over `body` for `target`, holding it to §3.6
+/// invariant 3 (determinism — the encoders are pure functions of the body
+/// and its key inputs) and §3.7's planted-bug discipline. The report's
+/// facts are what a §4.1-style budget table reads.
+#[must_use]
+pub fn drive_forge(body: &Body, target: Target) -> ForgeReport {
+    drive_forge_lever(body, target, false)
+}
+
+/// [`drive_forge`] with the §3.7 lever: `ignore_liveness` swaps the
+/// linear-scan allocator for a round-robin one that hands out registers by
+/// definition order — the planted bug the liveness-overlap check exists to
+/// catch.
+#[must_use]
+pub fn drive_forge_lever(body: &Body, target: Target, ignore_liveness: bool) -> ForgeReport {
+    let mut violations = verify(body);
+    let compile_id =
+        CompileId::from_bytes(*Key::of(bytemuck::cast_slice::<Inst, u8>(body.insts())).as_bytes());
+    let key = compile_key(
+        &compile_id,
+        Tier::Dev,
+        target,
+        Panic::Unwind,
+        Producer::new(1),
+    );
+    let mut code_len = 0;
+    let mut relocs = 0;
+
+    let alloc = if ignore_liveness {
+        // The planted allocator: register r = handle % REGISTERS, def order
+        // by handle number (push order is def order). Pressure stays the
+        // honest scan's; the overlap check below is what must fire.
+        let honest = regalloc(body);
+        let modulo = u32::try_from(REGISTERS).unwrap_or(u32::MAX);
+        let assigns: BTreeMap<u32, u32> = (0..body.values())
+            .map(|handle| (handle, handle % modulo))
+            .collect();
+        let ranges = live_ranges(body);
+        let overlaps = overlap_violations(&ranges, &assigns);
+        let mut lever = Alloc {
+            assigns,
+            pressure: honest.pressure(),
+            violations: overlaps,
+        };
+        lever.violations.extend(honest.violations);
+        lever
+    } else {
+        regalloc(body)
+    };
+    let pressure = alloc.pressure();
+    violations.extend(alloc.violations.iter().copied());
+
+    if violations.is_empty() {
+        let Ok(ingot) = emit(
+            body,
+            &compile_id,
+            CALLED_SYMBOL,
+            target,
+            Panic::Unwind,
+            Producer::new(1),
+        ) else {
+            // The pipeline emitted nothing only when a violation already
+            // stopped it; the empty report is the honest observation.
+            return ForgeReport {
+                violations,
+                pressure,
+                code_len,
+                relocs,
+                key,
+            };
+        };
+        code_len = ingot.code().len();
+        relocs = ingot.relocs().len();
+    }
+
+    ForgeReport {
+        violations,
+        pressure,
+        code_len,
+        relocs,
+        key,
+    }
+}
+
+/// The §2.4.3 fixture: a body with two arriving arguments, an
+/// arithmetic prologue, a compare and a bounds-style guard, a zero-branch
+/// into a second path, a load, a multiply, a GOT-indirect call (§2.5.1
+/// invariant 1), and returns on both paths — 14 instructions over three
+/// blocks, everything the `-O0` isel selects for. The honest run verifies
+/// clean, allocates within [`REGISTERS`], and emits one relocation.
+#[must_use]
+pub fn forge_schedule() -> Body {
+    let mut body = Body::new(2);
+    // Block 0: guard the arguments, then branch on the comparison.
+    let one = body.push(Inst::const_(0, 1));
+    let limit = body.push(Inst::const_(0, 32));
+    let sum = body.push(Inst::add(0, 0, limit)); // sum = arg0 + 32
+    let low = body.push(Inst::cmp_lt(0, sum, one));
+    body.push(Inst::check(0, sum, limit));
+    body.push(Inst::bz(0, low, 2));
+    // Block 1: the fall-through path loads, multiplies, calls, stores.
+    let value = body.push(Inst::load(1, 1)); // *arg1
+    let product = body.push(Inst::mul(1, sum, value));
+    let called = body.push(Inst::call(1, CALLED_SYMBOL, sum, value));
+    let mixed = body.push(Inst::add(1, product, called));
+    body.push(Inst::store(1, 1, mixed));
+    body.push(Inst::ret(1, mixed));
+    // Block 2: the branch target returns zero.
+    let zero = body.push(Inst::const_(2, 0));
+    body.push(Inst::ret(2, zero));
+    body
+}
+
+/// The planted-bug control for SSA reads: an arithmetic operand names a
+/// handle defined two instructions later. A correct verifier reports
+/// [`ForgeViolation::ReadBeforeDef`].
+#[must_use]
+pub fn planted_read_before_def() -> Vec<ForgeViolation> {
+    let mut body = Body::new(0);
+    let one = body.push(Inst::const_(0, 1));
+    let _sum = body.push(Inst::add(0, one, one));
+    body.push(Inst::const_(0, 2)); // defines handle 2, after the read
+    body.push(Inst::ret(0, one));
+    body.insts_mut()[1].b = 2;
+    verify(&body)
+}
+
+/// The planted-bug control for SSA single assignment: a second constant
+/// reuses an earlier handle. A correct verifier reports
+/// [`ForgeViolation::DoubleAssign`].
+#[must_use]
+pub fn planted_double_assign() -> Vec<ForgeViolation> {
+    let mut body = Body::new(0);
+    body.push(Inst::const_(0, 1));
+    body.push(Inst::const_(0, 2));
+    body.push(Inst::ret(0, 0));
+    body.insts_mut()[1].dst = 0;
+    verify(&body)
+}
+
+/// The planted-bug control for dangling handles: a return reads a handle
+/// nothing defines. A correct verifier reports
+/// [`ForgeViolation::DanglingHandle`].
+#[must_use]
+pub fn planted_dangling_handle() -> Vec<ForgeViolation> {
+    let mut body = Body::new(0);
+    let one = body.push(Inst::const_(0, 1));
+    body.push(Inst::ret(0, one));
+    body.insts_mut()[1].a = 999;
+    verify(&body)
+}
+
+/// The §3.7 planted-bug control for the register allocator: the same body
+/// driven through the lever allocator, which ignores live ranges and hands
+/// registers out round-robin. A correct oracle reports
+/// [`ForgeViolation::RegisterOverwrite`]; the honest allocation on the
+/// same body is clean.
+#[must_use]
+pub fn planted_register_overwrite() -> OverwritePlant {
+    // One long-lived constant sits across a chain of short-lived values
+    // and one later constant, so the round-robin allocator's ninth binding
+    // (handle 8 → r0) lands on the still-live handle 0 while the honest
+    // scan has long since freed its register — exactly one colliding
+    // register, reported once.
+    let mut body = Body::new(0);
+    let long = body.push(Inst::const_(0, 1)); // h0, live to the end
+    let short = body.push(Inst::const_(0, 2)); // h1, dead after the next
+    let mut acc = body.push(Inst::add(0, short, short)); // h2
+    for _ in 0..5 {
+        acc = body.push(Inst::add(0, acc, acc)); // h3..h7, each dead at once
+    }
+    let _later = body.push(Inst::const_(0, 9)); // h8: the collision
+    for _ in 0..4 {
+        acc = body.push(Inst::add(0, acc, acc)); // h9..h12, partners dead
+    }
+    let fin = body.push(Inst::add(0, acc, long)); // h13 reads the live h0
+    body.push(Inst::ret(0, fin));
+    let violations = drive_forge_lever(&body, Target::LinuxArm64, true).violations;
+    OverwritePlant { body, violations }
+}
+
+/// A planted register-overwrite run: the body the plant was built from and
+/// the oracle's verdict on it.
+#[derive(Clone, Debug)]
+pub struct OverwritePlant {
+    /// The body the lever allocator ran over.
+    pub body: Body,
+    /// The violations the oracle reported (the plant expects exactly
+    /// [`ForgeViolation::RegisterOverwrite`]).
+    pub violations: Vec<ForgeViolation>,
+}
+
+impl OverwritePlant {
+    /// The body the plant was built from — feed it back through the honest
+    /// [`drive_forge`] to see the clean allocation.
+    #[must_use]
+    pub const fn body(&self) -> &Body {
+        &self.body
+    }
+}
