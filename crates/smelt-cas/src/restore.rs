@@ -100,7 +100,16 @@ fn set_exec_bit(dest: &Path, executable: bool) -> Result<(), Error> {
 #[cfg(unix)]
 fn set_exec_bit_unix(dest: &Path, executable: bool) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
-    let mode = if executable { 0o755 } else { 0o644 };
+    // §2.2.4: "Executable bit is restored from the record at insert time" —
+    // the flag decides the exec bits only; the restore's other mode bits
+    // (read/write/setid) are preserved instead of forced to an absolute
+    // 0o755/0o644 that would clobber them.
+    let mode = fs::metadata(dest)?.permissions().mode();
+    let mode = if executable {
+        mode | 0o111
+    } else {
+        mode & !0o111
+    };
     fs::set_permissions(dest, fs::Permissions::from_mode(mode))?;
     Ok(())
 }
