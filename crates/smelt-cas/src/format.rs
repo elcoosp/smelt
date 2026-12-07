@@ -132,6 +132,10 @@ pub enum Tag {
     /// it; [`crate::select`] returns the tests whose entered set intersects a
     /// changed set. One root keeps every recorded test key.
     Postings = 12,
+    /// The per-crate fallback record (§2.4.5): the units stock rustc
+    /// compiled this generation after Forge could not. Domain-keyed by
+    /// generation, so it is not content-addressed.
+    Fallback = 13,
 }
 
 impl Tag {
@@ -151,6 +155,7 @@ impl Tag {
             Self::Rlib => 10,
             Self::NativeObject => 11,
             Self::Postings => 12,
+            Self::Fallback => 13,
         }
     }
 
@@ -178,6 +183,7 @@ impl Tag {
             10 => Self::Rlib,
             11 => Self::NativeObject,
             12 => Self::Postings,
+            13 => Self::Fallback,
             _ => return None,
         };
         Some((tag, executable))
