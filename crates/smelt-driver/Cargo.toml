@@ -1,0 +1,23 @@
+[package]
+name = "smelt-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "SMELT-CORE's resident compile driver (§2.3): N persistent worker processes looping the rustc driver entrypoint, the CAS-backed FileLoader VFS and MetadataLoader bridge, and the RAM-resident incremental store. Requires a nightly toolchain with the rustc-dev component (see rust-toolchain.toml)."
+
+[dependencies]
+smelt-cas = { path = "../smelt-cas" }
+toml.workspace = true
+
+[lib]
+name = "smelt_driver"
+path = "src/lib.rs"
+
+[[bin]]
+name = "smelt-driver"
+path = "src/main.rs"
+
+[lints]
+workspace = true
