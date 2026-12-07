@@ -42,7 +42,13 @@
 //! build-script run owes the same kind of contract: the files and env
 //! values the script declares are keyed into the run's rerun decision, its
 //! outputs are cached by content, and the `OUT_DIR` digest joins the key of
-//! the crate that reads it ([`drive_rerun`], [`join_out_dir`]).
+//! the crate that reads it ([`drive_rerun`], [`join_out_dir`]). The §3.3
+//! native `cc` compilation owes the same kind of contract: the object a
+//! compile produces is a content-addressed record in the same store, the
+//! cache decision keys by compiler, flags, and source content, an ingot's
+//! linker stage pulls a committed object record, and the restore ladder
+//! copies — never hardlinks — a mutable native object across a filesystem
+//! boundary ([`drive_native`], [`native_key`]).
 
 #![deny(clippy::pedantic)]
 
@@ -69,6 +75,7 @@ mod mapped;
 mod memory;
 mod metadata;
 mod model;
+mod native;
 mod release;
 mod remote;
 mod rerun;
@@ -136,6 +143,10 @@ pub use mapped::MappedStore;
 pub use memory::MemoryStore;
 pub use metadata::{CasMetadataLoader, MetadataLoader};
 pub use model::ReferenceModel;
+pub use native::{
+    NativeOp, NativeRecord, NativeReport, NativeViolation, drive_native, native_key,
+    native_schedule, planted_hardlinked_restore, planted_missing_link_input, planted_stale_object,
+};
 pub use release::{Link, Release, ReleaseHeader};
 pub use remote::{
     Hit, MachineScan, Recompute, RemoteOp, RemoteReport, RemoteViolation, ShardBuilder, SigningKey,
