@@ -41,6 +41,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         slots: 2 * 4096,
         rodata: 4096,
         got_entries: 4,
+        data: 64,
+        unwind: 8192,
     })?;
     let v1 = image.link(&fixture(1))?;
     println!(
