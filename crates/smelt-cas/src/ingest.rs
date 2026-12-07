@@ -1,0 +1,1089 @@
+//! Cargo graph ingestion: the unit DAG parsed by content, never by cargo.
+//!
+//! §1.4 `smelt build`, step 2 of `docs/ARCHITECTURE.md`:
+//!
+//! > "ingest crate graph: parse Cargo.lock + workspace manifests by CONTENT
+//! >  (never run cargo). Build unit DAG (package × profile × target)."
+//!
+//! §2.1 "Cargo metadata/graph ingestion without running Cargo builds":
+//!
+//! > "We parse `Cargo.lock` (the resolved graph) and the workspace
+//! >  `Cargo.toml`s by content. The unit graph is `package × profile ×
+//! >  target`; features fold into the unit identity. We never invoke
+//! >  `cargo build` — Cargo remains the user's command."
+//!
+//! [`Graph::ingest`] is that step. [`Lockfile`] carries the resolved package
+//! graph; [`Manifest`] carries a workspace member's targets and the feature
+//! requests its dependency declarations make. The result is a [`Unit`] per
+//! `package × profile × target` the workspace builds — every resolved
+//! external package's lib unit, plus each member's lib/bin/test/bench units —
+//! with features folded into a domain-separated [`Key`]
+//! ([`UNIT_KEY_LABEL`]), computed over the unit's semantic fields and its
+//! dependency unit keys, so a reformatted or commented manifest ingests
+//! byte-identically (the §3.6 edit-invariance reading for build inputs).
+//!
+//! Design decisions where the plan names a mechanism but not a rule:
+//!
+//! * **The lockfile is the edge source** (§2.1: "the resolved graph"): a
+//!   unit's dependency edges are its package's resolved `Cargo.lock`
+//!   dependencies. Manifest dependency declarations supply feature requests,
+//!   and the normal/dev classification: dev-dependencies gate only
+//!   [`TargetKind::Test`] and [`TargetKind::Bench`] units. A package with no
+//!   manifest in the workspace (a transitive registry crate) treats every
+//!   resolved dependency as normal.
+//! * **Feature folding is first-order**: a package's effective feature set is
+//!   the union of the features every workspace manifest requests for it,
+//!   plus `"default"` when any requester leaves default features on. A
+//!   member with no requesters builds with its defaults (cargo's workspace
+//!   default). Feature requests of the `name/feature` form fold onto
+//!   `name`; the features external packages request of each other are not
+//!   recorded in `Cargo.lock`, so they are out of reach without running
+//!   cargo — the documented boundary of the "by CONTENT" rule.
+//! * **One lib per package**: a manifest's `[lib]` target (any name) replaces
+//!   the default-named lib unit the lockfile implies; cargo builds exactly
+//!   one lib per package.
+//! * **Unit keys are topological**: a unit's key covers its dependency unit
+//!   keys, computed post-order. A cyclic graph is [`Error::Ingest`] — cargo
+//!   rejects cyclic lib dependencies too; the build-script and proc-macro
+//!   host cycles it allows are not modeled here.
+//! * **Everything is a pure function of the bytes**: no path is read, no
+//!   process is spawned, no environment is consulted — the module cannot
+//!   invoke cargo even accidentally.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::error::Error;
+use crate::format::Key;
+
+/// The domain label every unit key is hashed under, so a unit key can never
+/// alias a blob, read-list, or compile key hashed from the same fields.
+pub const UNIT_KEY_LABEL: &str = "smelt unit 1";
+
+/// The build profile axis of the unit graph (§1.4: `package × profile ×
+/// target`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Profile {
+    /// The dev profile: debug assertions, `-O0`-class codegen.
+    Dev = 0,
+    /// The release profile: the optimized tier.
+    Release = 1,
+}
+
+impl Profile {
+    /// Numeric discriminant written into the unit key.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Inverse of [`code`](Self::code). Unknown codes are rejected.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Dev),
+            1 => Some(Self::Release),
+            _ => None,
+        }
+    }
+
+    /// The cargo profile name this axis value stands for.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Release => "release",
+        }
+    }
+}
+
+/// The cargo target axis of the unit graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum TargetKind {
+    /// The package library.
+    Lib = 0,
+    /// A `[[bin]]` executable target.
+    Bin = 1,
+    /// A `[[test]]` integration-test target.
+    Test = 2,
+    /// A `[[bench]]` target.
+    Bench = 3,
+}
+
+impl TargetKind {
+    /// Numeric discriminant written into the unit key.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Inverse of [`code`](Self::code). Unknown codes are rejected.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Lib),
+            1 => Some(Self::Bin),
+            2 => Some(Self::Test),
+            3 => Some(Self::Bench),
+            _ => None,
+        }
+    }
+
+    /// The section name this target kind is declared under.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Lib => "lib",
+            Self::Bin => "bin",
+            Self::Test => "test",
+            Self::Bench => "bench",
+        }
+    }
+}
+
+/// The dependency kind a manifest declares: normal dependencies gate every
+/// unit of their dependent; dev-dependencies gate only test and bench units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum DepKind {
+    /// A `[dependencies]` entry.
+    Normal = 0,
+    /// A `[dev-dependencies]` entry.
+    Dev = 1,
+}
+
+impl DepKind {
+    /// Numeric discriminant.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+}
+
+/// One resolved package from `Cargo.lock` (§2.1: "the resolved graph").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockPackage {
+    /// Package name.
+    pub name: String,
+    /// Package version.
+    pub version: String,
+    /// Registry or path source, as the lockfile records it.
+    pub source: Option<String>,
+    /// The resolved dependencies, as lockfile dependency strings parse.
+    pub dependencies: Vec<LockDependency>,
+}
+
+/// One dependency edge from a resolved package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockDependency {
+    /// Dependency package name.
+    pub name: String,
+    /// The version the lockfile pins, when the string records one.
+    pub version: Option<String>,
+}
+
+/// The parsed `Cargo.lock`: the resolved package graph, read by content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lockfile {
+    /// The lockfile's `version` field; 3 when an older lock omits it.
+    pub version: u32,
+    /// Every resolved package, in lockfile order.
+    pub packages: Vec<LockPackage>,
+}
+
+/// One target a manifest declares: its cargo kind and its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetSpec {
+    /// The target's cargo kind.
+    pub kind: TargetKind,
+    /// The target's name.
+    pub name: String,
+}
+
+/// One dependency declaration a manifest makes, with the feature request it
+/// carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DepSpec {
+    /// The dependency's real package name (after a `package = "…"` rename).
+    pub name: String,
+    /// The version requirement, when the declaration records one.
+    pub version_request: Option<String>,
+    /// Features the declaration requests (plain and `name/feature` forms).
+    pub features: BTreeSet<String>,
+    /// Whether the declaration leaves default features enabled. Cargo's
+    /// default is `true`.
+    pub default_features: bool,
+    /// Which section declared this dependency.
+    pub kind: DepKind,
+}
+
+/// The parsed workspace manifest: one member's targets and feature requests,
+/// read by content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Manifest {
+    /// The `[package].name` the manifest declares.
+    pub package: String,
+    /// The `[package].version` the manifest declares.
+    pub version: String,
+    /// The targets the manifest declares. A manifest that declares no target
+    /// at all implies the default lib target.
+    pub targets: Vec<TargetSpec>,
+    /// The dependency declarations, normal and dev, in declaration order.
+    pub dependencies: Vec<DepSpec>,
+    /// The feature names the `[features]` section declares (its keys).
+    pub declared_features: BTreeSet<String>,
+}
+
+/// One build unit: the `package × profile × target` triple with its folded
+/// feature set, its content key, and its dependency unit indices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unit {
+    /// Package name.
+    pub package: String,
+    /// Package version.
+    pub version: String,
+    /// Build profile.
+    pub profile: Profile,
+    /// Target kind.
+    pub kind: TargetKind,
+    /// Target name (a lib unit is named after its lib target).
+    pub name: String,
+    /// The effective feature set folded from every workspace requester.
+    pub features: BTreeSet<String>,
+    /// The unit's content key: [`UNIT_KEY_LABEL`] over the semantic fields and
+    /// the dependency unit keys, computed post-order.
+    pub key: Key,
+    /// Indices of the dependency units this unit's FE gates on.
+    pub deps: Vec<usize>,
+}
+
+/// The unit DAG: every `package × profile × target` unit the workspace
+/// builds, with folded features and dependency edges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Graph {
+    units: Vec<Unit>,
+    workspace: Vec<usize>,
+}
+
+/// Splits a lockfile dependency string — `"tinyvec"`, `"tinyvec 1.6.0"`, or
+/// `"tinyvec 1.6.0 (registry+…)"` — into its name and optional version.
+fn parse_lock_dependency(raw: &str) -> LockDependency {
+    let mut fields = raw.split_whitespace();
+    let name = fields.next().unwrap_or_default().to_string();
+    let version = fields
+        .next()
+        .filter(|field| field.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        .map(str::to_string);
+    LockDependency { name, version }
+}
+
+fn table_string(table: &toml::Table, field: &str) -> Option<String> {
+    table
+        .get(field)
+        .and_then(toml::Value::as_str)
+        .map(str::to_string)
+}
+
+fn parse_dependency_value(name: &str, value: &toml::Value, kind: DepKind) -> DepSpec {
+    let mut spec = DepSpec {
+        name: name.to_string(),
+        version_request: None,
+        features: BTreeSet::new(),
+        default_features: true,
+        kind,
+    };
+    match value {
+        toml::Value::String(request) => spec.version_request = Some(request.clone()),
+        toml::Value::Table(decl) => {
+            // A `package = "…"` rename: the real name the lockfile resolves.
+            if let Some(real) = table_string(decl, "package") {
+                spec.name = real;
+            }
+            spec.version_request = table_string(decl, "version");
+            if let Some(features) = decl.get("features").and_then(toml::Value::as_array) {
+                for feature in features {
+                    if let Some(feature) = feature.as_str() {
+                        spec.features.insert(feature.to_string());
+                    }
+                }
+            }
+            if let Some(defaults) = decl.get("default-features").and_then(toml::Value::as_bool) {
+                spec.default_features = defaults;
+            }
+        }
+        _ => {}
+    }
+    spec
+}
+
+fn parse_features_of(
+    name: &str,
+    features: &BTreeSet<String>,
+    requests: &mut BTreeMap<String, FeatureRequests>,
+) {
+    for feature in features {
+        if let Some((other, feature)) = feature.split_once('/') {
+            // `name/feature` cross-package syntax: the feature folds onto
+            // `name`; `dep:` markers and intra-package aliases are declared
+            // in `[features]`, not requested by dependents.
+            requests
+                .entry(other.to_string())
+                .or_default()
+                .features
+                .insert(feature.to_string());
+        } else {
+            requests
+                .entry(name.to_string())
+                .or_default()
+                .features
+                .insert(feature.clone());
+        }
+    }
+}
+
+/// The feature requests every workspace manifest makes for one package.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FeatureRequests {
+    /// Every requested feature, across all requesters.
+    features: BTreeSet<String>,
+    /// Whether any requester leaves default features enabled.
+    default_on: bool,
+    /// Whether any requester named this package at all.
+    requested: bool,
+}
+
+impl Lockfile {
+    /// Parses a `Cargo.lock` by content. The resolved `[[package]]` entries
+    /// become [`LockPackage`]s in lockfile order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Ingest`] when the bytes are not UTF-8, not a TOML
+    /// document, or a `[[package]]` entry lacks its `name` or `version`.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| Error::Ingest("lockfile is not UTF-8".to_string()))?;
+        let root: toml::Table = toml::from_str(text)
+            .map_err(|err| Error::Ingest(format!("lockfile failed to parse: {err}")))?;
+        let version = root
+            .get("version")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(3);
+        let mut packages = Vec::new();
+        if let Some(entries) = root.get("package").and_then(toml::Value::as_array) {
+            for entry in entries {
+                let Some(table) = entry.as_table() else {
+                    return Err(Error::Ingest(
+                        "lockfile package entry is not a table".to_string(),
+                    ));
+                };
+                let name = table_string(table, "name")
+                    .ok_or_else(|| Error::Ingest("lockfile package has no name".to_string()))?;
+                let version = table_string(table, "version").ok_or_else(|| {
+                    Error::Ingest(format!("lockfile package {name} has no version"))
+                })?;
+                let source = table_string(table, "source");
+                let mut dependencies = Vec::new();
+                if let Some(deps) = table.get("dependencies").and_then(toml::Value::as_array) {
+                    for dep in deps {
+                        let Some(raw) = dep.as_str() else {
+                            return Err(Error::Ingest(format!(
+                                "lockfile package {name} has a non-string dependency"
+                            )));
+                        };
+                        dependencies.push(parse_lock_dependency(raw));
+                    }
+                }
+                packages.push(LockPackage {
+                    name,
+                    version,
+                    source,
+                    dependencies,
+                });
+            }
+        }
+        Ok(Self {
+            version: u32::try_from(version).unwrap_or(u32::MAX),
+            packages,
+        })
+    }
+
+    /// The resolved packages with the given name.
+    #[must_use]
+    pub fn packages_named(&self, name: &str) -> Vec<&LockPackage> {
+        self.packages.iter().filter(|p| p.name == name).collect()
+    }
+}
+
+impl Manifest {
+    /// Parses one workspace manifest by content.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Ingest`] when the bytes are not UTF-8, not a TOML
+    /// document, or `[package]` lacks `name` or `version`; a declared target
+    /// with neither a `name` nor a `path` to derive one from is also an
+    /// error — the unit axis would otherwise be guessed.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| Error::Ingest("manifest is not UTF-8".to_string()))?;
+        let root: toml::Table = toml::from_str(text)
+            .map_err(|err| Error::Ingest(format!("manifest failed to parse: {err}")))?;
+        let package_table = root
+            .get("package")
+            .and_then(toml::Value::as_table)
+            .ok_or_else(|| Error::Ingest("manifest has no [package] table".to_string()))?;
+        let package = table_string(package_table, "name")
+            .ok_or_else(|| Error::Ingest("manifest [package] has no name".to_string()))?;
+        let version = table_string(package_table, "version")
+            .ok_or_else(|| Error::Ingest(format!("manifest [package] {package} has no version")))?;
+
+        let mut targets = Vec::new();
+        if let Some(lib) = root.get("lib").and_then(toml::Value::as_table) {
+            let name = target_name(lib, "lib", &package)?;
+            targets.push(TargetSpec {
+                kind: TargetKind::Lib,
+                name,
+            });
+        }
+        for (field, kind) in [
+            ("bin", TargetKind::Bin),
+            ("test", TargetKind::Test),
+            ("bench", TargetKind::Bench),
+        ] {
+            if let Some(entries) = root.get(field).and_then(toml::Value::as_array) {
+                for entry in entries {
+                    let Some(table) = entry.as_table() else {
+                        return Err(Error::Ingest(format!(
+                            "manifest {package} declares a non-table [[{field}]] entry"
+                        )));
+                    };
+                    let name = target_name(table, field, &package)?;
+                    targets.push(TargetSpec { kind, name });
+                }
+            }
+        }
+        if targets.is_empty() {
+            // No target section at all: cargo's implicit default lib.
+            targets.push(TargetSpec {
+                kind: TargetKind::Lib,
+                name: package.clone(),
+            });
+        }
+
+        let mut dependencies = Vec::new();
+        for (section, kind) in [
+            ("dependencies", DepKind::Normal),
+            ("dev-dependencies", DepKind::Dev),
+        ] {
+            if let Some(deps) = root.get(section).and_then(toml::Value::as_table) {
+                for (name, value) in deps {
+                    dependencies.push(parse_dependency_value(name, value, kind));
+                }
+            }
+        }
+
+        let mut declared_features = BTreeSet::new();
+        if let Some(features) = root.get("features").and_then(toml::Value::as_table) {
+            for name in features.keys() {
+                declared_features.insert(name.clone());
+            }
+        }
+
+        Ok(Self {
+            package,
+            version,
+            targets,
+            dependencies,
+            declared_features,
+        })
+    }
+}
+
+/// A target's name: its explicit `name`, or the stem of its `path`.
+fn target_name(table: &toml::Table, section: &str, package: &str) -> Result<String, Error> {
+    if let Some(name) = table_string(table, "name") {
+        return Ok(name);
+    }
+    if let Some(path) = table_string(table, "path") {
+        let stem = std::path::Path::new(&path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or_else(|| {
+                Error::Ingest(format!(
+                    "manifest [package] {package}: [[{section}]] path {path:?} has no file stem"
+                ))
+            })?;
+        return Ok(stem.to_string());
+    }
+    Err(Error::Ingest(format!(
+        "manifest [package] {package}: [[{section}]] declares neither name nor path"
+    )))
+}
+
+/// The sorted, `\u{1f}`-joined feature set a unit's key hashes.
+fn features_part(features: &BTreeSet<String>) -> String {
+    features.iter().cloned().collect::<Vec<_>>().join("\u{1f}")
+}
+
+/// Manifest facts the ingestion collects before any unit exists: the feature
+/// requests every workspace manifest makes, the `[lib]` names that replace
+/// default-named lib units, and the manifests indexed by package name.
+struct Workspace<'a> {
+    requests: BTreeMap<String, FeatureRequests>,
+    lib_names: BTreeMap<String, String>,
+    manifest_of: BTreeMap<&'a str, &'a Manifest>,
+}
+
+impl<'a> Workspace<'a> {
+    /// Collects the workspace facts from the manifests. Two manifests
+    /// declaring the same package are an error — the unit axis would be
+    /// ambiguous.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Ingest`] when two manifests declare one package.
+    fn collect(manifests: &'a [Manifest]) -> Result<Self, Error> {
+        let mut requests: BTreeMap<String, FeatureRequests> = BTreeMap::new();
+        let mut lib_names: BTreeMap<String, String> = BTreeMap::new();
+        let mut manifest_of: BTreeMap<&str, &Manifest> = BTreeMap::new();
+        for manifest in manifests {
+            if manifest_of
+                .insert(manifest.package.as_str(), manifest)
+                .is_some()
+            {
+                return Err(Error::Ingest(format!(
+                    "two manifests declare package {}",
+                    manifest.package
+                )));
+            }
+            for spec in &manifest.targets {
+                if spec.kind == TargetKind::Lib {
+                    lib_names.insert(manifest.package.clone(), spec.name.clone());
+                }
+            }
+            for dep in &manifest.dependencies {
+                let entry = requests.entry(dep.name.clone()).or_default();
+                entry.requested = true;
+                entry.default_on |= dep.default_features;
+                parse_features_of(&dep.name, &dep.features, &mut requests);
+            }
+        }
+        Ok(Self {
+            requests,
+            lib_names,
+            manifest_of,
+        })
+    }
+
+    /// A package's effective feature set: every request, plus `default` when
+    /// any requester left defaults on — or when nothing requested it (the
+    /// workspace's own default-feature resolution).
+    fn features_of(&self, name: &str) -> BTreeSet<String> {
+        match self.requests.get(name) {
+            Some(entry) if entry.requested => {
+                let mut features = entry.features.clone();
+                if entry.default_on {
+                    features.insert("default".to_string());
+                }
+                features
+            }
+            _ => BTreeSet::from(["default".to_string()]),
+        }
+    }
+
+    /// The lib unit name `package` builds under: the manifest's `[lib]`
+    /// name when one is declared, else the package name.
+    fn lib_name_of(&self, package: &str) -> String {
+        self.lib_names
+            .get(package)
+            .cloned()
+            .unwrap_or_else(|| package.to_string())
+    }
+}
+
+/// Resolves a dependency name (and optional exact pin) to the lock package
+/// index; ambiguity without a pin is an error.
+///
+/// # Errors
+///
+/// Returns [`Error::Ingest`] when the name is not in the lockfile (the
+/// resolved graph — nothing is guessed) or is ambiguous without a pin.
+fn resolve_lock(lock: &Lockfile, dep: &LockDependency) -> Result<usize, Error> {
+    let candidates: Vec<usize> = lock
+        .packages
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.name == dep.name)
+        .map(|(i, _)| i)
+        .collect();
+    match candidates.as_slice() {
+        [index] => Ok(*index),
+        [] => Err(Error::Ingest(format!(
+            "manifest depends on {}, which the lockfile does not resolve",
+            dep.name
+        ))),
+        many => {
+            let pinned = many.iter().copied().find(|i| {
+                dep.version
+                    .as_deref()
+                    .is_some_and(|v| lock.packages[*i].version == v)
+            });
+            pinned.ok_or_else(|| {
+                Error::Ingest(format!(
+                    "lockfile resolves {} more than once and no pin selects one",
+                    dep.name
+                ))
+            })
+        }
+    }
+}
+
+/// Every resolved package gets a lib unit per profile; manifest targets add
+/// bin/test/bench units, and every declared dependency is validated against
+/// the lockfile — an unresolved name is an error, never a guessed node.
+fn build_units(
+    lock: &Lockfile,
+    manifests: &[Manifest],
+    workspace: &Workspace<'_>,
+) -> Result<Vec<Unit>, Error> {
+    let mut units: Vec<Unit> = Vec::new();
+    for package in &lock.packages {
+        let features = workspace.features_of(&package.name);
+        let lib_name = workspace.lib_name_of(&package.name);
+        for profile in [Profile::Dev, Profile::Release] {
+            units.push(Unit {
+                package: package.name.clone(),
+                version: package.version.clone(),
+                profile,
+                kind: TargetKind::Lib,
+                name: lib_name.clone(),
+                features: features.clone(),
+                key: Key::from_bytes([0; 32]),
+                deps: Vec::new(),
+            });
+        }
+    }
+    for manifest in manifests {
+        // The member must be in the resolved graph; its units carry the
+        // manifest's own version.
+        resolve_lock(
+            lock,
+            &LockDependency {
+                name: manifest.package.clone(),
+                version: None,
+            },
+        )?;
+        // Every declared dependency must resolve too: the lockfile is the
+        // resolved graph, so a manifest dependency it does not name is an
+        // inconsistent workspace — an error, never a guessed node.
+        for dep in &manifest.dependencies {
+            resolve_lock(
+                lock,
+                &LockDependency {
+                    name: dep.name.clone(),
+                    version: None,
+                },
+            )?;
+        }
+        for spec in &manifest.targets {
+            if spec.kind == TargetKind::Lib {
+                // The manifest's lib replaced the lock's lib unit above.
+                continue;
+            }
+            for profile in [Profile::Dev, Profile::Release] {
+                units.push(Unit {
+                    package: manifest.package.clone(),
+                    version: manifest.version.clone(),
+                    profile,
+                    kind: spec.kind,
+                    name: spec.name.clone(),
+                    features: workspace.features_of(&manifest.package),
+                    key: Key::from_bytes([0; 32]),
+                    deps: Vec::new(),
+                });
+            }
+        }
+    }
+    Ok(units)
+}
+
+/// Dependency edges from the lockfile's resolved graph: a manifest's normal
+/// dependencies gate all its units; dev-dependencies gate only test and
+/// bench units; a package with no manifest treats every resolved dependency
+/// as normal. Computed read-only, then assigned, so the index lookups never
+/// alias a mutable unit.
+fn build_edges(
+    lock: &Lockfile,
+    workspace: &Workspace<'_>,
+    units: &[Unit],
+) -> Result<Vec<Vec<usize>>, Error> {
+    let mut all_deps: Vec<Vec<usize>> = Vec::with_capacity(units.len());
+    for unit in units {
+        let lock_index = lock
+            .packages
+            .iter()
+            .position(|p| p.name == unit.package && p.version == unit.version)
+            .ok_or_else(|| Error::Ingest(format!("unit {} has no lockfile entry", unit.package)))?;
+        let package = &lock.packages[lock_index];
+        let manifest = workspace.manifest_of.get(package.name.as_str()).copied();
+        let (normal, dev): (Vec<&str>, Vec<&str>) = match manifest {
+            Some(manifest) => {
+                let mut normal = Vec::new();
+                let mut dev = Vec::new();
+                for dep in &manifest.dependencies {
+                    if dep.kind == DepKind::Dev {
+                        dev.push(dep.name.as_str());
+                    } else {
+                        normal.push(dep.name.as_str());
+                    }
+                }
+                (normal, dev)
+            }
+            None => (
+                package
+                    .dependencies
+                    .iter()
+                    .map(|d| d.name.as_str())
+                    .collect(),
+                Vec::new(),
+            ),
+        };
+        let resolved = package
+            .dependencies
+            .iter()
+            .map(|dep| resolve_lock(lock, dep))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut dep_indices = Vec::new();
+        for lock_index in resolved {
+            let dep = &lock.packages[lock_index];
+            let requested_normal = normal.contains(&dep.name.as_str()) || manifest.is_none();
+            let requested_dev = dev.contains(&dep.name.as_str());
+            let gates = match unit.kind {
+                TargetKind::Lib | TargetKind::Bin => requested_normal,
+                TargetKind::Test | TargetKind::Bench => requested_normal || requested_dev,
+            };
+            if !gates {
+                continue;
+            }
+            let dep_lib_name = workspace.lib_name_of(&dep.name);
+            let index = units
+                .iter()
+                .position(|u| {
+                    u.package == dep.name
+                        && u.profile == unit.profile
+                        && u.kind == TargetKind::Lib
+                        && u.name == dep_lib_name
+                })
+                .ok_or_else(|| {
+                    Error::Ingest(format!(
+                        "dependency {} has no lib unit for profile {}",
+                        dep.name,
+                        unit.profile.label()
+                    ))
+                })?;
+            dep_indices.push(index);
+        }
+        all_deps.push(dep_indices);
+    }
+    Ok(all_deps)
+}
+
+impl Graph {
+    /// §1.4 `smelt build` step 2: ingest the resolved lockfile and the
+    /// workspace manifests (by content) into the unit DAG — one [`Unit`] per
+    /// `package × profile × target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Ingest`] when a manifest's package or a declared
+    /// dependency is not in the lockfile (the lock is the resolved graph —
+    /// nothing is guessed), when an ambiguous same-name lock entry cannot be
+    /// pinned to a version, or when the dependency graph is cyclic.
+    pub fn ingest(lock: &Lockfile, manifests: &[Manifest]) -> Result<Self, Error> {
+        let workspace = Workspace::collect(manifests)?;
+        let mut units = build_units(lock, manifests, &workspace)?;
+
+        // Deterministic order: package, profile, kind, target name.
+        units.sort_by(|a, b| {
+            (&a.package, a.profile, a.kind, &a.name).cmp(&(&b.package, b.profile, b.kind, &b.name))
+        });
+        let edges = build_edges(lock, &workspace, &units)?;
+        for (unit, deps) in units.iter_mut().zip(edges) {
+            unit.deps = deps;
+        }
+
+        // Workspace member unit indices, after sorting.
+        let workspace_units: Vec<usize> = units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| {
+                workspace
+                    .manifest_of
+                    .get(unit.package.as_str())
+                    .is_some_and(|manifest| manifest.version == unit.version)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        let mut graph = Self {
+            units,
+            workspace: Vec::new(),
+        };
+        graph.compute_keys()?;
+        graph.workspace = workspace_units;
+        Ok(graph)
+    }
+
+    /// Compute every unit's key post-order over its dependency keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Ingest`] when the dependency graph is cyclic.
+    fn compute_keys(&mut self) -> Result<(), Error> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mark {
+            None,
+            Active,
+            Done,
+        }
+        let mut marks = vec![Mark::None; self.units.len()];
+        let mut order: Vec<usize> = Vec::with_capacity(self.units.len());
+        for root in 0..self.units.len() {
+            let mut stack: Vec<usize> = vec![root];
+            while let Some(unit) = stack.pop() {
+                match marks[unit] {
+                    Mark::Done => {}
+                    Mark::Active => {
+                        marks[unit] = Mark::Done;
+                        order.push(unit);
+                    }
+                    Mark::None => {
+                        marks[unit] = Mark::Active;
+                        stack.push(unit);
+                        for &dep in self.units[unit].deps.iter().rev() {
+                            match marks[dep] {
+                                Mark::Active => {
+                                    return Err(Error::Ingest(format!(
+                                        "unit graph is cyclic at {}",
+                                        self.units[dep].package
+                                    )));
+                                }
+                                Mark::None => stack.push(dep),
+                                Mark::Done => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for unit in order {
+            let package = self.units[unit].package.clone();
+            let version = self.units[unit].version.clone();
+            let name = self.units[unit].name.clone();
+            let profile = self.units[unit].profile;
+            let kind = self.units[unit].kind;
+            let features = features_part(&self.units[unit].features);
+            let dep_keys = self.units[unit]
+                .deps
+                .iter()
+                .flat_map(|dep| self.units[*dep].key.as_bytes().as_slice())
+                .copied()
+                .collect::<Vec<u8>>();
+            let key = Key::domain(
+                UNIT_KEY_LABEL,
+                &[
+                    package.as_bytes(),
+                    version.as_bytes(),
+                    &[profile.code()],
+                    &[kind.code()],
+                    name.as_bytes(),
+                    features.as_bytes(),
+                    &dep_keys,
+                ],
+            );
+            self.units[unit].key = key;
+        }
+        Ok(())
+    }
+
+    /// The units in deterministic (package, profile, kind, name) order.
+    #[must_use]
+    pub fn units(&self) -> &[Unit] {
+        &self.units
+    }
+
+    /// Unit count.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.units.len()
+    }
+
+    /// Whether the graph has no units.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.units.is_empty()
+    }
+
+    /// The units of the workspace members the manifests declare, in unit
+    /// order. These are the graph's answerable roots: a generation
+    /// certificate records this workspace shape.
+    #[must_use]
+    pub fn workspace_units(&self) -> &[usize] {
+        &self.workspace
+    }
+
+    /// The §2.3.6 scheduler adjacency: for each unit, the dependency unit
+    /// indices its FE gates on. Feed it to
+    /// [`drive_sched`](crate::drive_sched) to overlap codegen with the
+    /// front-ends the ingested graph requires.
+    #[must_use]
+    pub fn sched_adjacency(&self) -> Vec<Vec<usize>> {
+        self.units.iter().map(|unit| unit.deps.clone()).collect()
+    }
+
+    /// Encodes the graph for a CAS record: length-prefixed fields per unit,
+    /// the workspace flag, keys and dependency indices verbatim. Decoding
+    /// with [`Graph::decode`] reproduces the same units, keys, adjacency,
+    /// and workspace membership.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u32(
+            &mut out,
+            u32::try_from(self.units.len()).unwrap_or(u32::MAX),
+        );
+        for (i, unit) in self.units.iter().enumerate() {
+            push_str(&mut out, &unit.package);
+            push_str(&mut out, &unit.version);
+            push_str(&mut out, &unit.name);
+            out.push(unit.profile.code());
+            out.push(unit.kind.code());
+            push_u32(
+                &mut out,
+                u32::try_from(unit.features.len()).unwrap_or(u32::MAX),
+            );
+            for feature in &unit.features {
+                push_str(&mut out, feature);
+            }
+            out.extend_from_slice(unit.key.as_bytes());
+            push_u32(&mut out, u32::try_from(unit.deps.len()).unwrap_or(u32::MAX));
+            for dep in &unit.deps {
+                push_u32(&mut out, u32::try_from(*dep).unwrap_or(u32::MAX));
+            }
+            out.push(u8::from(self.workspace.contains(&i)));
+        }
+        out
+    }
+
+    /// Decodes a graph encoded with [`Graph::encode`]. Keys are read
+    /// verbatim — the encoder is the only writer, and its inputs are
+    /// content keys already.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] when the bytes end mid-record,
+    /// [`Error::Integrity`] when a decoded profile, target kind, or
+    /// dependency index is out of range.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut cursor = Reader { bytes, at: 0 };
+        let count = cursor.u32()? as usize;
+        let mut units = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let package = cursor.string()?;
+            let version = cursor.string()?;
+            let name = cursor.string()?;
+            let profile = Profile::from_code(cursor.u8()?).ok_or(Error::Integrity)?;
+            let kind = TargetKind::from_code(cursor.u8()?).ok_or(Error::Integrity)?;
+            let feature_count = cursor.u32()? as usize;
+            let mut features = BTreeSet::new();
+            for _ in 0..feature_count {
+                features.insert(cursor.string()?);
+            }
+            let key_bytes = cursor.bytes(32)?;
+            let mut key = [0_u8; 32];
+            key.copy_from_slice(key_bytes);
+            let dep_count = cursor.u32()? as usize;
+            let mut deps = Vec::with_capacity(dep_count.min(4096));
+            for _ in 0..dep_count {
+                let dep = cursor.u32()? as usize;
+                deps.push(dep);
+            }
+            let in_workspace = cursor.u8()?;
+            units.push((
+                Unit {
+                    package,
+                    version,
+                    profile,
+                    kind,
+                    name,
+                    features,
+                    key: Key::from_bytes(key),
+                    deps,
+                },
+                in_workspace == 1,
+            ));
+        }
+        for (unit, _) in &units {
+            if unit.deps.iter().any(|dep| *dep >= units.len()) {
+                return Err(Error::Integrity);
+            }
+        }
+        let workspace = units
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, in_workspace))| *in_workspace)
+            .map(|(i, _)| i)
+            .collect();
+        let units = units.into_iter().map(|(unit, _)| unit).collect();
+        Ok(Self { units, workspace })
+    }
+}
+
+/// Length-prefix push helpers shared by the encoder.
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_str(out: &mut Vec<u8>, value: &str) {
+    push_u32(out, u32::try_from(value.len()).unwrap_or(u32::MAX));
+    out.extend_from_slice(value.as_bytes());
+}
+
+/// A bounds-checked little-endian reader for [`Graph::decode`].
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn take(&mut self, len: usize) -> Result<&[u8], Error> {
+        let end = self.at.checked_add(len).ok_or(Error::Overflow)?;
+        if end > self.bytes.len() {
+            return Err(Error::Truncated);
+        }
+        let slice = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, Error> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    fn string(&mut self) -> Result<String, Error> {
+        let len = self.u32()? as usize;
+        let bytes = self.take(len)?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| Error::Integrity)
+    }
+
+    fn bytes(&mut self, len: usize) -> Result<&[u8], Error> {
+        self.take(len)
+    }
+}
