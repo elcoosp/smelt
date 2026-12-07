@@ -159,6 +159,18 @@ impl Watcher {
         })
     }
 
+    /// The degraded watcher: no watch backend, history already lost. A
+    /// watcher that cannot watch never panics and never pretends — §2.1's
+    /// history-lost flag is exactly for this state, forcing the coordinator
+    /// to run the one-time full stat sweep before trusting a no-op answer.
+    fn degraded() -> Self {
+        Self {
+            generation: 0,
+            history_lost: true,
+            backend: WatchBackend::lost(),
+        }
+    }
+
     /// Register `path` for close-write events.
     ///
     /// # Errors
@@ -218,8 +230,14 @@ impl Watcher {
 }
 
 impl Default for Watcher {
+    /// A watcher that cannot init its backend degrades to the §2.1
+    /// history-lost state instead of panicking: `history_lost()` is true,
+    /// so the coordinator must run the one-time full stat sweep before any
+    /// no-op answer is trusted.
     fn default() -> Self {
-        Self::new().expect("inotify init must succeed")
+        // `unwrap_or_else`, not `unwrap_or_default`: the default IS this
+        // function, so falling back to it would recurse forever.
+        Self::new().unwrap_or_else(|_| Self::degraded())
     }
 }
 
@@ -240,6 +258,11 @@ enum WatchBackend {
         fd: i32,
         watched: Vec<(i32, PathBuf)>,
     },
+    /// The backend could not start. It watches nothing and serves no
+    /// events; the watcher carries the §2.1 history-lost flag instead of
+    /// pretending the generation counter is complete.
+    #[cfg(target_os = "linux")]
+    Lost,
     #[cfg(not(target_os = "linux"))]
     Other,
 }
@@ -277,8 +300,17 @@ mod linux {
             })
         }
 
+        /// The backend for a watcher whose `inotify` could not start.
+        pub(super) const fn lost() -> Self {
+            Self::Lost
+        }
+
         pub(super) fn add(&mut self, path: &Path) -> Result<(), Error> {
-            let Self::Linux { fd, watched } = self;
+            let Self::Linux { fd, watched } = self else {
+                return Err(Error::Io(
+                    "the watch backend never started; history is lost".to_string(),
+                ));
+            };
             let c_path = path_to_c(path)?;
             // SAFETY: inotify_add_watch takes a valid fd, a nul-terminated path,
             // and a mask; the wd is checked below.
@@ -294,7 +326,11 @@ mod linux {
         /// event. A short `poll` (or an immediate read on a ready fd) bounds
         /// the wait; `IN_NONBLOCK` makes the `read` return when drained.
         pub(super) fn poll(&mut self, timeout: Duration) -> Result<Vec<WatchEvent>, Error> {
-            let Self::Linux { fd, watched } = self;
+            let Self::Linux { fd, watched } = self else {
+                // A lost backend serves no events; the history-lost flag, not a
+                // fake generation, carries that fact to the coordinator.
+                return Ok(Vec::new());
+            };
             let wd_to_path: HashMap<i32, PathBuf> = watched.iter().cloned().collect();
             // Wait up to `timeout` for the fd to become readable.
             let ready = poll_readable(*fd, timeout)?;
@@ -361,7 +397,9 @@ mod linux {
 
     impl Drop for WatchBackend {
         fn drop(&mut self) {
-            let Self::Linux { fd, .. } = self;
+            let Self::Linux { fd, .. } = self else {
+                return; // nothing was opened
+            };
             // SAFETY: close takes a valid fd; double-close is benign here.
             unsafe {
                 close(*fd);
@@ -402,6 +440,11 @@ impl WatchBackend {
     pub(super) fn new() -> Result<Self, Error> {
         Ok(Self::Other)
     }
+    /// The backend for a watcher whose native backend could not start; the
+    /// stub already serves no events, so it doubles as the degraded one.
+    pub(super) const fn lost() -> Self {
+        Self::Other
+    }
     pub(super) fn add(&mut self, _path: &Path) -> Result<(), Error> {
         Ok(())
     }
@@ -438,10 +481,39 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{Certificate, Key};
+    use super::{Certificate, Key, WatchBackend, Watcher};
+    use std::path::Path;
+    use std::time::Duration;
 
     fn rl(seed: u8) -> Key {
         Key::domain("smelt cert test", &[&[seed]])
+    }
+
+    #[test]
+    fn a_watcher_that_cannot_watch_admits_history_is_lost() {
+        // §2.1: "A watcher 'history lost' flag ... forces a one-time full
+        // stat sweep". The degraded watcher — no backend — reports lost
+        // history and serves no events, instead of panicking or faking a
+        // generation the coordinator would trust.
+        let mut degraded = Watcher {
+            generation: 0,
+            history_lost: true,
+            backend: WatchBackend::lost(),
+        };
+        assert!(degraded.history_lost());
+        assert_eq!(degraded.generation(), 0);
+        assert_eq!(
+            degraded.poll(Duration::ZERO).unwrap().len(),
+            0,
+            "a lost backend serves no events, not even a fake one"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                degraded.add(Path::new("src/lib.rs")).is_err(),
+                "a lost backend must refuse new watches, not fake them"
+            );
+        }
     }
 
     #[test]
