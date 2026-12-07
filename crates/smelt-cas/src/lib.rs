@@ -48,7 +48,17 @@
 //! cache decision keys by compiler, flags, and source content, an ingot's
 //! linker stage pulls a committed object record, and the restore ladder
 //! copies — never hardlinks — a mutable native object across a filesystem
-//! boundary ([`drive_native`], [`native_key`]).
+//! boundary ([`drive_native`], [`native_key`]). The §2.4.3 Forge `-O0`
+//! emitter is the codegen seam those contracts feed: the Forge SSA IR is 32-byte
+//! instructions with `u32` handles, the `-O0` pipeline runs verify → linear-scan
+//! regalloc → direct encoding into an ingot — no assembler, no textual
+//! round-trip — and cross-function calls reserve the §2.5.3 GOT-trampoline span
+//! under one relocation naming the callee, so the §2.5 image links a forged
+//! ingot unchanged ([`emit`], [`drive_forge`]). The §2.4.3 `-O2` half is the
+//! same SSA through the full pass pipeline in the plan's order — inline,
+//! mem2reg, CSE/GVN, LICM, BCE — each a real transform the oracle holds to
+//! its contract, with the §3.7 plants proving a reordered, truncated, or
+//! impure pipeline is caught ([`drive_pipeline`]).
 
 #![deny(clippy::pedantic)]
 
@@ -62,6 +72,7 @@ mod engine;
 mod error;
 mod fallback;
 mod filemap;
+mod forge;
 mod format;
 mod gc;
 mod image;
@@ -76,6 +87,7 @@ mod memory;
 mod metadata;
 mod model;
 mod native;
+mod passes;
 mod release;
 mod remote;
 mod rerun;
@@ -110,6 +122,12 @@ pub use fallback::{
     fallback_schedule, planted_stock_ingot, planted_unrecorded,
 };
 pub use filemap::FileStore;
+pub use forge::{
+    Body, CALLED_SYMBOL, ForgeReport, ForgeViolation, INST_BYTES, Inst, MAX_ARGS, NO_VALUE, Op,
+    OverwritePlant, REGISTERS, drive_forge, drive_forge_lever, emit, forge_schedule,
+    planted_dangling_handle, planted_double_assign, planted_read_before_def,
+    planted_register_overwrite, regalloc, verify,
+};
 pub use format::{
     ARENA_OFF, COLD_BIT, EXEC_BIT, FORMAT_VERSION, HEAD_BYTES, IndexEntry, Key, NAMESPACE,
     SLOT_LEN, SegFooter, SegHeader, Tag, exec_bit, pack_place, place_is_cold, place_mark_cold,
@@ -146,6 +164,11 @@ pub use model::ReferenceModel;
 pub use native::{
     NativeOp, NativeRecord, NativeReport, NativeViolation, drive_native, native_key,
     native_schedule, planted_hardlinked_restore, planted_missing_link_input, planted_stale_object,
+};
+pub use passes::{
+    CALLED_SYMBOL as PASS_CALLED_SYMBOL, Pass, PassViolation, PipelineReport, bce, cse,
+    drive_pipeline, drive_pipeline_lever, inline, licm, mem2reg, pipeline_schedule,
+    planted_impure_hoist, planted_impure_merge, planted_skipped_pass, planted_wrong_order,
 };
 pub use release::{Link, Release, ReleaseHeader};
 pub use remote::{
