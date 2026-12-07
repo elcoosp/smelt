@@ -68,9 +68,9 @@ pub struct Report {
 /// Run `ops` against a fresh store built with `verify`, returning violations.
 ///
 /// The reference model mirrors the store: inserts stage, commits fold staged
-/// into the committed snapshot, and [`Op::TearActiveSlotCrc`] rolls the
+/// into the committed snapshot, and `Op::TearActiveSlotCrc` rolls the
 /// reference back to the previous commit (the torn generation is no longer
-/// verifiable). Each [`Op::Read`] compares the served bytes to the reference.
+/// verifiable). Each `Op::Read` compares the served bytes to the reference.
 #[must_use]
 pub fn drive(ops: &[Op], verify: bool) -> Report {
     let mut store = MemoryStore::with_verify(verify);
