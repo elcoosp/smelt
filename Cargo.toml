@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/smelt-cas"]
+members = ["crates/smelt", "crates/smelt-cas", "crates/smelt-driver"]
 
 [workspace.package]
 version = "1.0.0"
