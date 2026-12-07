@@ -21,10 +21,19 @@
 //! each ingot from the CAS by its compile key and builds the image, so the
 //! release path reads recorded outputs and never host-relative state.
 //!
-//! The `clonefile(prev)` + `pwrite`-changed-pages incremental and the per-page
-//! code-signature rehash are §2.5.6 optimizations on top of this deterministic
-//! core; the cold `pwritev` path here is what the M4 gate (byte-identity and
-//! cross-host determinism) is proven against.
+//! [`incremental_export`] is the incremental half of §2.5.6's export sentence:
+//! `clonefile(prev)` — the §2.2.4 ladder's zero-copy clone rung, `FICLONERANGE`
+//! on Linux and `clonefile` on macOS — plus `pwrite` changed pages, with the
+//! cold image as the ground truth the result is verified against before it is
+//! served (§3.6 invariants 3 and 5; [`planted_incremental_page_skip`] is the
+//! §3.7 control that proves the verification has teeth). The per-page
+//! code-signature rehash counts zero pages on this format: the §2.5.6 release
+//! carries no code-signature section — the ad-hoc signature is macOS's, whose
+//! side of the §2.5.2 dual map is deferred — so the rehash term has nothing to
+//! rehash, and the report says so.
+
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use bytemuck::{Pod, Zeroable, bytes_of, try_pod_read_unaligned};
 
@@ -258,6 +267,158 @@ impl<S: Store + ?Sized> Link for S {
             ingots.push((*key, ingot));
         }
         Release::build(&ingots)
+    }
+}
+
+/// The page granule the incremental export writes at. §2.5.6's rehash term
+/// pairs with macOS's 4096-byte code-signature pages; the image runtime's
+/// page granule matches.
+#[cfg(unix)]
+const EXPORT_PAGE: usize = 4096;
+
+/// The §2.5.6 incremental release export result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncrementalLink {
+    /// The previous image the export cloned.
+    pub prev: PathBuf,
+    /// The image the export produced, verified against the cold image.
+    pub out: PathBuf,
+    /// Pages `pwrite`d because they differ from `prev` — the cold image's
+    /// page count when the filesystem refused the clone rung.
+    pub pages_patched: usize,
+    /// Code-signature pages rehashed. The §2.5.6 release format carries no
+    /// code-signature section — the ad-hoc signature is macOS's, and this
+    /// crate defers the macOS side at the image runtime — so this is 0 on
+    /// every host: the rehash term has nothing to rehash, and the report
+    /// says so.
+    pub signature_pages_rehashed: usize,
+    /// Bytes the patch pass moved (changed pages only).
+    pub bytes_patched: usize,
+}
+
+/// The §2.5.6 incremental release export: `clonefile(prev)` + `pwrite`
+/// changed pages + rehash changed code-signature pages.
+///
+/// The clone rung is the §2.2.4 ladder's zero-copy clone, shared with
+/// [`crate::restore_record`]; when the filesystem refuses it, the ladder's
+/// final rung byte-copies `prev` and the diff counts every page as changed.
+/// The changed-page set is `prev`'s bytes against [`Release::to_bytes`],
+/// page by page; each changed page is written at its offset, and the cloned
+/// file is sized to the cold length so a grown or shrunk next still lands
+/// byte-identical. Before the caller ever sees `Ok`, the produced image is
+/// read back and compared to the cold image: a wrong page set is
+/// [`Error::Integrity`], never a served release (§3.6 invariants 3 and 5).
+/// [`planted_incremental_page_skip`] is the §3.7 control that proves the
+/// verification has teeth.
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] when `prev` cannot be read or `out` cannot be
+/// created or written, and [`Error::Integrity`] when the produced image
+/// disagrees with the cold image.
+pub fn incremental_export(
+    prev: &Path,
+    next: &Release,
+    out: &Path,
+) -> Result<IncrementalLink, Error> {
+    export_incremental(prev, next, out, None)
+}
+
+/// The §3.7 planted control for the incremental export: the export runs
+/// with the first changed page deliberately left unwritten. The
+/// byte-identity verification must reject the image with
+/// [`Error::Integrity`] — a wrong page set is never served as a release
+/// (§3.6 invariant 5).
+///
+/// # Errors
+///
+/// Returns [`Error::Integrity`] when — as on every honest filesystem — the
+/// skipped page leaves the image short of the cold bytes, and the
+/// [`incremental_export`] errors otherwise.
+pub fn planted_incremental_page_skip(
+    prev: &Path,
+    next: &Release,
+    out: &Path,
+) -> Result<IncrementalLink, Error> {
+    export_incremental(prev, next, out, Some(0))
+}
+
+/// The export's core: `skip` names a changed page the patch pass must
+/// deliberately leave unwritten (the planted lever; `None` is honest).
+fn export_incremental(
+    prev: &Path,
+    next: &Release,
+    out: &Path,
+    skip: Option<usize>,
+) -> Result<IncrementalLink, Error> {
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::FileExt as _;
+
+        let cold = next.to_bytes();
+        let prev_bytes = fs::read(prev)?;
+        // The §2.2.4 clone rung, zero-copy; the copy rung below covers a
+        // filesystem that refuses it.
+        let cloned = crate::restore::clone_file(prev, out, prev_bytes.len());
+        if cloned.is_none() {
+            let mut copied = fs::File::create(out)?;
+            copied.write_all(&prev_bytes)?;
+        }
+        let patched = fs::OpenOptions::new().write(true).open(out)?;
+        patched.set_len(u64::try_from(cold.len()).map_err(|_| Error::Overflow)?)?;
+
+        // The changed-page set: cold against prev, page by page. Pages past
+        // prev's length are changed by definition — the clone never wrote
+        // them.
+        let pages = cold.len().div_ceil(EXPORT_PAGE);
+        let mut pages_patched = 0_usize;
+        let mut bytes_patched = 0_usize;
+        let mut changed_seen = 0_usize;
+        for page in 0..pages {
+            let start = page.saturating_mul(EXPORT_PAGE);
+            let end = start.saturating_add(EXPORT_PAGE).min(cold.len());
+            let cold_page = &cold[start..end];
+            let prev_page = prev_bytes.get(start..end).unwrap_or(&[]);
+            if prev_page.len() == cold_page.len() && prev_page == cold_page {
+                continue;
+            }
+            if skip == Some(changed_seen) {
+                changed_seen += 1;
+                continue;
+            }
+            changed_seen += 1;
+            let at = u64::try_from(start).map_err(|_| Error::Overflow)?;
+            patched.write_all_at(cold_page, at)?;
+            pages_patched += 1;
+            bytes_patched = bytes_patched.saturating_add(cold_page.len());
+        }
+        drop(patched);
+        // The rehash term: zero pages on this format — see
+        // `IncrementalLink::signature_pages_rehashed`.
+        let signature_pages_rehashed = 0_usize;
+        // Verification before `Ok`: read the image back; a wrong page set —
+        // the planted skip, a partial write — is an integrity failure,
+        // never a release.
+        let written = fs::read(out)?;
+        if written != cold {
+            return Err(Error::Integrity);
+        }
+        Ok(IncrementalLink {
+            prev: prev.to_path_buf(),
+            out: out.to_path_buf(),
+            pages_patched,
+            signature_pages_rehashed,
+            bytes_patched,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (prev, next, out, skip);
+        Err(Error::Io(
+            "the incremental release export needs a unix filesystem; other hosts are deferred"
+                .to_string(),
+        ))
     }
 }
 
