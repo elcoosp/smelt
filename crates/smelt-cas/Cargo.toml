@@ -11,6 +11,7 @@ description = "Content-addressed store for SMELT-CORE: two-slot commit, segments
 blake3.workspace = true
 bytemuck.workspace = true
 libc.workspace = true
+zstd.workspace = true
 
 [lints]
 workspace = true
@@ -77,4 +78,12 @@ harness = false
 
 [[bench]]
 name = "bounds"
+harness = false
+
+[[bench]]
+name = "mmap"
+harness = false
+
+[[bench]]
+name = "cold"
 harness = false
