@@ -34,7 +34,15 @@
 //! warm while its recorded input keys stay committed, and reads as absent
 //! the moment an input retires ([`CasIncrSession`]). The durable file backend's arena can also
 //! live in one §1.3 `MAP_SHARED` mapping with the §2.3.6 open-path advice
-//! ([`MappedStore`]), byte-identical to the RAM and file arenas.
+//! ([`MappedStore`]), byte-identical to the RAM and file arenas. The §3.1
+//! proc-macro sandbox owes the store a keying contract: every read the
+//! sandbox recorded folds into the expansion's result key, a manifest-
+//! reading macro is keyed checkout-local, and a macro Forge cannot build
+//! falls back through the §2.4.5 record ([`drive_sandbox`]). The §3.2
+//! build-script run owes the same kind of contract: the files and env
+//! values the script declares are keyed into the run's rerun decision, its
+//! outputs are cached by content, and the `OUT_DIR` digest joins the key of
+//! the crate that reads it ([`drive_rerun`], [`join_out_dir`]).
 
 #![deny(clippy::pedantic)]
 
@@ -63,8 +71,10 @@ mod metadata;
 mod model;
 mod release;
 mod remote;
+mod rerun;
 mod restore;
 mod runner;
+mod sandbox;
 mod sched;
 mod segment;
 mod sim;
@@ -132,10 +142,18 @@ pub use remote::{
     Statement, VerifiedStatement, drive_remote, open_statement, planted_remote_recompute,
     planted_remote_signature, remote_forge_schedule, remote_schedule,
 };
+pub use rerun::{
+    RerunOp, RerunReport, RerunViolation, drive_rerun, join_out_dir, planted_stale_reuse,
+    planted_unjoined_out_dir, rerun_key, rerun_schedule,
+};
 pub use restore::{Method, restore_record};
 pub use runner::{
     Attempt, ExecReport, ExecViolation, Outcome, RESULT_KEY_LABEL, Record, TestSpec, Verdict,
     drive_exec, exec_schedule, planted_process_reuse, planted_verdict_drift, result_key,
+};
+pub use sandbox::{
+    SandboxOp, SandboxReport, SandboxViolation, drive_sandbox, planted_cross_checkout,
+    planted_missed_read, planted_unrecorded_fallback, sandbox_key, sandbox_schedule,
 };
 pub use sched::{
     Class, Phase, Run, SchedReport, SchedViolation, dag_schedule, drive_sched, node,
