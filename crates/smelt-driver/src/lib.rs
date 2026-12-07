@@ -1,0 +1,54 @@
+//! `smelt-driver` — SMELT-CORE's resident compile driver (`docs/
+//! ARCHITECTURE.md` §2.3):
+//!
+//! > "`smelt-driver` — persistent worker pool (`run_compiler` loop),
+//! >  FileLoader VFS, MetadataLoader CAS bridge, `-Zincremental` memfd,
+//! >  FE/CG DAG scheduler"
+//!
+//! The crate's pieces, each quoting its plan section:
+//!
+//! * [`proto`] — the coordinator↔worker wire language for the
+//!   `Command::spawn` × N pool (§2.3.1).
+//! * [`vfs`] — the CAS-backed source VFS, boxed into
+//!   `rustc_interface::Config.file_loader` (§2.3.3).
+//! * [`metadata`] — the CAS metadata bridge implementing the real
+//!   `rustc_metadata::MetadataLoader` (§2.3.4); it goes live behind the
+//!   backend when `smelt-codegen` lands (row M2's plugin slice).
+//! * [`worker`] — the persistent loop: one job, one
+//!   `rustc_driver_impl::compiler_entrypoint` session, one RAM incremental
+//!   directory (§2.3.1, §2.3.5).
+//! * [`pool`] — the coordinator engine: ingest by content, explain-driven
+//!   no-op path, schedule, harvest, commit (§1.4, §2.3.2).
+//!
+//! Toolchain honesty: the crate is nightly-only by the plan's own header
+//! ("pinned nightly, zero rustc source patches") and `rust-toolchain.toml`
+//! pins the exact nightly its `rustc-dev` component's APIs are written
+//! against. The cas cores (`smelt_cas`) stay the decision layer; this crate
+//! is the real I/O edge that drives them.
+//!
+//! [`proto`]: crate::proto
+//! [`vfs`]: crate::vfs
+//! [`metadata`]: crate::metadata
+//! [`worker`]: crate::worker
+//! [`pool`]: crate::pool
+
+#![feature(rustc_private)]
+
+extern crate rustc_data_structures;
+extern crate rustc_driver as rustc_driver_impl;
+extern crate rustc_interface;
+extern crate rustc_metadata;
+extern crate rustc_session;
+extern crate rustc_span;
+extern crate rustc_target;
+
+pub mod metadata;
+pub mod pool;
+pub mod proto;
+pub mod vfs;
+pub mod worker;
+
+pub use pool::{
+    BuildReport, BuildRequest, Certificate, DriverError, GenerationRecord, Pool, UnitOutcome,
+    UnitRecord, UnitWhy, WhySummary, generation_certificate_key, run_build, run_why,
+};
