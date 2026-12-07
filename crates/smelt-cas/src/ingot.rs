@@ -92,7 +92,7 @@ impl RelocKind {
 pub struct IngotHeader {
     /// `"INGT"`.
     pub magic: [u8; 4],
-    /// [`VERSION`].
+    /// [`crate::FORMAT_VERSION`].
     pub version: u32,
     /// BLAKE3 compile identity the ingot is keyed under.
     pub key: [u8; 32],
@@ -369,7 +369,8 @@ impl IngotBuilder {
         self
     }
 
-    /// Add a relocation. Relocs are sorted by `code_off` on [`finish`].
+    /// Add a relocation. Relocs are sorted by `code_off` on
+    /// [`IngotBuilder::finish`].
     pub fn reloc(&mut self, reloc: Reloc) -> &mut Self {
         self.relocs.push(reloc);
         self
