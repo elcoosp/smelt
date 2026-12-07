@@ -5,9 +5,13 @@
 //! reads it back. The M0 gate "byte-identical re-open" is a create → commit →
 //! flush → open round-trip that yields the same bytes for every key.
 //!
-//! The mapping is read into RAM on open and written from RAM on flush; an
-//! `mmap`-backed file is the §1.3 optimization, deferred until the bounds
-//! harness of M6 measures it.
+//! The mapping is read into RAM on open and written from RAM on flush. The
+//! §1.3 one-mapping optimization — the arena as a `MAP_SHARED` file mapping
+//! with the §2.3.6 open-path advice, deferred here until the M6 bounds
+//! harness could measure it — now lives in [`MappedStore`], byte-identical
+//! to what this backend writes.
+//!
+//! [`MappedStore`]: crate::MappedStore
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,7 +33,9 @@ impl FileStore {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] when the path cannot be canonicalized.
+    /// The RAM engine cannot fail to start; the `Result` keeps [`FileStore::create`]
+    /// and [`FileStore::open`] symmetric for callers that construct either
+    /// backend from a path.
     pub fn create(path: &Path) -> Result<Self, Error> {
         Ok(Self {
             engine: Engine::new(true),
@@ -57,7 +63,7 @@ impl FileStore {
     ///
     /// Returns [`Error::Io`] when the write fails.
     pub fn flush(&mut self) -> Result<(), Error> {
-        fs::write(&self.path, &self.engine.arena)?;
+        fs::write(&self.path, self.engine.arena.as_slice())?;
         Ok(())
     }
 }
