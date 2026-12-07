@@ -151,8 +151,9 @@ pub use gc::{
 pub use image::{
     Binding, EntryHandle, GOT_ENTRY_BYTES, Image, ImageLayout, ImageOp, ImagePlan,
     MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,
-    MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, TEXT_BASE, drive_image,
-    hot_patch_schedule, planted_publish_reorder, planted_sync_core_skip, sync_core_pipelines,
+    MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, TEXT_BASE, drive_image, drive_image_in,
+    drive_relayout, hot_patch_schedule, planted_publish_reorder, planted_relayout_stale_publish,
+    planted_sync_core_skip, relayout_schedule, sync_core_pipelines,
 };
 pub use incremental::{
     CasIncrSession, IncrReport, IncrViolation, SessionRecord, drive_incremental, incr_key,
