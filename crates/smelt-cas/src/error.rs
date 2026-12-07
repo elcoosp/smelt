@@ -47,6 +47,13 @@ pub enum Error {
     /// pieces did not resolve into a unit graph (§2.1). The string names the
     /// package or field that could not be resolved.
     Ingest(String),
+    /// A Forge SSA body failed verification (§2.4.3): a handle was assigned
+    /// twice, an operand dangles or reads before its definition, or a block
+    /// lost its terminator.
+    Ssa,
+    /// A Forge body's live values exceeded the allocatable registers
+    /// (§2.4.3 regalloc; spilling is the nightly backend's allocator).
+    Pressure,
 }
 
 impl fmt::Display for Error {
@@ -73,6 +80,8 @@ impl fmt::Display for Error {
             Self::NotFound => formatter.write_str("CAS key is not committed"),
             Self::Conflict => formatter.write_str("CAS record conflict"),
             Self::Ingest(message) => write!(formatter, "cargo graph: {message}"),
+            Self::Ssa => formatter.write_str("forge body fails SSA verification"),
+            Self::Pressure => formatter.write_str("forge body exceeds the allocatable registers"),
         }
     }
 }
