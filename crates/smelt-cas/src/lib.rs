@@ -22,7 +22,10 @@
 //! seam too: the fork-server executor core serves one process per attempt,
 //! retries hangs within budget, and records verdicts keyed by the (test,
 //! entered `CodeId`s, outside-reads) tuple under `Tag::TestResult` (§1.4
-//! steps 3–4). The durable file backend's arena can also
+//! steps 3–4). The front-end's source questions are a seam as well: the
+//! §2.3.3 `FileLoader` VFS answers `file_exists/read_file/read_binary_file`
+//! from the store arena under the plan's `source` read group, never from
+//! disk on the hot path ([`CasFileLoader`]). The durable file backend's arena can also
 //! live in one §1.3 `MAP_SHARED` mapping with the §2.3.6 open-path advice
 //! ([`MappedStore`]), byte-identical to the RAM and file arenas.
 
@@ -36,6 +39,7 @@ mod crc;
 mod du;
 mod engine;
 mod error;
+mod fallback;
 mod filemap;
 mod format;
 mod gc;
@@ -57,6 +61,7 @@ mod segment;
 mod sim;
 mod speculate;
 mod testsel;
+mod vfs;
 mod watch;
 mod why;
 
@@ -74,6 +79,10 @@ pub use crc::crc32c;
 pub use du::{Usage, usage};
 pub use engine::Store;
 pub use error::Error;
+pub use fallback::{
+    Backend, FallbackRecord, FallbackReport, FallbackViolation, drive_fallback, fallback_key,
+    fallback_schedule, planted_stock_ingot, planted_unrecorded,
+};
 pub use filemap::FileStore;
 pub use format::{
     ARENA_OFF, COLD_BIT, EXEC_BIT, FORMAT_VERSION, HEAD_BYTES, IndexEntry, Key, NAMESPACE,
@@ -125,5 +134,6 @@ pub use speculate::{
     speculation_key,
 };
 pub use testsel::{CodeId, Postings, Select, select};
+pub use vfs::{CasFileLoader, FileLoader};
 pub use watch::{Certificate, Watcher, no_op};
 pub use why::{Group, GroupDiff, ReadList, Why, WhyReport, explain};
