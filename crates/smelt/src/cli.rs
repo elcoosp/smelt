@@ -1,0 +1,258 @@
+//! Argv parsing for the plan's seven commands.
+//!
+//! §1.1 gives the CLI its command list ("commands: build run test watch why
+//! du gc") and §1.4 fixes the two signatures this parser must honor today
+//! and tomorrow: `smelt du [dir]` and `smelt why [crate]`. The parser is
+//! hand-rolled because the workspace carries no argument-parsing dependency
+//! and the surface is seven commands; every deviation from that surface is
+//! a [`ParseError`], never a guess. Non-UTF-8 arguments parse through
+//! `to_string_lossy`, matching the CLI's display surface.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::path::PathBuf;
+
+/// One parsed `smelt` invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// `smelt build` — build the crate graph through the driver pool (M2).
+    Build,
+    /// `smelt run` — load the in-memory image and execute (M3).
+    Run,
+    /// `smelt test` — select and run tests from `CodeId` postings (M5).
+    Test,
+    /// `smelt watch` — watcher + speculate-on-save (M6).
+    Watch,
+    /// `smelt why [crate]` — explain a rerun from recorded reads (M2).
+    Why {
+        /// The optional package scope; omitted means the whole workspace.
+        package: Option<String>,
+    },
+    /// `smelt du [dir]` — §1.4 filesystem private-byte accounting (M1).
+    Du {
+        /// The directory to walk; omitted means the working directory.
+        dir: PathBuf,
+    },
+    /// `smelt gc` — collect the CAS from live roots (M4).
+    Gc,
+    /// `smelt --help` — the command list, on stdout, exit success.
+    Help,
+}
+
+impl Command {
+    /// The name this command is spelled with on the command line.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Run => "run",
+            Self::Test => "test",
+            Self::Watch => "watch",
+            Self::Why { .. } => "why",
+            Self::Du { .. } => "du",
+            Self::Gc => "gc",
+            Self::Help => "help",
+        }
+    }
+
+    /// The roadmap row (`docs/ARCHITECTURE.md` §4.2) that owns this command,
+    /// or `None` when the command is already real. A refused command quotes
+    /// its row so `smelt` never pretends to work before that row lands.
+    #[must_use]
+    pub fn roadmap_row(&self) -> Option<&'static str> {
+        match self {
+            Self::Run => Some("M3"),
+            Self::Gc => Some("M4"),
+            Self::Test => Some("M5"),
+            Self::Watch => Some("M6"),
+            Self::Build | Self::Why { .. } | Self::Du { .. } | Self::Help => None,
+        }
+    }
+}
+
+/// Every way argv can disagree with the command surface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParseError {
+    /// The first argument was not one of the seven commands.
+    UnknownCommand(String),
+    /// A command received an argument it does not take.
+    TooManyArguments {
+        /// The command that was invoked.
+        command: &'static str,
+        /// The argument it cannot accept.
+        unexpected: String,
+    },
+    /// The user invoked `smelt` with no command at all.
+    NoCommand,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownCommand(input) => {
+                write!(formatter, "unknown command `{input}`")
+            }
+            Self::TooManyArguments {
+                command,
+                unexpected,
+            } => write!(formatter, "`smelt {command}` does not take `{unexpected}`"),
+            Self::NoCommand => formatter.write_str("no command given"),
+        }
+    }
+}
+
+/// Parse `argv` (including the program name at `[0]`) into a [`Command`].
+///
+/// `--help`/`-h` win wherever they appear: help is detected in a first pass,
+/// so `smelt du --help` prints help rather than walking a directory `-h`
+/// would otherwise name.
+///
+/// # Errors
+///
+/// Returns [`ParseError`] for anything that is not a command invocation the
+/// plan's surface admits: an unknown command, a surplus argument, or no
+/// command at all.
+pub fn parse(argv: &[OsString]) -> Result<Command, ParseError> {
+    let positional: Vec<String> = argv
+        .iter()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if positional.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(Command::Help);
+    }
+    let mut rest = positional.into_iter();
+    let first = rest.next().ok_or(ParseError::NoCommand)?;
+    let mut command = head_command(&first)?;
+    for arg in rest {
+        command = attach(command, arg)?;
+    }
+    Ok(command)
+}
+
+/// The first positional is the command name; anything else is unknown.
+fn head_command(arg: &str) -> Result<Command, ParseError> {
+    match arg {
+        "build" => Ok(Command::Build),
+        "run" => Ok(Command::Run),
+        "test" => Ok(Command::Test),
+        "watch" => Ok(Command::Watch),
+        "why" => Ok(Command::Why { package: None }),
+        "du" => Ok(Command::Du {
+            dir: PathBuf::from("."),
+        }),
+        "gc" => Ok(Command::Gc),
+        other => Err(ParseError::UnknownCommand(other.to_owned())),
+    }
+}
+
+/// Fold a trailing argument into the parsed command. Only the commands whose
+/// §1.4 signature ends in an optional positional accept one (`du [dir]`,
+/// `why [crate]`); everything else refuses the surplus argument.
+fn attach(command: Command, arg: String) -> Result<Command, ParseError> {
+    match command {
+        Command::Du { dir } if dir.as_os_str() == "." => Ok(Command::Du {
+            dir: PathBuf::from(arg),
+        }),
+        Command::Why { package: None } => Ok(Command::Why { package: Some(arg) }),
+        other => Err(ParseError::TooManyArguments {
+            command: other.name(),
+            unexpected: arg,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Command, ParseError, parse};
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    fn argv(args: &[&str]) -> Vec<OsString> {
+        std::iter::once("smelt")
+            .chain(args.iter().copied())
+            .map(OsString::from)
+            .collect()
+    }
+
+    #[test]
+    fn du_takes_the_optional_dir() {
+        assert_eq!(
+            parse(&argv(&["du"])),
+            Ok(Command::Du {
+                dir: PathBuf::from(".")
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["du", "target/debug"])),
+            Ok(Command::Du {
+                dir: PathBuf::from("target/debug")
+            })
+        );
+    }
+
+    #[test]
+    fn du_refuses_a_second_positional() {
+        assert_eq!(
+            parse(&argv(&["du", "a", "b"])),
+            Err(ParseError::TooManyArguments {
+                command: "du",
+                unexpected: "b".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn why_takes_the_optional_package() {
+        assert_eq!(
+            parse(&argv(&["why", "smelt-cas"])),
+            Ok(Command::Why {
+                package: Some("smelt-cas".to_owned())
+            })
+        );
+    }
+
+    #[test]
+    fn commands_without_positionals_refuse_arguments() {
+        assert_eq!(
+            parse(&argv(&["build", "extra"])),
+            Err(ParseError::TooManyArguments {
+                command: "build",
+                unexpected: "extra".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn help_wins_wherever_it_appears() {
+        assert_eq!(parse(&argv(&["--help"])), Ok(Command::Help));
+        assert_eq!(parse(&argv(&["du", "-h"])), Ok(Command::Help));
+    }
+
+    #[test]
+    fn empty_and_unknown_are_errors() {
+        assert_eq!(parse(&argv(&[])), Err(ParseError::NoCommand));
+        assert_eq!(
+            parse(&argv(&["bogus"])),
+            Err(ParseError::UnknownCommand("bogus".to_owned()))
+        );
+    }
+
+    #[test]
+    fn roadmap_rows_match_the_4_2_table() {
+        // §4.2: M2 driver (build/why), M3 image (run), M4 gc, M5 tests,
+        // M6 watch. `du` is row M1 and must report itself real.
+        assert_eq!(
+            Command::Du {
+                dir: PathBuf::new()
+            }
+            .roadmap_row(),
+            None
+        );
+        assert_eq!(Command::Build.roadmap_row(), Some("M2"));
+        assert_eq!(Command::Run.roadmap_row(), Some("M3"));
+        assert_eq!(Command::Gc.roadmap_row(), Some("M4"));
+        assert_eq!(Command::Test.roadmap_row(), Some("M5"));
+        assert_eq!(Command::Watch.roadmap_row(), Some("M6"));
+    }
+}
