@@ -11,15 +11,19 @@
 //! dependencies' metadata — never their codegen — so codegen overlaps the
 //! next front-end (§2.3.6), `smelt du`'s private-byte accounting counts
 //! shared clones once, the remote CAS verifies a signed statement before
-//! a byte is fetched, `smelt watch`'s speculate-on-save restarts the edited
-//! crate's speculative front-end per save and hands a build its already-done
-//! front-end (§1.4 2b–3), and the §4.2 launch-gate bounds harness checks
-//! every §4.1 budget against its measurement.
+//! a byte is fetched and stores its cold tier zstd-compressed (§2.2.5),
+//! `smelt watch`'s speculate-on-save restarts the edited crate's speculative
+//! front-end per save and hands a build its already-done front-end
+//! (§1.4 2b–3), and the §4.2 launch-gate bounds harness checks every §4.1
+//! budget against its measurement. The durable file backend's arena can also
+//! live in one §1.3 `MAP_SHARED` mapping with the §2.3.6 open-path advice
+//! ([`MappedStore`]), byte-identical to the RAM and file arenas.
 
 #![deny(clippy::pedantic)]
 
 mod bounds;
 mod chunk;
+mod cold;
 mod content_key;
 mod crc;
 mod du;
@@ -32,6 +36,8 @@ mod image;
 mod index;
 mod ingot;
 mod jobserver;
+#[cfg(target_os = "linux")]
+mod mapped;
 mod memory;
 mod model;
 mod release;
@@ -50,6 +56,10 @@ pub use bounds::{
     bounds_key, drive_bounds, planted_over_budget,
 };
 pub use chunk::{CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, Chunk, cut};
+pub use cold::{
+    COLD_HEADER_LEN, COLD_LEVEL, COLD_MAGIC, COLD_WIRE_VERSION, ColdHeader, cold_compress,
+    cold_decompress,
+};
 pub use content_key::{COMPILE_KEY_LABEL, CompileId, Panic, Producer, Target, Tier, compile_key};
 pub use crc::crc32c;
 pub use du::{Usage, usage};
@@ -57,8 +67,9 @@ pub use engine::Store;
 pub use error::Error;
 pub use filemap::FileStore;
 pub use format::{
-    ARENA_OFF, EXEC_BIT, FORMAT_VERSION, HEAD_BYTES, IndexEntry, Key, NAMESPACE, SLOT_LEN,
-    SegFooter, SegHeader, Tag, exec_bit, pack_place, unpack_place,
+    ARENA_OFF, COLD_BIT, EXEC_BIT, FORMAT_VERSION, HEAD_BYTES, IndexEntry, Key, NAMESPACE,
+    SLOT_LEN, SegFooter, SegHeader, Tag, exec_bit, pack_place, place_is_cold, place_mark_cold,
+    unpack_place,
 };
 pub use gc::{
     CollectOp, Collection, GC_BASE_BYTES, GC_FANOUT, GC_TIERS, GcPolicy, Retired, Roots, collect,
@@ -75,6 +86,8 @@ pub use jobserver::{
     Grant, JobOp, JobReport, JobViolation, Jobserver, drive_jobs, jobserver_schedule,
     planted_uncapped,
 };
+#[cfg(target_os = "linux")]
+pub use mapped::MappedStore;
 pub use memory::MemoryStore;
 pub use model::ReferenceModel;
 pub use release::{Link, Release, ReleaseHeader};
@@ -97,9 +110,3 @@ pub use speculate::{
 pub use testsel::{CodeId, Postings, Select, select};
 pub use watch::{Certificate, Watcher, no_op};
 pub use why::{Group, GroupDiff, ReadList, Why, WhyReport, explain};
-
-/// Bytes reserved for the head before the first segment.
-#[must_use]
-pub const fn head_gap() -> usize {
-    ARENA_OFF
-}
