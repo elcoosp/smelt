@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-description = "Content-addressed store for SMELT-CORE: two-slot commit, segments, chunks, GC, du, remote CAS, Cargo graph ingestion, FE/CG scheduling, FileLoader VFS, metadata bridge, incremental sessions, image runtime, the sandbox and build-script keying contracts, the native object cache, and the Forge SSA emitter with its -O0 pipeline and -O2 pass pipeline."
+description = "Content-addressed store for SMELT-CORE: two-slot commit, segments, chunks, GC, du, remote CAS, Cargo graph ingestion, FE/CG scheduling, FileLoader VFS, metadata bridge, incremental sessions, image runtime with the §2.5.4 sync-core publish step and the §2.5.6 incremental release export, the sandbox and build-script keying contracts, the native object cache, and the Forge SSA emitter with its -O0 pipeline and -O2 pass pipeline."
 
 [dependencies]
 blake3.workspace = true
@@ -131,4 +131,12 @@ harness = false
 
 [[bench]]
 name = "passes"
+harness = false
+
+[[bench]]
+name = "sync_core"
+harness = false
+
+[[bench]]
+name = "release_incremental"
 harness = false
