@@ -40,6 +40,8 @@ const PLAN: ImagePlan = ImagePlan {
     slots: 4096,
     rodata: 4096,
     got_entries: 4,
+    data: 64,
+    unwind: 4096,
 };
 
 /// A fixture version: `mov eax, version; ret` — the immediate identifies the
