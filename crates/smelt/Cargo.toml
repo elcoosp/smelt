@@ -1,0 +1,23 @@
+[package]
+name = "smelt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "SMELT-CORE CLI + coordinator (§2.1): argv dispatch for the plan's build run test watch why du gc commands; `smelt du` reports the filesystem's logical vs on-disk bytes with the smelt-cas private-byte accounting."
+
+[dependencies]
+smelt-cas = { path = "../smelt-cas" }
+smelt-driver = { path = "../smelt-driver" }
+
+[lib]
+name = "smelt"
+path = "src/lib.rs"
+
+[[bin]]
+name = "smelt"
+path = "src/main.rs"
+
+[lints]
+workspace = true
