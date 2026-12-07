@@ -22,7 +22,7 @@ pub enum Error {
     WrongBytes,
     /// Every checksum-valid slot failed segment verification.
     Torn,
-    /// A commit was attempted after [`crate::MemoryStore::seal`].
+    /// A commit was attempted after [`crate::Store::seal`].
     Sealed,
     /// The mapping could not grow to hold the next segment.
     Full,
@@ -43,6 +43,10 @@ pub enum Error {
     NotFound,
     /// Two restores or publishes disagreed on an immutable record.
     Conflict,
+    /// A `Cargo.lock` or workspace manifest failed to parse, or the parsed
+    /// pieces did not resolve into a unit graph (§2.1). The string names the
+    /// package or field that could not be resolved.
+    Ingest(String),
 }
 
 impl fmt::Display for Error {
@@ -68,6 +72,7 @@ impl fmt::Display for Error {
             Self::Layout => formatter.write_str("CAS record layout is not valid"),
             Self::NotFound => formatter.write_str("CAS key is not committed"),
             Self::Conflict => formatter.write_str("CAS record conflict"),
+            Self::Ingest(message) => write!(formatter, "cargo graph: {message}"),
         }
     }
 }
