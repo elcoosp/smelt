@@ -19,9 +19,9 @@ stable seams on stable Rust.
 | §2.3.3–2.3.5 | FileLoader VFS, MetadataLoader bridge, `-Zincremental` on RAM | `CasFileLoader`, `CasMetadataLoader`, `CasIncrSession` |
 | §2.4.2–2.4.3 | Compile identity, Forge SSA `-O0` emit, `-O2` pass pipeline | `compile_key`, `drive_forge`, `drive_pipeline` |
 | §2.4.5 | Per-crate LLVM fallback record | `drive_fallback` |
-| §2.5 | Image runtime: layout, dual-map W^X, encoders, publish ordering | `Image`, `ImagePlan`, `drive_image` |
+| §2.5 | Image runtime: layout, dual-map W^X, encoders, publish ordering, §2.5.5 slot-overflow relayout, unwind/stackmap registration | `Image`, `ImagePlan`, `drive_image`, `drive_relayout`, `relayout_schedule` |
 | §2.5.4 | Sync-core membarrier publish step (Linux) | `sync_core_pipelines`, `Image::publish_journal` |
-| §2.5.6 | Release export + incremental `clonefile(prev)` + changed pages | `Release`, `Link`, `incremental_export` |
+| §2.5.6 | Ingot record (code, relocs, rodata, unwind, stackmap) + release export + incremental `clonefile(prev)` + changed pages | `Ingot`, `IngotBuilder`, `Reloc`, `Release`, `Link`, `incremental_export` |
 | §3.1–3.3 | Proc-macro sandbox, build-script rerun, native `cc` keying contracts | `drive_sandbox`, `drive_rerun`, `drive_native` |
 | §3.7 | DST oracles with planted-bug controls | `planted_*` across modules |
 | §4.2 | Launch-gate bounds harness | `drive_bounds`, `BoundsReport` |
