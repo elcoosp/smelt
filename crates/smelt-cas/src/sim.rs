@@ -61,6 +61,11 @@ pub enum Violation {
     /// the entry the release store just published. The image oracle flags
     /// the skipped step; a kernel-forced degradation is not a violation.
     SkippedSyncCore,
+    /// A GOT entry no longer names its binding's current slot — a §2.5.5
+    /// relayout relocated the function but skipped the re-publish its
+    /// "updates its GOT entry, re-publishes" contract requires, so an
+    /// acquire can serve a version nobody published.
+    StaleBinding,
 }
 
 /// The oracle's findings.
