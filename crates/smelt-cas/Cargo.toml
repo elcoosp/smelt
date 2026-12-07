@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-description = "Content-addressed store for SMELT-CORE: two-slot commit, segments, chunks, GC, du, remote CAS, Cargo graph ingestion."
+description = "Content-addressed store for SMELT-CORE: two-slot commit, segments, chunks, GC, du, remote CAS, Cargo graph ingestion, FE/CG scheduling, FileLoader VFS, metadata bridge, incremental sessions, image runtime, and the sandbox and build-script keying contracts."
 
 [dependencies]
 blake3.workspace = true
@@ -111,4 +111,12 @@ harness = false
 
 [[bench]]
 name = "incremental"
+harness = false
+
+[[bench]]
+name = "sandbox"
+harness = false
+
+[[bench]]
+name = "rerun"
 harness = false
