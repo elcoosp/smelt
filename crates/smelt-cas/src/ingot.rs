@@ -36,7 +36,13 @@ use crate::format::Key;
 pub const MAGIC: [u8; 4] = *b"INGT";
 
 /// Current ingot record version. §2.5.6: `version:u32 // 4..8`.
-pub const VERSION: u32 = 1;
+///
+/// Version 2 tiles the record through the §2.5.6 sections the plan lists —
+/// `IngotHeader + code + Reloc[] + rodata + unwind + stackmap` — where
+/// version 1 stopped after the rodata and zero-filled the unwind/stackmap
+/// header fields. A version-1 record is rejected by [`Ingot::from_bytes`]:
+/// the tiling check cannot distinguish it from a truncated version-2 one.
+pub const VERSION: u32 = 2;
 
 /// Relocation kind, the §2.5.6 `Reloc.kind` discriminant:
 /// `AdrpAdd|AdrpLdrGot|Bl|B|LdrLit|RipRel|RodataPtr`.
@@ -92,7 +98,7 @@ impl RelocKind {
 pub struct IngotHeader {
     /// `"INGT"`.
     pub magic: [u8; 4],
-    /// [`crate::FORMAT_VERSION`].
+    /// The ingot record version, [`VERSION`].
     pub version: u32,
     /// BLAKE3 compile identity the ingot is keyed under.
     pub key: [u8; 32],
@@ -187,18 +193,20 @@ impl Reloc {
     }
 }
 
-/// An ingot: the header plus its code, relocs, and rodata, ready for the CAS.
+/// An ingot: the header plus its code, relocs, rodata, unwind table, and
+/// stack map, ready for the CAS.
 ///
 /// Built with [`IngotBuilder`] and reopened with [`Ingot::from_bytes`]. The
-/// serialized form is `IngotHeader + code + Reloc[] + rodata` (unwind and
-/// stackmap slots are reserved and zero-filled; §2.5.6 lists them but the
-/// runtime link does not require them on this seam).
+/// serialized form is the §2.5.6 emission — `IngotHeader + code + Reloc[] +
+/// rodata + unwind + stackmap` — tiled in that order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ingot {
     header: IngotHeader,
     code: Vec<u8>,
     relocs: Vec<Reloc>,
     rodata: Vec<u8>,
+    unwind: Vec<u8>,
+    stackmap: Vec<u8>,
 }
 
 impl Ingot {
@@ -226,15 +234,36 @@ impl Ingot {
         &self.rodata
     }
 
-    /// Serialize the ingot as `IngotHeader + code + Reloc[] + rodata`.
+    /// The unwind-table bytes (§2.5.6: "unwind"; §2.5.6 dev link: "register
+    /// unwind").
+    #[must_use]
+    pub fn unwind(&self) -> &[u8] {
+        &self.unwind
+    }
+
+    /// The stack-map bytes (§2.5.6: "stackmap").
+    #[must_use]
+    pub fn stackmap(&self) -> &[u8] {
+        &self.stackmap
+    }
+
+    /// Serialize the ingot as the §2.5.6 tiling: `IngotHeader + code +
+    /// Reloc[] + rodata + unwind + stackmap`.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out =
-            Vec::with_capacity(128 + self.code.len() + self.relocs.len() * 16 + self.rodata.len());
+        let mut out = Vec::with_capacity(
+            128 + self.code.len()
+                + self.relocs.len() * 16
+                + self.rodata.len()
+                + self.unwind.len()
+                + self.stackmap.len(),
+        );
         out.extend_from_slice(bytes_of(&self.header));
         out.extend_from_slice(&self.code);
         out.extend_from_slice(bytemuck::cast_slice(&self.relocs));
         out.extend_from_slice(&self.rodata);
+        out.extend_from_slice(&self.unwind);
+        out.extend_from_slice(&self.stackmap);
         out
     }
 
@@ -262,12 +291,19 @@ impl Ingot {
         let reloc_count = usize::try_from(header.reloc_count).map_err(|_| Error::Overflow)?;
         let rodata_off = usize::try_from(header.rodata_off).map_err(|_| Error::Overflow)?;
         let rodata_len = usize::try_from(header.rodata_len).map_err(|_| Error::Overflow)?;
+        let unwind_off = usize::try_from(header.unwind_off).map_err(|_| Error::Overflow)?;
+        let unwind_len = usize::try_from(header.unwind_len).map_err(|_| Error::Overflow)?;
+        let stackmap_off = usize::try_from(header.stackmap_off).map_err(|_| Error::Overflow)?;
+        let stackmap_len = usize::try_from(header.stackmap_len).map_err(|_| Error::Overflow)?;
 
-        // The record is header(128) + code + relocs + rodata, laid out in that
-        // order, so the offsets must agree with the lengths and tiling.
+        // The record is header(128) + code + relocs + rodata + unwind +
+        // stackmap, laid out in that order (§2.5.6), so the offsets must
+        // agree with the lengths and tiling.
         if code_off != 128
             || reloc_off != code_off + code_len
             || rodata_off != reloc_off + reloc_count * 16
+            || unwind_off != rodata_off + rodata_len
+            || stackmap_off != unwind_off + unwind_len
         {
             return Err(Error::Integrity);
         }
@@ -297,8 +333,16 @@ impl Ingot {
             .get(rodata_off..rodata_off + rodata_len)
             .ok_or(Error::Truncated)?
             .to_vec();
+        let unwind = bytes
+            .get(unwind_off..unwind_off + unwind_len)
+            .ok_or(Error::Truncated)?
+            .to_vec();
+        let stackmap = bytes
+            .get(stackmap_off..stackmap_off + stackmap_len)
+            .ok_or(Error::Truncated)?
+            .to_vec();
         // Reverify the header tile against the actual buffer length.
-        let end = rodata_off + rodata_len;
+        let end = stackmap_off + stackmap_len;
         if end != bytes.len() {
             return Err(Error::Integrity);
         }
@@ -307,6 +351,8 @@ impl Ingot {
             code,
             relocs,
             rodata,
+            unwind,
+            stackmap,
         })
     }
 }
@@ -320,6 +366,8 @@ pub struct IngotBuilder {
     code: Vec<u8>,
     relocs: Vec<Reloc>,
     rodata: Vec<u8>,
+    unwind: Vec<u8>,
+    stackmap: Vec<u8>,
     align_log2: u32,
     flags: u32,
 }
@@ -334,6 +382,8 @@ impl IngotBuilder {
             code: Vec::new(),
             relocs: Vec::new(),
             rodata: Vec::new(),
+            unwind: Vec::new(),
+            stackmap: Vec::new(),
             align_log2: 4,
             flags: 0,
         }
@@ -354,6 +404,18 @@ impl IngotBuilder {
     /// Set the rodata bytes.
     pub fn rodata(&mut self, rodata: &[u8]) -> &mut Self {
         self.rodata = rodata.to_vec();
+        self
+    }
+
+    /// Set the unwind-table bytes (§2.5.6: "unwind"). Defaults to empty.
+    pub fn unwind(&mut self, unwind: &[u8]) -> &mut Self {
+        self.unwind = unwind.to_vec();
+        self
+    }
+
+    /// Set the stack-map bytes (§2.5.6: "stackmap"). Defaults to empty.
+    pub fn stackmap(&mut self, stackmap: &[u8]) -> &mut Self {
+        self.stackmap = stackmap.to_vec();
         self
     }
 
@@ -404,12 +466,17 @@ impl IngotBuilder {
         let code_len = u32::try_from(self.code.len()).map_err(|_| Error::Overflow)?;
         let reloc_count = u32::try_from(self.relocs.len()).map_err(|_| Error::Overflow)?;
         let rodata_len = u32::try_from(self.rodata.len()).map_err(|_| Error::Overflow)?;
+        let unwind_len = u32::try_from(self.unwind.len()).map_err(|_| Error::Overflow)?;
+        let stackmap_len = u32::try_from(self.stackmap.len()).map_err(|_| Error::Overflow)?;
 
+        // §2.5.6 tiling: header(128), code, relocs, rodata, unwind, stackmap.
         let code_off = 128_u32;
         let reloc_off = code_off.checked_add(code_len).ok_or(Error::Overflow)?;
         let rodata_off = reloc_off
             .checked_add(reloc_count.checked_mul(16).ok_or(Error::Overflow)?)
             .ok_or(Error::Overflow)?;
+        let unwind_off = rodata_off.checked_add(rodata_len).ok_or(Error::Overflow)?;
+        let stackmap_off = unwind_off.checked_add(unwind_len).ok_or(Error::Overflow)?;
 
         let header = IngotHeader {
             magic: MAGIC,
@@ -419,14 +486,14 @@ impl IngotBuilder {
             code_len,
             reloc_count,
             rodata_len,
-            unwind_len: 0,
-            stackmap_len: 0,
+            unwind_len,
+            stackmap_len,
             flags: self.flags,
             code_off,
             reloc_off,
             rodata_off,
-            unwind_off: 0,
-            stackmap_off: 0,
+            unwind_off,
+            stackmap_off,
             align_log2: self.align_log2,
             reserved: [0; 32],
         };
@@ -436,6 +503,8 @@ impl IngotBuilder {
             code: self.code,
             relocs: self.relocs,
             rodata: self.rodata,
+            unwind: self.unwind,
+            stackmap: self.stackmap,
         })
     }
 }
