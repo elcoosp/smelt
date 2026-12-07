@@ -9,13 +9,20 @@
 //! global jobserver caps every worker's front-end threads at `P_core_count`
 //! (§2.1), the two-phase FE/CG scheduler gates a crate's front-end on its
 //! dependencies' metadata — never their codegen — so codegen overlaps the
-//! next front-end (§2.3.6), `smelt du`'s private-byte accounting counts
+//! next front-end (§2.3.6), the Cargo graph ingestion builds the unit DAG
+//! (`package × profile × target`) by parsing `Cargo.lock` and the workspace
+//! manifests by content, never running cargo (§1.4 build step 2, §2.1),
+//! `smelt du`'s private-byte accounting counts
 //! shared clones once, the remote CAS verifies a signed statement before
 //! a byte is fetched and stores its cold tier zstd-compressed (§2.2.5),
 //! `smelt watch`'s speculate-on-save restarts the edited crate's speculative
 //! front-end per save and hands a build its already-done front-end
 //! (§1.4 2b–3), and the §4.2 launch-gate bounds harness checks every §4.1
-//! budget against its measurement. The durable file backend's arena can also
+//! budget against its measurement. `smelt test`'s execution lifecycle is a
+//! seam too: the fork-server executor core serves one process per attempt,
+//! retries hangs within budget, and records verdicts keyed by the (test,
+//! entered `CodeId`s, outside-reads) tuple under `Tag::TestResult` (§1.4
+//! steps 3–4). The durable file backend's arena can also
 //! live in one §1.3 `MAP_SHARED` mapping with the §2.3.6 open-path advice
 //! ([`MappedStore`]), byte-identical to the RAM and file arenas.
 
@@ -34,6 +41,7 @@ mod format;
 mod gc;
 mod image;
 mod index;
+mod ingest;
 mod ingot;
 mod jobserver;
 #[cfg(target_os = "linux")]
@@ -43,6 +51,7 @@ mod model;
 mod release;
 mod remote;
 mod restore;
+mod runner;
 mod sched;
 mod segment;
 mod sim;
@@ -81,6 +90,10 @@ pub use image::{
     drive_image, hot_patch_schedule, planted_publish_reorder,
 };
 pub use index::lookup;
+pub use ingest::{
+    DepKind, DepSpec, Graph, LockDependency, LockPackage, Lockfile, Manifest, Profile, TargetKind,
+    TargetSpec, UNIT_KEY_LABEL, Unit,
+};
 pub use ingot::{Ingot, IngotBuilder, IngotHeader, Reloc, RelocKind, aarch64, x86_64};
 pub use jobserver::{
     Grant, JobOp, JobReport, JobViolation, Jobserver, drive_jobs, jobserver_schedule,
@@ -97,6 +110,10 @@ pub use remote::{
     planted_remote_signature, remote_forge_schedule, remote_schedule,
 };
 pub use restore::{Method, restore_record};
+pub use runner::{
+    Attempt, ExecReport, ExecViolation, Outcome, RESULT_KEY_LABEL, Record, TestSpec, Verdict,
+    drive_exec, exec_schedule, planted_process_reuse, planted_verdict_drift, result_key,
+};
 pub use sched::{
     Class, Phase, Run, SchedReport, SchedViolation, dag_schedule, drive_sched, node,
     planted_partial_visible, planted_wrong_edge,
