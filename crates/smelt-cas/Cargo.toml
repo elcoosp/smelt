@@ -140,3 +140,11 @@ harness = false
 [[bench]]
 name = "release_incremental"
 harness = false
+
+[[bench]]
+name = "relayout"
+harness = false
+
+[[bench]]
+name = "unwind"
+harness = false
