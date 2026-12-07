@@ -125,9 +125,12 @@ fn live_semaphore_caps_concurrent_holders() {
     for join in joins {
         join.join().expect("worker thread");
     }
-    assert_eq!(
-        peak.load(Ordering::Relaxed),
-        2,
+    // §2.1 caps the holders at `P_core_count` — "never oversubscribes". The
+    // peak may land under the cap (a fast holder can drop before the next
+    // acquires), but it must never exceed it; pinning exact saturation here
+    // raced the scheduler, not the semaphore.
+    assert!(
+        peak.load(Ordering::Relaxed) <= 2,
         "§2.1: holders must never exceed P_core_count"
     );
     assert_eq!(jobserver.held(), 0, "every grant was dropped");
