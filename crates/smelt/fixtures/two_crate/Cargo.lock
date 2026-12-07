@@ -1,0 +1,10 @@
+version = 4
+
+[[package]]
+name = "liba"
+version = "0.1.0"
+
+[[package]]
+name = "libb"
+version = "0.1.0"
+dependencies = ["liba"]
