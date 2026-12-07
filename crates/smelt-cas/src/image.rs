@@ -970,7 +970,7 @@ impl Image {
         // §2.5.4: "On Linux also `membarrier(
         // MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,...)` to sync other
         // cores' pipelines" — the last step before the release store.
-        Ok(if sync { sync_core_pipelines() } else { false })
+        Ok(sync && sync_core_pipelines())
     }
 
     /// Patch one relocation at its site with the §2.5.3 encodings.
