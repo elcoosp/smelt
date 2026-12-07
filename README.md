@@ -1,0 +1,77 @@
+# smelt-cas
+
+The single storage primitive and stable seam set for SMELT-CORE, a
+speed-of-light Rust build & run engine. `docs/ARCHITECTURE.md` is the
+canonical blueprint (§1 lifecycle, §2 crate architecture, §3 invariants,
+§4 performance table and M0–M6 roadmap); this crate implements its durable,
+stable seams on stable Rust.
+
+## Seams
+
+| Plan section | Seam | Entry points |
+| --- | --- | --- |
+| §2.2.1–2.2.2 | Two-slot head, segments, interpolation index, flip commit | [`Store`], [`MemoryStore`], [`FileStore`], [`lookup`], [`ReferenceModel`] |
+| §2.2.3 | FastCDC chunk tier (avg 8 KiB) | `cut`, `CHUNK_AVG` |
+| §2.2.4 | CoW restore ladder (FICLONE/clonefile → hardlink → copy) | `restore_record`, `Method` |
+| §2.2.5 | Remote CAS: signed statements, sampled recompute, machine-path scan | `drive_remote`, `Statement`, `SigningKey` |
+| §2.1 | Jobserver, watcher + generation certificate, Cargo graph ingestion | `Jobserver`, `Watcher`, `Certificate`, `Graph` |
+| §2.3.6 | Two-phase FE/CG DAG scheduler | `drive_sched`, `dag_schedule` |
+| §2.3.3–2.3.5 | FileLoader VFS, MetadataLoader bridge, `-Zincremental` on RAM | `CasFileLoader`, `CasMetadataLoader`, `CasIncrSession` |
+| §2.4.2–2.4.3 | Compile identity, Forge SSA `-O0` emit, `-O2` pass pipeline | `compile_key`, `drive_forge`, `drive_pipeline` |
+| §2.4.5 | Per-crate LLVM fallback record | `drive_fallback` |
+| §2.5 | Image runtime: layout, dual-map W^X, encoders, publish ordering | `Image`, `ImagePlan`, `drive_image` |
+| §2.5.4 | Sync-core membarrier publish step (Linux) | `sync_core_pipelines`, `Image::publish_journal` |
+| §2.5.6 | Release export + incremental `clonefile(prev)` + changed pages | `Release`, `Link`, `incremental_export` |
+| §3.1–3.3 | Proc-macro sandbox, build-script rerun, native `cc` keying contracts | `drive_sandbox`, `drive_rerun`, `drive_native` |
+| §3.7 | DST oracles with planted-bug controls | `planted_*` across modules |
+| §4.2 | Launch-gate bounds harness | `drive_bounds`, `BoundsReport` |
+
+Every concurrent or durable component is a sans-IO decision core driven by a
+deterministic oracle (`drive_*`) with a planted-bug control (`planted_*`)
+proving the checks have teeth (§3.7). Real syscall seams (`memfd`, `inotify`,
+`FICLONERANGE`, `membarrier`, dual-map W^X) live beside their cores and
+degrade honestly where the kernel or platform refuses them; each module's
+doc names the deferrals (macOS `mach_vm_remap`, the nightly engine's worker
+processes and Chase-Lev deques, `kqueue`).
+
+## Layout
+
+- `crates/smelt-cas/src/` — one module per seam, each quoting its plan section.
+- `crates/smelt-cas/tests/` — acceptance tests per milestone (M0–M6) plus
+  cross-cutting contracts (`refinement.rs` pins §3.6 invariant 2: incremental
+  build == build-from-nothing).
+- `crates/smelt-cas/benches/` — one bench per seam; each prints its §4.1
+  budget against its measurement and asserts the honest drive is clean.
+- `crates/smelt-cas/examples/` — one runnable demo per seam (`*_demo.rs`).
+
+## Commands
+
+```sh
+cargo test --workspace --all-features   # acceptance tests (also: --benches)
+cargo bench                             # per-seam benches with budget assertions
+cargo run -p smelt-cas --example sync_core_demo   # §2.5.4 publish step demo
+cargo run -p smelt-cas --example release_incremental_demo  # §2.5.6 export demo
+```
+
+Toolchain: stable Rust (workspace `rust-version = 1.88`, edition 2024).
+Clippy pedantic is denied workspace-wide; the tree carries no
+`#[allow]`/`#[expect]` attributes.
+
+[`Store`]: crates/smelt-cas/src/engine.rs
+[`MemoryStore`]: crates/smelt-cas/src/memory.rs
+[`FileStore`]: crates/smelt-cas/src/filemap.rs
+[`lookup`]: crates/smelt-cas/src/index.rs
+[`ReferenceModel`]: crates/smelt-cas/src/model.rs
+[`Image`]: crates/smelt-cas/src/image.rs
+[`ImagePlan`]: crates/smelt-cas/src/image.rs
+[`Image::publish_journal`]: crates/smelt-cas/src/image.rs
+[`Release`]: crates/smelt-cas/src/release.rs
+[`Link`]: crates/smelt-cas/src/release.rs
+[`Graph`]: crates/smelt-cas/src/ingest.rs
+[`Jobserver`]: crates/smelt-cas/src/jobserver.rs
+[`Watcher`]: crates/smelt-cas/src/watch.rs
+[`Certificate`]: crates/smelt-cas/src/watch.rs
+[`CasFileLoader`]: crates/smelt-cas/src/vfs.rs
+[`CasMetadataLoader`]: crates/smelt-cas/src/metadata.rs
+[`CasIncrSession`]: crates/smelt-cas/src/incremental.rs
+[`BoundsReport`]: crates/smelt-cas/src/bounds.rs
