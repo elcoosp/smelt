@@ -521,6 +521,8 @@ fn the_forged_ingot_links_into_the_image_and_publishes_through_the_got() {
         slots: 64 * 1024,
         rodata: 4 * 1024,
         got_entries: 8,
+        data: 64,
+        unwind: 8192,
     };
     let mut image = smelt_cas::Image::in_memory(plan).expect("plan fits");
 
@@ -583,6 +585,8 @@ fn the_x86_forged_ingot_links_and_the_call_is_patched_in_place() {
         slots: 64 * 1024,
         rodata: 4 * 1024,
         got_entries: 8,
+        data: 64,
+        unwind: 8192,
     })
     .expect("plan fits");
 
