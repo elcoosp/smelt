@@ -136,6 +136,11 @@ pub enum Tag {
     /// compiled this generation after Forge could not. Domain-keyed by
     /// generation, so it is not content-addressed.
     Fallback = 13,
+    /// A proc-macro expansion the sandbox keyed (§3.1): the key is derived
+    /// from the macro dylib, the input stream, the reads the sandbox
+    /// recorded, and the checkout when the macro loads a manifest reader —
+    /// never the BLAKE3 of the payload.
+    Sandbox = 14,
 }
 
 impl Tag {
@@ -156,6 +161,7 @@ impl Tag {
             Self::NativeObject => 11,
             Self::Postings => 12,
             Self::Fallback => 13,
+            Self::Sandbox => 14,
         }
     }
 
@@ -184,6 +190,7 @@ impl Tag {
             11 => Self::NativeObject,
             12 => Self::Postings,
             13 => Self::Fallback,
+            14 => Self::Sandbox,
             _ => return None,
         };
         Some((tag, executable))
