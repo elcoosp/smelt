@@ -30,6 +30,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         slots: 3 * 4096,
         rodata: 2 * 4096,
         got_entries: 4,
+        data: 64,
+        unwind: 8192,
     };
     let mut image = match Image::dual_mapped(plan) {
         Ok(image) => {
