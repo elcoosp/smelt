@@ -40,6 +40,8 @@ fn main() {
         slots: 2 * 1024 * 1024,
         rodata: 256 * 1024,
         got_entries: 10_240,
+        data: 64,
+        unwind: 256 * 1024,
     };
     let ingots: Vec<Ingot> = (0..N).map(ingot).collect();
     let mut image = Image::in_memory(plan).expect("image must map");
