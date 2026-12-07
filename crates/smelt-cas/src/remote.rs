@@ -293,8 +293,19 @@ impl Statement {
 /// one payload range per lookup.
 #[derive(Debug)]
 pub struct ShardBuilder {
-    records: Vec<(Key, u16, Vec<u8>)>,
+    records: Vec<Staged>,
     scan: MachineScan,
+}
+
+/// One staged record: the wire bytes it stores, and whether those bytes are
+/// the cold tier's compressed frame of the raw payload (§2.2.5 "Cold tier
+/// zstd; edit-loop records raw").
+#[derive(Debug)]
+struct Staged {
+    key: Key,
+    tag: u16,
+    wire: Vec<u8>,
+    cold: bool,
 }
 
 impl ShardBuilder {
@@ -324,13 +335,58 @@ impl ShardBuilder {
             return Err(Error::WrongBytes);
         }
         self.scan.scan(bytes)?;
-        if self.records.iter().any(|(staged, _, _)| staged == &key) {
+        if self.records.iter().any(|staged| staged.key == key) {
             return Err(Error::Conflict);
         }
         if u32::try_from(bytes.len()).is_err() {
             return Err(Error::Overflow);
         }
-        self.records.push((key, tag, bytes.to_vec()));
+        self.records.push(Staged {
+            key,
+            tag,
+            wire: bytes.to_vec(),
+            cold: false,
+        });
+        Ok(())
+    }
+
+    /// Stage `bytes` under `key` in the cold tier: the raw payload is
+    /// zstd-compressed, and the compressed frame — not the raw bytes — is
+    /// what the shard stores and what the record checksum covers (§2.2.5
+    /// "Cold tier zstd; edit-loop records raw"). The machine-path scan and
+    /// the content check still see the raw bytes, and fetch decompresses
+    /// before the sampled recompute, so compression never weakens the trust
+    /// model.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::WrongBytes`] when a content-addressed tag is given a
+    /// key that is not the BLAKE3 of `bytes`, [`Error::Machine`] when the
+    /// raw payload leaks a machine-local path, [`Error::Conflict`] when
+    /// `key` is already staged, [`Error::Integrity`] when the tag is
+    /// unknown, [`Error::Overflow`] when the compressed frame does not fit
+    /// the wire fields, and the compression failure as [`Error::Io`].
+    pub fn push_cold(&mut self, key: Key, tag: u16, bytes: &[u8]) -> Result<(), Error> {
+        let Some((kind, _)) = Tag::unpack(tag) else {
+            return Err(Error::Integrity);
+        };
+        if kind.content_addressed() && Key::of(bytes) != key {
+            return Err(Error::WrongBytes);
+        }
+        self.scan.scan(bytes)?;
+        if self.records.iter().any(|staged| staged.key == key) {
+            return Err(Error::Conflict);
+        }
+        let wire = crate::cold::cold_compress(bytes)?;
+        if u32::try_from(wire.len()).is_err() {
+            return Err(Error::Overflow);
+        }
+        self.records.push(Staged {
+            key,
+            tag,
+            wire,
+            cold: true,
+        });
         Ok(())
     }
 
@@ -340,8 +396,13 @@ impl ShardBuilder {
     /// replaced. The durability oracle drives this to prove the sampled
     /// recompute is load-bearing.
     pub(crate) fn push_unverified(&mut self, key: Key, tag: u16, bytes: &[u8]) {
-        self.records.retain(|(staged, _, _)| staged != &key);
-        self.records.push((key, tag, bytes.to_vec()));
+        self.records.retain(|staged| staged.key != key);
+        self.records.push(Staged {
+            key,
+            tag,
+            wire: bytes.to_vec(),
+            cold: false,
+        });
     }
 
     /// Publish: the payload shard, and the signed statement claiming it.
@@ -352,19 +413,26 @@ impl ShardBuilder {
     /// wire fields, and the statement build's errors otherwise.
     pub fn finish(self, key: &SigningKey) -> Result<(Statement, Vec<u8>), Error> {
         let mut records = self.records;
-        records.sort_by_key(|record| record.0);
+        records.sort_by_key(|staged| staged.key);
         let mut entries = Vec::with_capacity(records.len());
         let mut shard = shard_header(records.len())?;
-        for (record_key, tag, bytes) in &records {
+        for staged in &records {
             let offset = u64::try_from(shard.len()).map_err(|_| Error::Overflow)?;
             let aligned = align_up(usize::try_from(offset).map_err(|_| Error::Overflow)?, 16)?;
             shard.resize(aligned, 0);
-            shard.extend_from_slice(bytes);
+            shard.extend_from_slice(&staged.wire);
+            let mut place = pack_place(
+                u64::try_from(aligned).map_err(|_| Error::Overflow)?,
+                staged.tag,
+            )?;
+            if staged.cold {
+                place = crate::format::place_mark_cold(place);
+            }
             entries.push(IndexEntry {
-                key: *record_key.as_bytes(),
-                place: pack_place(u64::try_from(aligned).map_err(|_| Error::Overflow)?, *tag)?,
-                len: u32::try_from(bytes.len()).map_err(|_| Error::Overflow)?,
-                crc: entry_crc(record_key, *tag, bytes),
+                key: *staged.key.as_bytes(),
+                place,
+                len: u32::try_from(staged.wire.len()).map_err(|_| Error::Overflow)?,
+                crc: entry_crc(&staged.key, staged.tag, &staged.wire),
             });
         }
         let mut statement = Statement::build(entries)?;
@@ -472,15 +540,19 @@ pub(crate) fn open_statement_unverified(wire: &[u8]) -> Result<VerifiedStatement
 
 impl VerifiedStatement {
     /// Fetch `key` from `shard`: one range read for the payload, checks in
-    /// the plan's order — record checksum, then the sampled recompute.
+    /// the plan's order — record checksum over the wire bytes, then (for a
+    /// cold-tier record, marked by [`crate::COLD_BIT`] in the entry's place)
+    /// the decompression, then the sampled recompute over the decompressed
+    /// payload.
     ///
     /// # Errors
     ///
     /// Returns [`Error::BadMagic`] when the shard header is wrong,
     /// [`Error::Integrity`] when the shard's record count disagrees with the
     /// statement or the record checksum fails, [`Error::Truncated`] when the
-    /// payload range is short, and [`Error::Recompute`] when a sampled hit's
-    /// payload does not hash to its key.
+    /// payload range is short, [`Error::Cold`] when a cold frame does not
+    /// decompress, and [`Error::Recompute`] when a sampled hit's payload
+    /// does not hash to its key.
     pub fn fetch(
         &self,
         shard: &[u8],
@@ -514,13 +586,20 @@ impl VerifiedStatement {
         if entry_crc(&record_key, tag, payload) != entry.crc {
             return Err(Error::Integrity);
         }
+        // The cold tier's compressed frame is not what the key names: the
+        // trust checks run over the decompressed payload (§2.2.5).
+        let bytes = if crate::format::place_is_cold(entry.place) {
+            crate::cold::cold_decompress(payload)?
+        } else {
+            payload.to_vec()
+        };
         let content_addressed = Tag::unpack(tag).is_some_and(|(kind, _)| kind.content_addressed());
         let sampled = recompute.samples(key);
-        if sampled && content_addressed && Key::of(payload) != record_key {
+        if sampled && content_addressed && Key::of(&bytes) != record_key {
             return Err(Error::Recompute);
         }
         Ok(Some(Hit {
-            bytes: payload.to_vec(),
+            bytes,
             recomputed: sampled && content_addressed,
         }))
     }
