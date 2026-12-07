@@ -58,7 +58,17 @@
 //! same SSA through the full pass pipeline in the plan's order — inline,
 //! mem2reg, CSE/GVN, LICM, BCE — each a real transform the oracle holds to
 //! its contract, with the §3.7 plants proving a reordered, truncated, or
-//! impure pipeline is caught ([`drive_pipeline`]).
+//! impure pipeline is caught ([`drive_pipeline`]). The §2.5.4 publish
+//! ordering carries the sync-core step too: every publish — link and
+//! hot-patch alike — issues `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE)`
+//! between the icache clean and the GOT release store, journals the issue
+//! per publish, and a skipped step under an available kernel is caught
+//! ([`sync_core_pipelines`], [`planted_sync_core_skip`]). The release path
+//! carries the §2.5.6 incremental export too: `clonefile(prev)` — the
+//! §2.2.4 ladder's zero-copy clone rung — plus `pwrite` changed pages
+//! reproduces the cold image byte-for-byte, verified before it is served,
+//! with the §3.7 planted page-skip caught ([`incremental_export`],
+//! [`planted_incremental_page_skip`]).
 
 #![deny(clippy::pedantic)]
 
@@ -139,8 +149,10 @@ pub use gc::{
     watermark_collecting,
 };
 pub use image::{
-    Binding, EntryHandle, GOT_ENTRY_BYTES, Image, ImageLayout, ImageOp, ImagePlan, TEXT_BASE,
-    drive_image, hot_patch_schedule, planted_publish_reorder,
+    Binding, EntryHandle, GOT_ENTRY_BYTES, Image, ImageLayout, ImageOp, ImagePlan,
+    MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,
+    MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, TEXT_BASE, drive_image,
+    hot_patch_schedule, planted_publish_reorder, planted_sync_core_skip, sync_core_pipelines,
 };
 pub use incremental::{
     CasIncrSession, IncrReport, IncrViolation, SessionRecord, drive_incremental, incr_key,
@@ -170,7 +182,10 @@ pub use passes::{
     drive_pipeline, drive_pipeline_lever, inline, licm, mem2reg, pipeline_schedule,
     planted_impure_hoist, planted_impure_merge, planted_skipped_pass, planted_wrong_order,
 };
-pub use release::{Link, Release, ReleaseHeader};
+pub use release::{
+    IncrementalLink, Link, Release, ReleaseHeader, incremental_export,
+    planted_incremental_page_skip,
+};
 pub use remote::{
     Hit, MachineScan, Recompute, RemoteOp, RemoteReport, RemoteViolation, ShardBuilder, SigningKey,
     Statement, VerifiedStatement, drive_remote, open_statement, planted_remote_recompute,
