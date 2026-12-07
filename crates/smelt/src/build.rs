@@ -1,0 +1,92 @@
+//! The `smelt build` command: §1.4's build lifecycle, slice 1.
+//!
+//! > "1. coordinator: read generation certificate; if cert==last_answer and
+//! >    no watcher delta → 'already built', print path, exit (~0.2 ms).
+//! >  2. ingest crate graph: parse Cargo.lock + workspace manifests by
+//! >    CONTENT (never run cargo). Build unit DAG (package × profile ×
+//! >    target).
+//! >  3. schedule FE/CG DAG (§2.3) across the worker pool …"
+//!
+//! The engine is `smelt_driver::run_build` (§1.4 steps 1–6 through the
+//! worker pool); this module is the command around it: it resolves the
+//! working directory, sizes the pool from the machine, and renders the
+//! report. The no-op path is real here: when the stored generation's
+//! read-lists still explain the current inputs and every output verifies
+//! by content, no worker is spawned at all.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use smelt_driver::{BuildReport, BuildRequest, DriverError};
+
+/// Run `smelt build` over the working directory and render its report.
+///
+/// # Errors
+///
+/// Returns the driver's failure (ingest, worker, or storage), rendered as
+/// the command's error line.
+pub fn run() -> Result<String, DriverError> {
+    let root = std::env::current_dir().map_err(|error| {
+        DriverError::Io(format!("the working directory is unreadable: {error}"))
+    })?;
+    run_at(&root)
+}
+
+/// Run `smelt build` over an explicit root (the tests' entry, and the
+/// example's). Same engine, same report.
+///
+/// # Errors
+///
+/// Returns the driver's failure.
+pub fn run_at(root: &PathBuf) -> Result<String, DriverError> {
+    let request = BuildRequest {
+        root: root.clone(),
+        workers: worker_count(),
+        driver: None,
+    };
+    let report = smelt_driver::run_build(&request)?;
+    Ok(render(&root, &report))
+}
+
+/// The pool size: the machine's parallelism (§2.3.1 spawns N workers; the
+/// engine clamps to the unit count it actually schedules).
+fn worker_count() -> usize {
+    std::thread::available_parallelism().map_or(2, std::num::NonZero::get)
+}
+
+/// The report the command prints.
+fn render(root: &std::path::Path, report: &BuildReport) -> String {
+    let mut text = String::new();
+    let _ = writeln!(text, "smelt build {}", root.display());
+    let _ = writeln!(text, "units:  {}", report.units.len());
+    for unit in &report.units {
+        let _ = writeln!(
+            text,
+            "  {} {} ({}): {} [{}] {}",
+            unit.package,
+            unit.name,
+            profile_name(unit.profile),
+            unit.rlib.display(),
+            if unit.rebuilt { "rebuilt" } else { "reused" },
+            unit.output_key
+        );
+    }
+    let _ = writeln!(
+        text,
+        "generation {} committed{}",
+        report.generation,
+        if report.already_built {
+            " (already built: the stored reads still explain the inputs)"
+        } else {
+            ""
+        }
+    );
+    text
+}
+
+fn profile_name(profile: smelt_cas::Profile) -> &'static str {
+    match profile {
+        smelt_cas::Profile::Dev => "dev",
+        smelt_cas::Profile::Release => "release",
+    }
+}
