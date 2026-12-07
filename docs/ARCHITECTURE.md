@@ -1,25 +1,42 @@
-# SMELT-CORE v1.0 — Master Architecture & Design Document
+# SMELT-CORE v2.0 — Architecture & Execution Blueprint
 
-**Status:** Canonical implementation blueprint · **Scope:** A speed-of-light Rust build & run engine · **Toolchain:** pinned nightly, zero rustc source patches · **Targets:** Apple Silicon (arm64) + Linux arm64/x86-64
+**Status:** Canonical implementation blueprint, supersedes v1.0 · **Baseline audit:** commit `eb5ebbf` (2026-12-07, 269 commits) · **Scope:** a speed-of-light Rust build & run engine · **Toolchain:** pinned nightly (`rust-toolchain.toml`, `rustc-dev` + `llvm-tools-preview`), zero rustc source patches · **Targets:** Apple Silicon (arm64) + Linux arm64/x86-64.
 
-This document is self-contained.︆ Each byte layout,‍ syscall, instruction encoding, and invariant below is stated exactly enough to implement and test.⁮ Where a number is **measured**,︆ **derived**, or a **target**,⁤ it is labeled.‪
-
----
-
-## Table of Contents
-
-1. System Overview & End-to-End Lifecycle
-2. Crate-by-Crate Internal Architecture (5 crates)
-3. Failure Modes, Edge Cases & Correctness Invariants
-4. Speed-of-Light Performance Table & Implementation Roadmap
+This document is self-contained: every byte layout, syscall, instruction encoding, and invariant is stated exactly enough to implement and test. Numbers are labeled **measured**, **derived**, or **target**. Section numbering from v1.0 is preserved (`§1`–`§4`); execution machinery is new (`§0`, `§5`–`§8`, appendices). Where v1.0 was silent and the code has already decided, the code's choice is canonized and cited; where neither decided, a Decision (`§7`) fixes the default.
 
 ---
 
-# 1. System Overview & End-to-End Lifecycle
+## §0 Agent operating protocol (binding)
 
-## 1.⁠1 The irreducible core
+You are implementing this plan, one work order per session. These rules override any instinct to polish, simulate, or re-scope.
 
-SMELT-CORE is **five crates** and nothing else.⁮ Each subsystem in the design space collapses into one of these five:
+**Terms.**
+- **ROW** = a milestone row of §4.2 (M0–M6). **ORDER** = a sized work order of §5 (W00–W31). Orders are the unit of work; rows are the unit of reconciliation; §-subsections are mechanism references, never milestones.
+- **DELIVERABLE NOUN** = each concrete artifact an order names (crate, command, mechanism, record format).
+- **REAL** = the noun exercises the actual external interface this plan assigns: the crate is a workspace member; the CLI parses argv and runs; the worker is a spawned process; the plugin is a loaded `-Zcodegen-backend` dylib; the trait implemented is rustc's, not a same-named local mirror; the syscall is issued.
+- **CORE** = a sans-IO decision core, oracle, planted-bug control, reference model, bench, or demo. Cores are **gate evidence attached to a real noun, never the noun itself** (exception: orders whose deliverable is literally a DST/reference-model harness, e.g. W03).
+
+**Selection.** Reconcile §5's status table against code and `git log` before picking. Take the **earliest order not DONE** whose dependencies are DONE. Finish it fully before touching any later order. Working a later order, or a §-knob of any order, while an earlier one is incomplete is forbidden — report it as drift instead. Prove not-done with grep/path evidence.
+
+**Placement.** Nouns land in the crate §2 assigns. Never implement crate B's sections inside crate A. Existing cas cores may be wrapped as the decision layer of a new crate with the real I/O edge added (this is the established pattern: `smelt-driver/src/vfs.rs` wraps `smelt_cas::CasFileLoader`).
+
+**Substance floor.** An order may not consist solely of tests/benches/examples/docs/re-exports/constants/capacity-sizing around an already-landed seam. If your diff touches only files the previous session touched, STOP and re-pick.
+
+**Environment honesty.** If the real seam needs an OS/component the sandbox lacks (macOS, `mach_vm_remap`, AMFI), still write the real integration (feature-gated if needed), run what is runnable, add/extend the CI lane that runs the rest (§6), and report the remainder as not-run. Never substitute a simulation and mark the noun done.
+
+**Sizing and splits.** Sizes S/M/L/XL ≈ 2/4/8/15 agent-days. If an order exceeds 1.5× its estimate, STOP and propose a split into sub-orders `W<n>.a/b` (vertical slices, each ending in observable end-to-end behavior); never renumber existing orders.
+
+**Definition of Done (every order).** Real deliverable nouns + failing-test-first TDD + acceptance commands green + planted-bug control where §3 assigns one + bench with budget where §4 assigns one + runnable example + rustdocs citing this plan's section + completion notes appended to the order's status line (merge sha, date, deviations). Update §5 status. Report plan-vs-code drift in the PR body; do not edit this document to match reality except via an explicit drift-fix order.
+
+**STOP conditions.** Plan contradicts itself; a dependency is missing; the acceptance criterion cannot be encoded as a test; an order is blocked by an unresolved Decision. Report, do not improvise.
+
+---
+
+## §1 System overview & end-to-end lifecycle
+
+### §1.1 The irreducible core
+
+SMELT-CORE is **five crates** and nothing else:
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
@@ -34,15 +51,15 @@ SMELT-CORE is **five crates** and nothing else.⁮ Each subsystem in the design 
 ┌──────────────┐   ┌──────────────────────┐   ┌──────────────────────────┐
 │ smelt-cas    │◀──│ smelt-driver         │   │ smelt-image              │
 │ RAM-resident │   │ persistent worker    │   │ peregrine unified        │
-│ content-     │   │ pool (run_compiler   │   │ runtime/linker           │
-│ addressed    │   │ loop), FileLoader    │   │ in-memory image,         │
-│ store        │   │ VFS, MetadataLoader  │   │ dual-map W^X, hot-patch  │
-│ + chunk dedup│   │ CAS bridge,          │   │ + release export         │
-└──────────────┘   │ -Zincremental memfd, │   └──────────────────────────┘
+│ content-     │   │ pool (compiler_      │   │ runtime/linker           │
+│ addressed    │   │ entrypoint loop),    │   │ in-memory image,         │
+│ store        │   │ FileLoader VFS,      │   │ dual-map W^X, hot-patch  │
+│ + chunk dedup│   │ MetadataLoader bridge│   │ + release export         │
+└──────────────┘   │ -Cincremental RAM,   │   └──────────────────────────┘
                    │ FE/CG DAG scheduler  │              ▲
-                   └──────────┬───────────┘              │
+                   └──────────┬───────────┘              │ reads ingots
                               │ loads -Zcodegen-backend  │
-                              ▼                          │ reads ingots
+                              ▼                          │
                    ┌──────────────────────┐              │
                    │ smelt-codegen        │──────────────┘
                    │ public plugin:       │  (writes Ingot records to CAS)
@@ -51,291 +68,208 @@ SMELT-CORE is **five crates** and nothing else.⁮ Each subsystem in the design 
                    └──────────────────────┘
 ```
 
-**One backend** (Forge SSA at `-O0` dev / `-O2` release; LLVM fallback = "don't load the plugin," not a maintained tier).‭ **One execution model** (a peregrine in-memory image for run,︌ test, and build). **One storage primitive** (smelt-cas serves code records,⁪ the incremental dir,‭ and metadata). **Zero rustc source patches** — only four public seams: `rustc_span::source_map::FileLoader` [[5]], `rustc_driver::Callbacks` [[19]][[20]],‍ `-Zcodegen-backend` [[7]][[8]],‍ `-Zincremental` [[72]].
+**One backend** (Forge SSA at `-O0` dev / `-O2` release; LLVM fallback = "don't load the plugin," not a maintained tier). **One execution model** (a peregrine in-memory image for run, test, and build). **One storage primitive** (smelt-cas serves code records, the incremental dir, and metadata). **Zero rustc source patches** — four public seams: `rustc_span::source_map::FileLoader`, `rustc_driver::Callbacks`, `-Zcodegen-backend`, `-Cincremental` (the flag moved from `-Z` to `-C` on the pinned nightly; v1.0's `-Zincremental` spelling is stale).
 
-## 1.‍2 The two physical floors (stated once, referenced everywhere)
+### §1.2 The two physical floors (stated once, referenced everywhere)
 
-1. **`.rmeta` decode floor.** `MetadataLoader` gives zero-I/O metadata bytes from the CAS;︄ the front-end's `CStore` _decodes_ them into tables.⁭ Decode is inherent to stock rustc and can't be bypassed publicly.︎ **~0.5–1.︎5 ms for a small dependency closure.‪** This is the dominant warm-edit term.⁪
-2. **Warm-edit guarantee scope.‪** <2 ms holds for the typical edit (small/leaf crate). Pathological std-heavy crates are bounded by floor #1. We chose zero-patches;︅ the fork that would remove the floor was deliberately deleted.‭
+1. **`.rmeta` decode floor.** `MetadataLoader` gives zero-I/O metadata bytes from the CAS; the front-end's `CStore` *decodes* them into tables. Decode is inherent to stock rustc and cannot be bypassed publicly. **~0.5–1.5 ms for a small dependency closure.** Dominant warm-edit term.
+2. **Warm-edit guarantee scope.** <2 ms holds for the typical edit (small/leaf crate). Pathological std-heavy crates are bounded by floor #1. The fork that would remove the floor was deliberately deleted.
 
-## 1.‭3 Shared address-space topology
+### §1.3 Shared address-space topology
 
-One `memfd_create("smelt-cas", MFD_CLOEXEC)` is `ftruncate`'d to the CAS size and `mmap(MAP_SHARED)`'d into the coordinator and every worker at spawn (fd inheritance — no `SCM_RIGHTS` chatter). The CAS index,︋ segments, chunk store, and the incremental dir all live in this one mapping.​ The image reservation (§2.5) is a second per-process mapping.︊
+One `memfd_create("smelt-cas", MFD_CLOEXEC)` is `ftruncate`'d to the CAS size and `mmap(MAP_SHARED)`'d into the coordinator and every worker at spawn (fd inheritance / path reopen — no `SCM_RIGHTS` chatter). The CAS index, segments, chunk store, and incremental metadata live in this one mapping. The image reservation (§2.5) is a second per-process mapping. Workers open the mapping read-only; the coordinator is the sole writer of record bytes (commit is the publication point, §2.2.1).
 
-## 1.︊4 Command lifecycles
+### §1.4 Command lifecycles
 
-### `smelt build` (release/standalone)
+**`smelt build` (release/standalone):** (1) read generation cert; if cert==last_answer and no watcher delta → "already built", print path, exit (~0.2 ms). (2) Ingest crate graph: parse `Cargo.lock` + workspace manifests by CONTENT (never run cargo); unit DAG = package × profile × target. (3) Schedule FE/CG (§2.3.6) across the pool; FE of B gates on metadata of A only. (4) smelt-codegen emits Ingot records into CAS (content-keyed). (5) smelt-image LINK: peregrine reads ingots via scatter-gather CAS mappings, lays out a COMPACT image (content-hash order), writes the binary: cold = `pwritev`; incremental = `clonefile(prev)` + pwrite changed pages + rehash changed code-signature pages. (6) CAS commit: seal generation; GC old async.
+*Slice reality at baseline:* steps 1–4 exist for workspace lib targets with the stock LLVM backend (`smelt-driver/src/pool.rs`); step 5 lands with W22/W23.
 
-```
-1. coordinator: read generation cert; if cert==last_answer and no watcher delta
-       → "already built", print path, exit (~0.2 ms).
-2. ingest crate graph: parse Cargo.lock + workspace manifests by CONTENT
-       (never run cargo). Build unit DAG (package × profile × target).
-3. schedule FE/CG DAG (§2.3) across the worker pool:
-       for each crate: FE (front-end → metadata) then CG (codegen → ingots).
-       FE of B gates on metadata of A only (codegen overlaps).
-4. smelt-codegen emits Ingot records into smelt-cas (content-keyed).
-5. smelt-image LINK (release path):
-       peregrine reads all ingots via scatter-gather CAS mappings,
-       lays out a COMPACT image (content-hash order, no dev slots),
-       writes the binary: cold = pwritev (one kernel pass);
-       incremental = clonefile(prev) + pwrite changed pages + rehash changed
-       code-signature pages (ad-hoc, SHA-256/page).
-6. CAS commit: seal the new generation; GC the old (async, off critical path).
-```
+**`smelt run` (dev loop, hot reload):** coordinator spawns/attaches the dev child and the peregrine in-memory image (slotted, dual-mapped RW/RX, JIT-entitled); initial load from CAS ingots (~100 ns/function); child executes RX view; on change: driver re-runs FE for edited crate(s) (`-Cincremental` on RAM), codegen emits ingots for changed functions only, image HOT-PATCHes (append rodata/GOT/slot, patch ADRP/ADD/LDR/BL relocs in RW view, icache invalidate, ONE release store to the GOT entry); the running child sees new code through the GOT. No restart. Cold `run` (no watch): load image, exec, no patch.
 
-### `smelt run` (dev loop, hot reload)
+**`smelt test`:** compute behaviour identities (CodeId) of all tests from CAS; rerun only tests whose entered-code-identity set intersects the changed set (code→tests postings); unchanged tests report stored verdicts; selected tests build a test image (same peregrine path) and execute via a fork-server (one process per test), parallel, timeouts + retries; result records keyed by (test base key, entered CodeIds, outside-reads).
 
-```
-1. coordinator spawns/attaches the dev child and the peregrine in-memory image
-       (slotted layout, dual-mapped RW/RX, JIT-entitled).
-2. initial load: image populated from CAS ingots (~100 ns/function).
-3. the child executes the RX view.
-4. on a change (usually driven by smelt watch):
-       a. driver re-runs FE for the edited crate(s) (-Zincremental on memfd).
-       b. smelt-codegen emits ingots for changed functions only.
-       c. smelt-image HOT-PATCH:
-            - append new rodata / GOT entries / (rare) new slot,
-            - patch the edited function's ADRP/ADD/LDR/BL relocs in the RW view,
-            - sys_icache_invalidate / clear_cache over the range,
-            - ONE release store to the GOT entry (§2.5 publish ordering).
-       d. the running child sees the new code through the GOT. No restart.
-5. `smelt run` (cold, no watch): load image, exec, no patch.
-```
+**`smelt watch`:** register kqueue `EVFILT_VNODE` (macOS) / inotify `IN_CLOSE_WRITE` (Linux) on the hot file set = last build's read-list; on save: generation++, map F→crate C, SPECULATE re-outline/re-parse/re-typeck/MIR-lower the edited item on an idle worker off the command path; newer save cancels in-flight speculation (CAS txn abort).
 
-### `smelt test`
+**`smelt why [crate]`:** read the record's read-list + key; diff against prior build's key group by group (source, deps, env, link, flags); print changed groups and specific input digests. Answers from recorded reads, never guessing. *Landed at baseline* (`crates/smelt/src/why.rs`).
 
-```
-1. coordinator: compute behaviour identities (CodeId) of all tests from the CAS.
-2. TEST SELECTION: rerun only tests whose entered-code-identity set intersects
-       the changed set (blaze-style postings: code→tests reverse index).
-       Unchanged tests report stored verdicts (not re-run).
-3. selected tests: build test image (same peregrine path as run),
-       execute via a fork-server (one process per test), parallel, with
-       timeouts + retries.
-4. write test-result records keyed by (test base key, entered CodeIds,
-       outside-reads). Deterministic: same inputs → same stored verdict.
-```
+**`smelt du [dir]`:** walk target dirs; per artifact query filesystem private-byte count (APFS clone accounting; Linux stat + reflink extent sharing); report logical vs on-disk and dedup savings; shared clones counted ONCE. *Landed at baseline* (`crates/smelt/src/du.rs`).
 
-### `smelt watch`
-
-```
-1. register kqueue EVFILT_VNODE (macOS) / inotify IN_CLOSE_WRITE (Linux)
-       on the hot file set = last build's read-list.
-2. loop on events:
-       on save of file F:
-         a. generation++ ; map F → crate C (cached path→crate table).
-         b. SPECULATE: re-outline + re-parse + re-typeck + MIR-lower the
-            edited item of C on an idle worker, OFF the command's path.
-         c. if a build/run command arrives, its front-end is already done.
-3. debounce/cancel: a newer save cancels in-flight speculation (CAS txn abort).
-```
-
-### `smelt why [crate]`
-
-```
-read the record's read-list + key; diff against the prior build's key group by
-group (source, deps, env, link, flags); print the group(s) that changed and the
-specific input digests. Answers "why did this rerun" from recorded reads, never
-by guessing.
-```
-
-### `smelt du [dir]`
-
-```
-walk target dirs; for each artifact query the filesystem's private-byte count
-(APFS: per-file exclusive bytes via clone accounting; Linux: stat + reflink
-extent sharing). Report logical vs on-disk, and dedup savings. Counts shared
-clones ONCE.
-```
-
-### `smelt gc`
-
-```
-collect CAS: roots = live commands' leases + checkout answers' read-lists.
-size-tiered compaction (B=1MiB, G=4, K=4): merge segments, keep only what roots
-reach; copy on a lowered thread AFTER the command answers (never blocks a build);
-retired segments unlinked after a grace period. Indexes-of-keys let one root keep
-100k records. Watermark high/low for budget.
-```
+**`smelt gc`:** roots = live commands' leases + checkout answers' read-lists (§2.2.6); size-tiered compaction (B=1 MiB, G=4, K=4); merge segments, keep only what roots reach; copy on a lowered thread AFTER the command answers; retired segments unlinked after grace period; watermark high/low for budget.
 
 ---
 
-# 2. Crate-by-Crate Internal Architecture
+## §2 Crate-by-crate internal architecture
 
-## 2.1 `smelt` — CLI, ingestion, watcher, certificates, jobserver
+### §2.1 `smelt` — CLI, ingestion, watcher, certificates, jobserver
 
-**Cargo metadata/graph ingestion without running Cargo builds.‬** We parse `Cargo.lock` (the resolved graph) and the workspace `Cargo.toml`s by content.⁪ The unit graph is `package × profile × target`;⁤ features fold into the unit identity.‭ We never invoke `cargo build` — Cargo remains the user's command;⁬ `smelt` replaces the _compiler/linker_ stage. `smelt why` and `smelt du` operate purely on the CAS + filesystem.⁮
+Parse `Cargo.lock` + workspace `Cargo.toml`s by content; unit graph = package × profile × target; features fold into unit identity. Never invoke `cargo build`. `why`/`du` operate purely on CAS + filesystem.
 
-**Watcher + generation certificate.︉**
+**Watcher + generation certificate.** macOS kqueue `EVFILT_VNODE` (~µs delivery); Linux inotify `IN_CLOSE_WRITE`. Each event increments an in-RAM generation counter. No-op path: `watcher_generation == last_answer_generation` (one integer compare) + one CAS probe of the certificate; no stat sweep, no Cargo resolution; ~0.2 ms independent of workspace size. History-lost flag (overflow/race) forces one full stat sweep (git racy-clean rule), then resumes.
 
-- macOS: `kqueue` with `EVFILT_VNODE` (delivery ~µs). Linux: `inotify IN_CLOSE_WRITE`.‬
-- Each event increments an in-RAM **generation counter**.︉
-- **No-op path:** `smelt build` compares `watcher_generation == last_answer_generation` (one integer compare) + one CAS probe of the certificate.​ No stat sweep,︃ no Cargo resolution.⁠ ~0.2 ms, independent of workspace size.⁮
-- A watcher "history lost" flag (event overflow/race) forces a one-time full stat sweep (git racy-clean rule),⁮ then resumes.
+**Global memfd jobserver.** Shared memfd counting semaphore caps total rustc FE threads across all workers to P-core count: a token is one byte; acquire = read 1 byte (blocks when empty), release = write 1 byte. Workers acquire before entering the front-end, release after FE. N workers × `-Zthreads` never oversubscribes.
 
-**Global memfd jobserver.﻿** A shared `memfd` counting semaphore caps total rustc threads across all workers to `P_core_count`,⁬ so N workers × `-Zthreads` never oversubscribes. Workers acquire a token before entering the front-end.⁫
+**CLI contract (canonized from `crates/smelt/src/cli.rs`, extended here).** Exit codes: `0` success/no-op, `1` compile/build failure, `2` usage error, `3` store corruption detected (never serve wrong bytes, INV-05). `--json` on `du`/`why`/`build` emits one JSON object (schema in `schema/cli.v1.json`, drift-checked like the protocol schema). `du` prints logical bytes, on-disk bytes, savings, shared-clones-once; `why` prints changed groups with input digests; `build` prints generation, unit count, artifact paths, or `already built <path>`.
 
-## 2.2 `smelt-cas` — the one storage primitive
+### §2.2 `smelt-cas` — the one storage primitive
 
-### 2.‍2.‍1 Two-slot head (atomic commit)
+#### §2.2.1 Two-slot head (atomic commit)
 
 ```
-head: 4160 bytes; two 64-byte slots at offsets 0 and 4096 (a sector apart,
-      so a torn write of one never touches the other). Generation g lives in
-      slot (g % 2).
+head: 4160 bytes; two 64-byte slots at offsets 0 and 4096 (a sector apart).
+Generation g lives in slot (g % 2).
 Slot (64 bytes):
   magic      [u8;4]   0..4    "SMHS"
   format     u32      4..8    = 1
   generation u64      8..16
-  seg_id     u64      16..24  first 8 bytes of the newest segment digest
+  seg_id     u64      16..24  first 8 bytes of newest segment digest
   seg_len    u64      24..32
   seg_crc    u32      32..36  CRC32C of that segment
   _pad       [u8;24]  36..60
   slot_crc   u32      60..64  CRC32C of bytes 0..60
 ```
-**Commit = flip.** Writers append a new immutable segment with no lock and no sync;︌ then take `flock` (jittered 100 µs→2 ms),︅ re-read the head,︊ append the manifest,‍ write the _inactive_ slot in place,⁠ unlock. The newest whole slot whose segment verifies is the committed generation.︇
 
-### 2.︇2.︇2 Segment format
+**Commit = flip.** Writers append a new immutable segment with no lock and no sync; then take `flock` (jittered 100 µs→2 ms), re-read head, append manifest, write the *inactive* slot in place, unlock. Newest whole slot whose segment verifies is the committed generation.
+
+#### §2.2.2 Segment format
 
 ```rust
 #[repr(C)] struct SegHeader {            // 128 bytes
-    magic:[u8;4],         // 0..4   "SMCS"
-    format:u32,           // 4..8   =1
-    namespace:u64,        // 8..16
-    count:u32,            // 16..20
-    _pad:u32,             // 20..24
-    index_off:u64,        // 24..32
-    lowest_key:[u8;32],   // 32..64
-    highest_key:[u8;32],  // 64..96
-    _reserved:[u8;32],    // 96..128
+    magic:[u8;4],         // "SMCS"
+    format:u32,           // =1
+    namespace:u64,
+    count:u32, _pad:u32,
+    index_off:u64,
+    lowest_key:[u8;32], highest_key:[u8;32],
+    _reserved:[u8;32],
 }
 #[repr(C)] struct IndexEntry {           // 48 bytes, sorted by key
-    key:[u8;32],          // 0..32
-    place:u64,            // 32..40  bits0..40=offset>>4; bits40..56=Tag(u16)
-    len:u32,              // 40..44
-    crc:u32,              // 44..48  CRC32C(key|tag|payload)
+    key:[u8;32],
+    place:u64,            // bits0..40=offset>>4; bits40..56=Tag(u16)
+    len:u32,
+    crc:u32,              // CRC32C(key|tag|payload)
 }
 #[repr(C)] struct SegFooter {            // 48 bytes
     magic:[u8;4],         // "SMSE"
-    count:u32,
-    index_off:u64,
+    count:u32, index_off:u64,
     digest:[u8;32],       // BLAKE3 of every byte before this field
 }
 ```
-Payloads are 16-aligned.︂ Lookup: ≤3 interpolation steps on `key[0..8]` between `[lowest,highest]`,︆ then bisection. **0 syscalls**; one or two page faults per probed segment.‪
 
-### 2.‪2.‪3 FastCDC chunk tier
+Payloads 16-aligned. Lookup: ≤3 interpolation steps on `key[0..8]` between `[lowest,highest]`, then bisection. **0 syscalls**; one or two page faults per probed segment.
+
+#### §2.2.3 FastCDC chunk tier
 
 ```rust
-#[repr(C)] struct ChunkManifest {        // 24 bytes
-    magic:[u8;4], version:u32, total_len:u64, chunk_count:u32, _pad:u32,
-}
-#[repr(C)] struct ChunkRef {             // 48 bytes, chunk_count of them
-    digest:[u8;32], offset:u64, len:u32, _pad:u32,
-}
+#[repr(C)] struct ChunkManifest { magic:[u8;4], version:u32, total_len:u64, chunk_count:u32, _pad:u32 } // 24 B
+#[repr(C)] struct ChunkRef { digest:[u8;32], offset:u64, len:u32, _pad:u32 }                          // 48 B
 ```
-Whole-file blobs for hot/identical artifacts; content-defined chunks (avg 8 KiB,︎ min 2 KiB,︄ max 64 KiB) for near-duplicate artifacts (rlibs across commits,​ relinked binaries, **incremental sessions**). Identical chunks stored once.︈
 
-### 2.︈2.︈4 Restore ladder (CoW)
+Whole-file blobs for hot/identical artifacts; content-defined chunks (avg 8 KiB, min 2 KiB, max 64 KiB) for near-duplicates (rlibs across commits, relinked binaries, incremental sessions). Identical chunks stored once.
 
-1. **APFS `clonefile` / Linux `FICLONERANGE`** (zero-copy; on Linux this also composes files from chunks by cloning ranges — APFS has no range-clone,‭ so near-dups reassemble).‪
-2. **Hardlink** for immutable Rust outputs only (`.rlib`);⁠ never for executables/metadata that signing/strip may touch.⁤
-3. **Byte copy** fallback.︇
-   Executable bit is restored from the record at insert time (never inferred from filename).​
+#### §2.2.4 Restore ladder (CoW)
 
-### 2.​2.​5 Remote CAS & sampled-recompute verification
+1. APFS `clonefile` / Linux `FICLONERANGE` (zero-copy; Linux also composes files from chunks by cloning ranges; APFS has no range-clone, near-dups reassemble).
+2. Hardlink for immutable Rust outputs only (`.rlib`); never executables/metadata that signing/strip may touch.
+3. Byte copy fallback. Executable bit restored from the record at insert time (never inferred from filename); mode bits preserved when resetting the exec bit.
 
-Signed statement verified **before** a byte is fetched;⁮ index served by range (one ~64 KiB read per lookup in a 1M-key shard).⁬ **Trust by sampled recompute:** a sampled share of remote hits is recomputed locally and compared.︍ Machine-path scan before publish (`PutError::Machine`).⁠ Cold tier zstd;︃ edit-loop records raw.︎
+#### §2.2.5 Remote CAS & sampled-recompute verification
 
-## 2.3 `smelt-driver` — resident pool, VFS, incremental, scheduler
+Signed statement verified **before** a byte is fetched; index served by range (one ~64 KiB read per lookup in a 1M-key shard). Trust by sampled recompute: a sampled share (default 1%, D-06) of remote hits recomputed locally and compared. Machine-path scan before publish (`PutError::Machine`). Cold tier zstd; edit-loop records raw.
+**Statement (D-06, supersedes v1.0 silence):** `Statement = ed25519_sig(server_key, BLAKE3(shard_digest ‖ index_range ‖ expiry_unix ‖ server_id)) ‖ payload`; verification uses `ed25519-dalek` (new workspace dep). The baseline cas core's keyed-BLAKE3 MAC is a same-host integrity check, **not** the remote signature; W28 replaces it at the remote seam.
 
-### 2.3.1 Isolation: N persistent worker _processes_
+#### §2.2.6 Leases and GC roots (new; v1.0 left the protocol undefined)
 
-`rustc_span::GLOBALS`/`rustc_middle::ty::tls` are scoped-TLS (per-thread), but the real process-global hazards — ICE hook, single `dlopen`'d backend, internal rayon pools, static caches — make concurrent `run_compiler` in one process unsafe. **Fix: `Command::spawn` × N once at startup; each worker loops `run_compiler(args, &mut callbacks)`, one session at a time.** A crash in one worker never touches the others. Within a worker, rustc's `-Zthreads` uses threads correctly scoped by `create_session_globals_then`.
+Each live command writes `run/leases/<pid>.lease` = `{ generation, roots: [Key] }` (its answer's read-list) at answer time, removes it at exit; a stale lease (pid dead, verified by `kill(pid,0)`) is reapable. GC roots = union of live leases + checkout answers. Retired segments unlink after a grace period (default 60 s, D-05) so in-flight readers never fault on unmapped bytes. Watermarks: high = budget × 1.0 triggers collection, low = budget × 0.8 stops it.
 
-**Session-recycling invariant (per worker):** fresh arenas per crate; the `GlobalCtxt` and arenas are dropped before the next `run_compiler`; the plugin's CAS handle is a process-global `Arc<SharedCas>` outside session globals.
+### §2.3 `smelt-driver` — resident pool, VFS, incremental, scheduler
 
-### 2.3.2 Crash recovery
+#### §2.3.1 Isolation: N persistent worker processes
 
-The coordinator `waitpid`s workers. On abnormal exit: reschedule the affected unit on another worker; discard any uncommitted session output (CAS commit is atomic, so partial work is never visible); the two-slot head guarantees the store never observes a torn generation.
+`rustc_span::GLOBALS`/`ty::tls` are scoped-TLS, but process-global hazards (ICE hook, single `dlopen`'d backend, internal rayon pools, static caches) make concurrent `run_compiler` in one process unsafe. **Fix: `Command::spawn` × N once at startup; each worker loops one compile at a time.** On the pinned nightly the driving form is `rustc_driver_impl::compiler_entrypoint(args, callbacks)` (canonized from `worker.rs`; v1.0's `run_compiler(args, &mut callbacks)` names the same seam). A crash in one worker never touches the others. Within a worker, `-Zthreads` uses threads correctly scoped by `create_session_globals_then`.
 
-### 2.3.3 Custom `FileLoader` VFS
+**Session-recycling invariant (INV-08):** fresh arenas per crate; `GlobalCtxt` and arenas dropped before the next entrypoint call; the plugin's CAS handle is a process-global `Arc<SharedCas>` outside session globals.
 
-`rustc_interface::Config.file_loader = Some(Box<CasFileLoader>)`. `CasFileLoader::file_exists/read_file/read_binary_file` serve source bytes from the shared CAS/VFS RAM arena. **No source file is read from disk on the hot path.**
+**Worker wire contract (canonized from `proto.rs`; v1.0 left it undefined).** Coordinator spawns `smelt-driver worker` with `WorkerEnv { cas_arena_path, incremental_dir }`. Records over the worker's stdin/stdout are length-framed: a decimal length line precedes each byte string, so no argument, path, or digest can bleed across framing. Request = `run(Job)` or `quit`; reply = `ok(Outcome { outputs, read_list })` or `err(diagnostics)`. Paths are UTF-8 (rustc argv is `String`s); keys are 32 raw bytes. The protocol is dependency-free and versioned by a `proto_version` handshake byte; bump it on any framing change.
 
-### 2.3.4 `MetadataLoader` CAS bridge (the honest boundary)
+#### §2.3.2 Crash recovery
 
-`CodegenBackend::metadata_loader() -> Box<dyn MetadataLoader+Sync>`; `get_rlib_metadata(target, path) -> MetadataRef` returns bytes from the CAS mapping (zero disk I/O, at most one memcpy). **The front-end still decodes these into `CrateMetadata` — that decode (~0.5–1.5 ms) is inherent to stock rustc and is floor #1.** No public trait removes it.
+Coordinator `waitpid`s workers (closed pipe = death). On abnormal exit: reschedule the unit on another worker (respawn on next job); discard uncommitted session output (CAS commit is atomic, partial work never visible); two-slot head guarantees no torn generation is observed. A fatal compile error is `Outcome::Err` + nonzero exit — same recovery path as a crash (*landed at baseline*, `m2_driver.rs::a_failed_session_is_reported_and_the_pool_recovers`).
 
-### 2.3.5 `-Zincremental` on memfd
+#### §2.3.3 Custom `FileLoader` VFS
 
-rustc's red-green dep-graph [[72]] lives on a `memfd` (RAM), not disk. Source comes from the `FileLoader`; metadata from the `MetadataLoader`. Session warm (resident process).
+`rustc_interface::Config.file_loader = Some(Box<CasFileLoader>)`. The driver's loader implements the **rustc** `rustc_span::source_map::FileLoader` trait (`file_exists`/`read_file`/`read_binary_file`) over bytes materialized from the shared CAS mapping; the sans-IO path→key table and read recording live in `smelt_cas::CasFileLoader`. **No source file is read from disk on the hot path** — asserted by test (*landed at baseline*, `m2_driver.rs::the_pool_compiles_both_units_and_the_vfs_never_reads_a_source`). Every served read records the content key under the `source` group (INV-01).
 
-### 2.3.6 Two-phase FE/CG DAG scheduler
+#### §2.3.4 `MetadataLoader` CAS bridge (the honest boundary)
 
-Each crate = two nodes: `FE` (front-end→metadata) and `CG` (codegen→ingots). **Edge A→B gates `B.FE` on `A.FE` (metadata), NOT on `A.CG`** — so `A.CG` overlaps `B.FE`.
+`CodegenBackend::metadata_loader() -> Box<dyn MetadataLoader + Sync>`; `get_rlib_metadata(target, path) -> MetadataRef` returns bytes from the CAS mapping (zero disk I/O, at most one memcpy), recorded under the `deps` group. The front-end still decodes into `CrateMetadata` (~0.5–1.5 ms, floor #1); no public trait removes it.
+*Wiring status at baseline:* the driver implements the real `rustc_metadata::MetadataLoader` trait and exercises it in tests, but it goes live only through `Config.make_codegen_backend` — the same hook the `-Zcodegen-backend` dylib feeds — which lands with `smelt-codegen` (W11). Until then the stock LLVM backend supplies its own loader.
 
-- **Chase-Lev lock-free deques**, one per worker; steal from the tail. No global run-queue lock.
-- **P-cores ← `FE`** (typeck is latency-critical); **E-cores ← `CG`/link/IO**. QoS: macOS `pthread_set_qos_class_self_np(USER_INTERACTIVE` for FE, `UTILITY` for CG); Linux `nice`/`SCHED_BATCH`.
+#### §2.3.5 Incremental on RAM
+
+rustc's red-green dep-graph lives in a per-session RAM directory, not disk. **Correction to v1.0:** the flag is `-Cincremental=<dir>` on the pinned nightly, and a memfd cannot back the *directory* interface rustc's incremental store writes — the session uses a RAM-backed directory (`IncrementalRamDir`, tmpfs/ramdisk where available, dropped after the session). Source comes from the FileLoader; metadata from the MetadataLoader; session warm (resident process).
+**Open issue (tracked as W09):** enabling incremental currently hangs a session; it is gated behind `SMELT_DRIVER_INCREMENTAL` until diagnosed. The hang is a plan-level risk (R2), not a silent deferral.
+
+#### §2.3.6 Two-phase FE/CG DAG scheduler
+
+Each crate = two nodes: FE (front-end→metadata) and CG (codegen→ingots). **Edge A→B gates `B.FE` on `A.FE`, NOT `A.CG`** — `A.CG` overlaps `B.FE`.
+- Chase-Lev lock-free deques, one per worker, steal from tail, no global run-queue lock. **D-10: use `crossbeam-deque`** (keeps unsafe out of smelt crates; it is the canonical Chase-Lev implementation).
+- P-cores ← FE (typeck latency-critical); E-cores ← CG/link/IO. QoS: macOS `pthread_set_qos_class_self_np(USER_INTERACTIVE)` FE / `UTILITY` CG; Linux `nice`/`SCHED_BATCH`.
 - Global jobserver (§2.1) caps total FE threads to P-core count.
 - Page-fault storms killed: `madvise(MADV_WILLNEED)` + `MAP_POPULATE` on CAS segments at open; `MADV_HUGEPAGE` on image/arena reservations; pre-touch hot index pages.
+*Baseline:* the pool schedules units in dependency order sequentially across workers; the two-phase overlap is W14.
 
-## 2.4 `smelt-codegen` — the one backend
+### §2.4 `smelt-codegen` — the one backend
 
-### 2.4.1 Plugin entry
+#### §2.4.1 Plugin entry
 
-A public `-Zcodegen-backend` dylib (same seam Cranelift/GCC use) [[7]][[8]]. `codegen_crate(tcx)` receives MIR per monomorphized item.
+A public `-Zcodegen-backend` dylib (the seam Cranelift/GCC use). Entry symbol: `#[no_mangle] pub extern "C" fn __rustc_codegen_backend() -> Box<dyn CodegenBackend>`. `codegen_crate(tcx)` receives MIR per monomorphized item. **CAS handle contract (new):** the coordinator sets `SMELT_CAS=<arena path>` in the worker env; the plugin reopens the mapping once into a process-global `Arc<SharedCas>` outside session globals (INV-08). `metadata_loader()` returns the §2.3.4 bridge — this is the hook that makes the bridge live (W11).
 
-### 2.4.2 MIR normalization & content-hashing
+#### §2.4.2 MIR normalization & content-hashing
 
-For each item, compute two identities:
-
-- **Compile identity** (keys code records + ICF): normalized MIR body + callee _interfaces_ (layout+shape) + consts-by-value + codegen settings. No path, no name spelling, no item order. Locals by binding index.
+Two identities per item:
+- **Compile identity** (keys code records + ICF): normalized MIR body + callee *interfaces* (layout+shape) + consts-by-value + codegen settings. No path, no name spelling, no item order; locals by binding index.
 - **Behaviour identity (`CodeId`)** (keys test selection): full type identity + overflow bit + dispatch reach (calls, closures, drop glue, vtables, async poll).
 
 `compile_key = BLAKE3("smelt code 1", compile_id, tier, target, panic_strategy, producer_id)`.
+*Baseline:* the hashing algorithm is real and tested in cas, but its input is synthetic IR; deriving it from live `rustc_middle` MIR is W10b.
 
-### 2.4.3 Forge SSA emitter, two opt levels
+#### §2.4.3 Forge SSA emitter, two opt levels
 
 - `-O0` (dev): MIR → Forge SSA IR (32-byte insts, u32 handles) → isel → regalloc → direct encoding. **~30–50 µs/function.** No assembler, no textual round-trip.
-- `-O2` (release): same SSA, full pass pipeline (inline, mem2reg, CSE/GVN, LICM, BCE).
-  The copy-and-patch tier was deleted: the `-O0` delta vs stencils (~40 µs) is 2% of the budget; the front-end dominates.
+- `-O2` (release): same SSA, full pass pipeline (inline, mem2reg, CSE/GVN, LICM, BCE). The copy-and-patch tier was deleted (its ~40 µs delta is 2% of budget; front-end dominates).
 
-### 2.4.4 Ingot record emission
+**MIR subset v1 (D-04, new):** the first real emitter covers integer/float arithmetic, comparisons, branches/switches, calls (direct + GOT-indirect), loads/stores of scalars and aggregates with known layout, `Operand::Const` scalars, and `Assert`/`Drop` terminators for non-panicking glue. Everything else (inline asm, exotic intrinsics, unwinding edges beyond §2.5.6's registration, SIMD beyond scalar lowering) records a fallback reason. The subset grows by explicit sub-orders, never silently.
 
-Emit `IngotHeader + code + Reloc[] + rodata + unwind + stackmap` into the CAS (§2.5.6).
+#### §2.4.4 Ingot record emission
 
-### 2.4.5 Automatic per-crate LLVM fallback
+Emit `IngotHeader + code + Reloc[] + rodata + unwind + stackmap` into CAS (§2.5.6). Determinism (INV-03): no `HashMap` iteration in key or record paths; relocs sorted by `code_off`; sections tiled in fixed order.
 
-A crate Forge cannot compile → the plugin records it and `smelt` re-invokes rustc **without** `-Zcodegen-backend` (stock LLVM). The fallback is stock rustc, zero maintenance.
+#### §2.4.5 Automatic per-crate LLVM fallback
 
-## 2.5 `smelt-image` — peregrine unified runtime/linker
+A crate Forge cannot compile → the plugin records the reason and `smelt` re-invokes rustc **without** `-Zcodegen-backend` (stock LLVM). Fallback is stock rustc, zero maintenance. Granularity is per-crate (D-04): one unsupported item falls back the whole crate's CG, never a mixed-backend crate. *Baseline:* the current build path is LLVM-only by design (slice 1); "fallback fires correctly" as a gate means the automatic transition from plugin attempt to LLVM re-invocation, tested with a planted unsupported item (W12/W15).
 
-### 2.5.1 The 2 GiB virtual memory map (dev image, slotted)
+### §2.5 `smelt-image` — peregrine unified runtime/linker
+
+#### §2.5.1 The 2 GiB virtual memory map (dev image, slotted)
 
 One `mmap(PROT_NONE, MAP_ANON|MAP_PRIVATE)` 2 GiB reservation:
 
-| Region          | Base offset   | Size    | RX view / RW view | Growth                       |
-| --------------- | ------------- | ------- | ----------------- | ---------------------------- |
-| `.text` slots   | `0x0000_0000` | 1 GiB   | RX / RW           | fixed slots, 64 B granule    |
-| `.rodata` bump  | `0x4000_0000` | 512 MiB | R / RW            | **append-only**              |
-| `GOT`           | `0x6000_0000` | 64 MiB  | R / RW            | **append-only**, 8 B entries |
-| `.data`/`.bss`  | `0x6400_0000` | 256 MiB | RW                | append-only                  |
-| unwind/stackmap | `0x7400_0000` | 64 MiB  | R / RW            | append-only                  |
+| Region | Base offset | Size | RX/RW views | Growth |
+| --- | --- | --- | --- | --- |
+| `.text` slots | `0x0000_0000` | 1 GiB | RX / RW | fixed slots, 64 B granule |
+| `.rodata` bump | `0x4000_0000` | 512 MiB | R / RW | append-only |
+| `GOT` | `0x6000_0000` | 64 MiB | R / RW | append-only, 8 B entries |
+| `.data`/`.bss` | `0x6400_0000` | 256 MiB | RW | append-only |
+| unwind/stackmap | `0x7400_0000` | 64 MiB | R / RW | append-only |
 
-**The three O(1)-edit invariants:**
+**The three O(1)-edit invariants:** (1) every cross-function/cross-crate reference goes through the GOT (`ADRP+LDR+BR`), never a direct `BL` — a new target appends one GOT entry, callers unchanged; (2) `.rodata` append-only — existing literals never move; (3) `.text` slots fixed — a new monomorphization = new slot + new GOT entry; outgrowing a slot triggers relayout (rare).
 
-1. Every cross-function/cross-crate reference goes through the **GOT** (`ADRP+LDR+BR`), never a direct `BL` — a new call target appends one GOT entry; callers unchanged.
-2. **`.rodata` is append-only** — a new string literal gets a new address at the bump top; existing literals never move.
-3. **`.text` slots are fixed** — a new monomorphization = a new slot + a new GOT entry. A function that outgrows its slot triggers a relayout (rare).
+#### §2.5.2 Dual-mapped W^X (no execution stall)
 
-### 2.5.2 Dual-mapped W^X (no execution stall)
+**macOS (Apple Silicon):** `mach_vm_remap` a RW alias of the RX view (same physical pages); patcher writes RW while other threads execute RX — no per-thread APRR toggle, no stop-the-world. Dev image ad-hoc signed with `com.apple.security.cs.allow-unsigned-executable-memory`; not hardened-runtime. **Signing steps (new, W18):** write image → `codesign -s - --entitlements dev.plist --force <image>` → verify `codesign -dv`; AMFI refusal is a reported, honest degradation (R3), never a silent fallback to copy-exec.
+**Linux:** one memfd, two mmaps — `PROT_READ|PROT_EXEC` and `PROT_READ|PROT_WRITE`, same fd (*core landed in cas at baseline; the crate-owned real path is W16*).
 
-**macOS (Apple Silicon):** `mach_vm_remap` a RW alias of the RX view (same physical pages). The patcher writes RW while other threads execute RX — no per-thread APRR toggle, no stop-the-world. (Dev image ad-hoc signed with `com.apple.security.cs.allow-unsigned-executable-memory`; not hardened-runtime.)
-**Linux:** one `memfd`, two `mmap`s — one `PROT_READ|PROT_EXEC`, one `PROT_READ|PROT_WRITE`, same fd.
-
-### 2.5.3 Relocation patching — exact encodings
+#### §2.5.3 Relocation patching — exact encodings
 
 AArch64 (assert these base words in tests):
 
@@ -346,141 +280,358 @@ fn adrp(rd:u32, pc:u64, target:u64)->u32 {
     let (lo,hi)=((imm&3) as u32, ((imm>>2) as u32)&0x7FFFF);
     (1<<31)|(lo<<29)|(0b10000<<24)|(hi<<5)|rd
 }
-fn add(rd:u32, rn:u32, imm12:u32)->u32 { 0x9100_0000|(imm12<<10)|(rn<<5)|rd }   // ADD imm
-fn ldr(rt:u32, rn:u32, imm12:u32)->u32 { 0xF940_0000|(imm12<<10)|(rn<<5)|rt }   // LDR Xt,[Xn,#imm12*8]
+fn add(rd:u32, rn:u32, imm12:u32)->u32 { 0x9100_0000|(imm12<<10)|(rn<<5)|rd }
+fn ldr(rt:u32, rn:u32, imm12:u32)->u32 { 0xF940_0000|(imm12<<10)|(rn<<5)|rt }
 fn bl(pc:u64,t:u64)->u32 { 0x9400_0000|(((t as i64-pc as i64)>>2) as u32 & 0x3FF_FFFF) }
 fn b (pc:u64,t:u64)->u32 { 0x1400_0000|(((t as i64-pc as i64)>>2) as u32 & 0x3FF_FFFF) }
 fn br(rn:u32)->u32 { 0xD61F_0000|(rn<<5) }
 ```
 
-- GOT load at `pc` for entry `got_addr`: `adrp(x16,pc,got_addr)` + `ldr(x16,x16,(got_addr&0xFFF)/8)` + `br(x16)`.
-- rodata address: `adrp` + `add(rd, rd, target & 0xFFF)`.
+GOT load at `pc` for entry `got_addr`: `adrp(x16,pc,got_addr)` + `ldr(x16,x16,(got_addr&0xFFF)/8)` + `br(x16)`. rodata address: `adrp` + `add(rd, rd, target & 0xFFF)`.
+x86-64 RIP-relative: `CALL rel32` = `0xE8 || le32(target-(pc+5))`; `MOV r64,[RIP+disp32]` = `REX.W + 0x8B + ModRM(00,reg,101) || le32(target-(pc+7))`.
 
-x86-64 RIP-relative:
+#### §2.5.4 Publish ordering (correctness core)
 
-- `CALL rel32`: `0xE8 || le32(target-(pc+5))`.
-- `MOV r64,[RIP+disp32]`: `REX.W + 0x8B + ModRM(00,reg,101) || le32(target-(pc+7))`.
+Write code via RW view → `sys_icache_invalidate` (macOS) / `__builtin___clear_cache` (Linux) over the range → **one release store** of the GOT entry (`atomic_store_explicit(got,new,memory_order_release)`); consumers load-acquire. New code is reached only through the GOT, so the release store is the single publication point (INV-09); no reader sees a half-patched function. Linux additionally `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,...)` to sync other cores' pipelines.
+**Patch budget:** 3–10 u32 stores (~10 ns) + icache over ≤64 B (~0.5–1 µs) + one release store ≈ **~1 µs**, no execution stall.
 
-### 2.5.4 Publish ordering (correctness core)
+#### §2.5.5 Slot overflow relayout
 
-Write code via the RW view → `sys_icache_invalidate` (macOS) / `__builtin___clear_cache` (Linux) over the range → **one release store** of the GOT entry (`atomic_store_explicit(got,new,memory_order_release)`). Consumers load-acquire. New code is reached only through the GOT, so the release store is the single publication point; no reader sees a half-patched function. On Linux also `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,...)` to sync other cores' pipelines.
+Function outgrows its slot → peregrine relocates it to a fresh slot, updates its GOT entry, re-publishes. Rare; never on the common 1-line path. Beyond relayout's reach → full peregrine release link.
 
-**Patch budget:** 3–10 `u32` stores (~10 ns) + icache over ≤64 B (~0.5–1 µs) + one release store ≈ **~1 µs**,⁡ no execution stall.⁪
-
-### 2.⁪5.⁪5 Slot overflow relayout
-
-If a function outgrows its slot,﻿ peregrine re-lays-out the image (relocates the oversized function to a fresh slot,︎ updates its GOT entry,‭ re-publishes). Rare; never on the common 1-line path.‪ Beyond relayout's reach → full peregrine release link.‎
-
-### 2.‎5.‎6 Ingot record + zero-copy link
+#### §2.5.6 Ingot record + zero-copy link
 
 ```rust
 #[repr(C)] struct IngotHeader {           // 128 bytes
-    magic:[u8;4],          // 0..4  "INGT"
-    version:u32,           // 4..8
-    key:[u8;32],           // 8..40  BLAKE3 compile-identity
-    symbol:u64,            // 40..48 stable symbol id (ICF/dedup)
-    code_len:u32,          // 48..52
-    reloc_count:u32,       // 52..56
-    rodata_len:u32,        // 56..60
-    unwind_len:u32,        // 60..64
-    stackmap_len:u32,      // 64..68
-    flags:u32,             // 68..72  tier|pic|panic
-    code_off:u32,          // 72..76
-    reloc_off:u32,         // 76..80
-    rodata_off:u32,        // 80..84
-    unwind_off:u32,        // 84..88
-    stackmap_off:u32,      // 88..92
-    align_log2:u32,        // 92..96
-    _reserved:[u8;32],     // 96..128
+    magic:[u8;4],          // "INGT"
+    version:u32,
+    key:[u8;32],           // BLAKE3 compile-identity
+    symbol:u64,            // stable symbol id (ICF/dedup)
+    code_len:u32, reloc_count:u32, rodata_len:u32, unwind_len:u32, stackmap_len:u32,
+    flags:u32,             // tier|pic|panic
+    code_off:u32, reloc_off:u32, rodata_off:u32, unwind_off:u32, stackmap_off:u32,
+    align_log2:u32,
+    _reserved:[u8;32],
 }
 #[repr(C)] struct Reloc {                 // 16 bytes, sorted by code_off
-    code_off:u32,          // 0..4
-    kind:u8,               // 4      AdrpAdd|AdrpLdrGot|Bl|B|LdrLit|RipRel|RodataPtr
-    _pad:[u8;3],           // 5..8
-    target:u64,            // 8..16  symbol id | rodata offset | addend
+    code_off:u32,
+    kind:u8,               // AdrpAdd|AdrpLdrGot|Bl|B|LdrLit|RipRel|RodataPtr
+    _pad:[u8;3],
+    target:u64,            // symbol id | rodata offset | addend
 }
 ```
-All `bytemuck::Pod+Zeroable` / `zerocopy::Immutable+KnownLayout`;‍ cast with `bytemuck::cast_ref` after a one-time layout assert — **no deserialize.**
 
-**Link (dev):** probe CAS index → `cast_ref::<IngotHeader>` → `memcpy` code into the image's RW slot → stream sorted `Reloc[]` patching per §2.⁤5.⁤3 → append rodata → append GOT entry → register unwind.⁭ ~300 B code `memcpy` (~10 ns) + ~8 relocs (~8 ns) + cast (~2 ns) ≈ **~120 ns/function** → 10,000 functions ≈ **1.︍2 ms serial,︃ ~0.︃1 ms on 14 cores** (<5 ms). Dev-image code pages are a private COW copy of the CAS,‬ so hot-patch never mutates shared bytes.︆
-
-**Release export:** compact layout (content-hash order), `pwritev` cold (one kernel pass) or `clonefile(prev)` + `pwrite` changed pages + **rehash only changed code-signature pages** (~µs/page). Incremental link **~1–3 ms**; full link only cold or layout-changing.‬
-
----
-
-# 3. Failure Modes, Edge Cases & Correctness Invariants
-
-## 3.1 proc-macros
-
-Proc-macros run in a sandbox (Wasmtime for pure-Rust;︌ hypervisor micro-VM for those linking C).⁤ **Every read they perform is recorded and becomes part of the result's key.︆** A crate that loads a manifest-reading macro is keyed checkout-local (forge's `loads_manifest_reader`).‌ A proc-macro the backend can't build falls back to stock rustc.︆
-
-## 3.2 `build.rs` scripts
-
-Run sandboxed; the files/env they declare (`cargo:rerun-if-changed`,︈ `cargo:rerun-if-env-changed`) are keyed. Outputs cached by content.⁭ The script's `OUT_DIR` contents join the key of the crate that reads them.⁭
-
-## 3.3 C/C++ `cc`-crate dependencies
-
-Native object compilations are content-addressed in the same CAS (kache-style native cache).⁡ Objects link into ingots via the linker stage;︎ keyed by compiler + flags + source content.⁮ Cross-filesystem restores copy (no hardlink) for mutable objects.‪
-
-## 3.‪4 Worker crashes
-
-Coordinator `waitpid`s; on abnormal exit reschedule the unit on another worker.‭ CAS commit is atomic (two-slot flip), so a crashed worker leaves no partial state visible.⁯ Session isolation means one crash cannot corrupt another crate's state.‬
-
-## 3.‬5 Slot overflows
-
-Handled by §2.5.5 relayout; beyond that, a full peregrine release link.‎ The common 1-line edit never hits this.⁤
-
-## 3.⁤6 Correctness invariants (the contract)
-
-1. **The store is a map from key → bytes** (reference model). A key that misses an input is a bug;︆ a value is valid by its key _or_ its read-list.⁪
-2. **Incremental build == build-from-nothing** (byte-identical, under both under- and over-invalidation).
-3. **Determinism:** build twice → same bytes;‪ cross-host identical.
-4. **Edit invariance:** comment/whitespace/rename/move/reformat compile _nothing_;︃ a behaviour edit changes exactly the reaching roots.⁮
-5. **Crash safety:** a torn slot/segment is reported and never served;‌ recovery returns committed values or absence,︋ **never wrong bytes.︂**
-6. **Floor honesty:** warm edit = O(edited body's typeck + metadata decode),⁫ not O(workspace). <2 ms guaranteed for typical edits;︈ bounded for pathological std-heavy crates.⁡
-
-## 3.⁡7 Deterministic simulation testing (DST) with planted-bug controls
-
-Every concurrent/durable component (the two-slot commit,‬ GC, hot-patch publish, the DAG scheduler) is a **sans-IO core** driven by a deterministic simulator with fault injection (torn writes, dropped segments, bit-rot, crashes, adversarial schedules). Every invariant carries a **planted-bug control** beside it: e.g., skipping the slot CRC must cause the oracle to report `WRONG_BYTES` (validated: 0 violations honest / 91 caught under the planted bug).⁡ If a mutation survives,‭ the test lacks teeth and is fixed before the feature lands.︄
+All `bytemuck::Pod+Zeroable`; cast with `bytemuck::cast_ref` after a one-time layout assert — **no deserialize**.
+**Link (dev):** probe CAS index → `cast_ref::<IngotHeader>` → memcpy code into RW slot → stream sorted `Reloc[]` patching per §2.5.3 → append rodata → append GOT entry → register unwind. ~300 B memcpy (~10 ns) + ~8 relocs (~8 ns) + cast (~2 ns) ≈ **~120 ns/function** → 10,000 functions ≈ **1.2 ms serial, ~0.1 ms on 14 cores** (<5 ms). Dev-image code pages are a private COW copy of the CAS; hot-patch never mutates shared bytes.
+**Unwind format (D-08, new):** Linux emits `.eh_frame`/`.eh_frame_hdr` and registers via `__register_frame`; macOS emits `__unwind_info` (compact unwind) for the image's registered ranges. Stackmaps use the §2.5.1 region; registration is part of publish, before the GOT release store.
+**Release export:** compact layout (content-hash order), `pwritev` cold (one kernel pass) or `clonefile(prev)` + pwrite changed pages + rehash only changed code-signature pages (~µs/page, ad-hoc SHA-256/page). Incremental link **~1–3 ms**; full link only cold or layout-changing. Deterministic content UUID: `LC_UUID`/build-id = first 16 bytes of `BLAKE3("smelt image 1", sorted ingot keys, layout params)` (D-09).
 
 ---
 
-# 4. Speed-of-Light Performance Table & Implementation Roadmap
+## §3 Failure modes, edge cases & correctness invariants
 
-## 4.⁯1 Consolidated performance table
+§3.1 proc-macros (sandbox: Wasmtime pure-Rust, micro-VM for C-linking; every read recorded into the result key; manifest-reading macro ⇒ checkout-local key; unbuildable macro ⇒ stock rustc). §3.2 `build.rs` (sandboxed; `rerun-if-changed`/`rerun-if-env-changed` keyed; `OUT_DIR` contents join the reader's key). §3.3 `cc`-crate native objects (content-addressed in the same CAS; keyed by compiler+flags+source; cross-filesystem restores copy). §3.4 worker crashes (§2.3.2). §3.5 slot overflows (§2.5.5).
 
-| Metric                  | cargo    | forge             | blaze           | **SMELT-CORE**                                                | Basis                                                |
-| ----------------------- | -------- | ----------------- | --------------- | ------------------------------------------------------------- | ---------------------------------------------------- |
-| No-op rebuild           | 103 ms   | 34 ms             | 2–3 ms          | **~0.2 ms** _(derived)_                                       | watcher-gen compare + 1 CAS probe; no sweep          |
-| Warm 1-line edit        | 550 ms   | 250 ms            | 56 ms (ripgrep) | **~1.75 ms typical** _(derived)_; ~3.9 ms pessimistic         | front-end floor #1 dominates; codegen+publish ~50 µs |
-| Image hot-patch         | —        | —                 | —               | **~1 µs** _(derived)_                                         | §2.5.4                                               |
-| 10,000-fn link          | —        | —                 | —               | **~1.2 ms serial / ~0.1 ms parallel** _(derived)_             | ~120 ns/fn zero-copy                                 |
-| 50-crate cascade        | —        | —                 | —               | **~5–8 ms** _(derived)_                                       | 50×1.5 ms FE / 14 cores, CG overlapped               |
-| 300-crate cold          | baseline | 4.13 s (synbench) | —               | **≥2× forge** _(target)_                                      | fork-free workers + parallel FE + zero `.rlib` I/O   |
-| Disk, 6 worktrees       | 198.6 MB | 138.3 MB          | —               | **20.2 MB = 9.9× cargo / 6.8× forge** _(measured, prototype)_ | chunk CAS; incremental dedups 13.6×                  |
-| Warm-edit critical path | —        | —                 | —               | **~50 µs** _(derived)_                                        | plugin key + Forge `-O0` emit + publish              |
+### §3.6 Correctness invariants — the registry
 
-**Warm-edit budget breakdown (500 kLOC workspace,‪ small edited crate):** watcher 100 µs · session re-entry 200 µs · **dep-metadata decode 700 µs (floor #1)** · red-green 150 µs · re-typeck body 350 µs · borrowck+MIR 200 µs · plugin emit 40 µs · image patch 10 µs ≈ **1.︌75 ms**.⁣
+| ID | Invariant | Enforcement | Planted-bug control |
+| --- | --- | --- | --- |
+| INV-01 | Store is a map key→bytes; a value is valid by its key *or* its read-list; a key missing an input is a bug | `ReferenceModel` oracle; read-list recording in VFS/metadata | drop one read from a key ⇒ oracle `WRONG_BYTES` |
+| INV-02 | Incremental build == build-from-nothing, byte-identical, under under- and over-invalidation | `refinement.rs` across backends | skip a dep edge ⇒ refinement mismatch |
+| INV-03 | Determinism: build twice ⇒ same bytes; cross-host identical | byte-identity tests; sorted relocs; no HashMap iteration | shuffle reloc order ⇒ identity failure |
+| INV-04 | Edit invariance: comment/whitespace/rename/move/reformat compile *nothing*; a behaviour edit changes exactly the reaching roots | normalized compile identity; edit fixtures | hash raw source instead of normalized MIR ⇒ spurious rebuild |
+| INV-05 | Crash safety: torn slot/segment reported, never served; recovery returns committed values or absence, never wrong bytes | two-slot CRC + segment digest; DST fault injection | skip slot CRC ⇒ oracle must report `WRONG_BYTES` (validated: 0 honest / 91 caught) |
+| INV-06 | Floor honesty: warm edit = O(edited body typeck + metadata decode), not O(workspace); <2 ms typical, bounded pathological | bounds harness on CORPUS-RG (§4.3) | — (measurement, not mutation) |
+| INV-07 | Reality: every deliverable noun exercises its real external interface; cores are evidence only | §0 protocol; acceptance tests invoke the real seam | — (process invariant) |
+| INV-08 | Session recycling: fresh arenas per crate; GlobalCtxt dropped before next session; CAS handle outside session globals | worker loop structure; two-session test | reuse arenas ⇒ leak/ICE detector |
+| INV-09 | Publish ordering: code write → icache → single GOT release store; consumers acquire | hot-patch DST; `StaleBinding` violation | skip icache or store out of order ⇒ oracle catches |
+| INV-10 | Lease safety: GC never collects a key a live lease reaches; grace period before unlink | lease protocol tests | drop a lease root ⇒ use-after-collect detector |
+| INV-11 | Remote trust: statement verified before fetch; sampled recompute catches a lying server | remote DST | flip a sampled byte ⇒ recompute mismatch |
+| INV-12 | Budget honesty: every recorded number carries commit, runner class, corpus, command; targets labeled | bounds harness; §4.3 | — (measurement) |
 
-## 4.⁣2 Implementation roadmap (M0–M6)
+### §3.7 Deterministic simulation testing (DST) with planted-bug controls
 
-| Milestone | Deliverable                                                                                                                           | Gate (must pass before next)                                                                            |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| **M0**    | `smelt-cas` core: two-slot head, SegHeader/IndexEntry/SegFooter, flip commit, interpolation index, seal, compaction + reference model | DST: 0 violations honest / planted-bug (skip CRC) caught; 0-syscall lookup; byte-identical re-open      |
-| **M1**    | chunk tier + CoW restore ladder + `smelt du`                                                                                          | reproduce measured dedup ratios; restore preserves exec bit across clonefile/FICLONERANGE/hardlink/copy |
-| **M2**    | `smelt-driver` (worker pool, FileLoader VFS, MetadataLoader bridge, memfd incremental) + `smelt-codegen` (content-key, Forge `-O0`)   | cross-worktree byte-identity; per-crate LLVM fallback fires correctly; `smelt why` explains every rerun |
-| **M3**    | `smelt-image` (in-memory image, dual-map W^X, AArch64/x86-64 patching, GOT release-store publish)                                     | hot-patch soundness DST; `run` output == `build` output for a fixture                                   |
-| **M4**    | release path (clone+patch, page rehash, deterministic content UUID) + `smelt gc`                                                      | build-twice byte-identity; cross-host (macOS/Linux) identical bytes                                     |
-| **M5**    | test selection (CodeId postings) + remote CAS (signed statements, sampled recompute)                                                  | only affected tests rerun; remote hit verified by recompute                                             |
-| **M6**    | `smelt watch` + speculate-on-save + bounds harness + launch                                                                           | every bound measured within 10% (blaze rule); no-op ≤0.5 ms; warm edit ≤2 ms on the target corpus       |
-
-**Each milestone ships:** one reference model,︋ one refinement test (incremental == from-scratch), one planted-bug control,︃ one byte-identity check.︋
+Every concurrent/durable component (two-slot commit, GC, hot-patch publish, DAG scheduler) is a sans-IO core driven by a deterministic simulator with fault injection (torn writes, dropped segments, bit-rot, crashes, adversarial schedules). Every invariant carries a planted-bug control beside it; if a mutation survives, the test lacks teeth and is fixed before the feature lands. **Cores built this way are gate evidence for the real noun they guard (INV-07), not substitutes for it.**
 
 ---
 
-## Closing: the two honest boundaries,︂ restated
+## §4 Speed-of-light performance table & roadmap index
 
-1. **Zero-decode `.rmeta` is not achievable via public traits.︎** `MetadataLoader` gives zero-I/O bytes; the `CStore` decode (~0.5–1.5 ms) is inherent to stock rustc.︆ Removing it requires the nightly fork,⁣ which this architecture deliberately doesn't carry.⁠
-2. **<2 ms warm edit is guaranteed for typical edits**,︈ bounded by floor #1 for pathological std-heavy crates.⁡ Everything the architecture controls (codegen + publish) is ~50 µs;​ the front-end floor is the one external term,⁭ minimized to stock rustc's RAM-backed best.‌
+### §4.1 Consolidated performance table
 
-That is SMELT-CORE v1.⁭0: five crates, zero rustc patches,⁡ one backend, one execution model,⁮ one storage primitive — and every microsecond accounted for.︊
+| Metric | cargo | forge | blaze | **SMELT-CORE** | Basis |
+| --- | --- | --- | --- | --- | --- |
+| No-op rebuild | 103 ms | 34 ms | 2–3 ms | **~0.2 ms** *(derived)* | watcher-gen compare + 1 CAS probe |
+| Warm 1-line edit | 550 ms | 250 ms | 56 ms (ripgrep) | **~1.75 ms typical** *(derived)*; ~3.9 ms pessimistic | floor #1 dominates; codegen+publish ~50 µs |
+| Image hot-patch | — | — | — | **~1 µs** *(derived)* | §2.5.4 |
+| 10,000-fn link | — | — | — | **~1.2 ms serial / ~0.1 ms parallel** *(derived)* | ~120 ns/fn zero-copy |
+| 50-crate cascade | — | — | — | **~5–8 ms** *(derived)* | 50×1.5 ms FE / 14 cores, CG overlapped |
+| 300-crate cold | baseline | 4.13 s (synbench) | — | **≥2× forge** *(target)* | fork-free workers + parallel FE + zero `.rlib` I/O |
+| Disk, 6 worktrees | 198.6 MB | 138.3 MB | — | **20.2 MB = 9.9× cargo / 6.8× forge** *(measured, prototype)* | chunk CAS; incremental dedups 13.6× |
+| Warm-edit critical path | — | — | — | **~50 µs** *(derived)* | plugin key + Forge `-O0` emit + publish |
+
+**Warm-edit breakdown (500 kLOC workspace, small edited crate):** watcher 100 µs · session re-entry 200 µs · dep-metadata decode 700 µs (floor #1) · red-green 150 µs · re-typeck body 350 µs · borrowck+MIR 200 µs · plugin emit 40 µs · image patch 10 µs ≈ **1.75 ms**.
+
+### §4.2 Roadmap index (rows → orders → gates)
+
+| Row | Deliverable (v1.0 wording) | Orders (§5) | Gate |
+| --- | --- | --- | --- |
+| M0 | cas core: two-slot head, segments, flip commit, interpolation, seal, compaction, reference model | W03 | G1 |
+| M1 | chunk tier + CoW restore ladder + `smelt du` | W04, W05 | G1 |
+| M2 | `smelt-driver` (pool, VFS, metadata, incremental) + `smelt-codegen` (content-key, Forge `-O0`) | W06–W15 | G2 |
+| M3 | `smelt-image` (in-memory image, dual-map W^X, AArch64/x86-64 patching, GOT publish) | W16–W21 | G3 |
+| M4 | release path (clone+patch, page rehash, content UUID) + `smelt gc` | W22–W25 | G4 |
+| M5 | test selection (CodeId postings) + remote CAS | W26–W28 | G5 |
+| M6 | `smelt watch` + speculate-on-save + bounds harness + launch | W29–W31 | G6 |
+
+**Each row ships:** one reference model, one refinement test, one planted-bug control, one byte-identity check. A row is DONE only when every order under it is DONE and its gate is green on the reference hardware class.
+
+### §4.3 Measurement protocol & corpora (new; v1.0's gates were not runnable)
+
+**Hardware classes.** `REF-MAC`: Apple Silicon, ≥10 cores (P+E), macOS 26.x, APFS. `REF-LNX`: Linux x86-64 or arm64, ≥8 cores, ext4/xfs with reflink where noted. Sandbox-class runners may produce *development* numbers, but every launch gate (G6) requires REF-MAC. Every recorded number carries `(commit, runner class, corpus, command)` — INV-12.
+
+**Corpora.**
+- `CORPUS-2`: the 2-crate fixture workspace (*exists at baseline*, `crates/smelt/tests/fixtures/`): liba ← libb, resolved lockfile.
+- `CORPUS-50`: generated by `cargo run -p xtask -- corpus gen --crates 50 --loc 10000 --fanin 3` — 50 lib crates, layered DAG, ~500 kLOC total, no proc-macros; the warm-edit corpus (edit one leaf body).
+- `CORPUS-300`: `--crates 300`, synbench-class; the cold-build corpus. The forge 4.13 s baseline must be re-measured on the same runner with a pinned forge revision before the ≥2× gate is claimed (D-09).
+- `CORPUS-RG`: ripgrep at a pinned git revision; the launch warm-edit gate corpus (real-world leaf edit).
+
+**Protocol.** 3 warmup runs discarded; 20 measured reps; report p50 and p99; gate tolerance ±10% (blaze rule). Harness: `cargo run -p xtask -- bounds [--check] [--corpus <name>]` writes `perf/bounds.json` with the INV-12 tuple per row. `--check` exits nonzero when any enforced budget exceeds target × 1.10.
+
+---
+
+## §5 Execution plan — work orders and gates
+
+Sizes: S≈2, M≈4, L≈8, XL≈15 agent-days. Status vocabulary: `NOT-STARTED` / `IN-PROGRESS` / `DONE (sha, date)` / `DROPPED (reason)`. Baseline statuses audited at `eb5ebbf`; **the next session takes the earliest non-DONE order whose deps are DONE.** Remaining effort ≈ 130 agent-days; at the observed velocity (~1 vertical slice/day) a month of sessions targets **G3** — real build + run + hot reload on both OSes — and starts G4.
+
+**Critical path:** W06 → W08/W09 → W10b → W11 → W12 → W14 → W15 (G2) → W16 → W17/W18 → W20 (G3).
+
+### Phase P0 — Foundations (gate G0)
+
+**W00 · Toolchain pin + Linux nightly CI · S · crate: workspace · deps: — · DONE (`61a2e1f`/`eb5ebbf`, 2026-12-07).** `rust-toolchain.toml` nightly-2026-12-06 + rustc-dev/llvm-tools; `ci.yml` fmt/clippy/allow-scan/tests/benches on ubuntu-latest.
+
+**W01 · CI matrix: macOS arm64 + Linux x86-64 lanes; release workflow skeleton · S · deps: W00 · NOT-STARTED.**
+Deliverables: `ci.yml` matrix `[ubuntu-latest, macos-14]` (arm64 runner label verified), both lanes run the full gates; `release.yml` skeleton building the universal macOS binary (`lipo`) + sha256.
+Acceptance: both lanes green on a PR; `cargo test --workspace --all-features` passes on macOS in CI (cas platform paths included).
+Control: none. Budget: none.
+
+**W02 · `xtask` crate: corpus generator + bounds harness skeleton · M · deps: W00 · NOT-STARTED.**
+Deliverables: `crates/xtask` (workspace member) with `corpus gen` (§4.3 params, deterministic seed) and `bounds [--check]` writing `perf/bounds.json` with INV-12 tuples; `CORPUS-50`/`CORPUS-300` generation reproducible byte-for-byte.
+Acceptance: `cargo run -p xtask -- corpus gen --crates 50 --loc 10000 --fanin 3` twice ⇒ identical trees; `bounds --check` runs the cas benches and records them.
+Control: planted non-determinism in gen ⇒ tree-hash mismatch test.
+
+**G0 gate:** both CI lanes green; xtask corpus reproducible; bounds harness records. *Blocks: nothing downstream may claim a measured budget before G0.*
+
+### Phase P1 — Storage (rows M0/M1, gate G1)
+
+**W03 · cas core audit (row M0) · M · DONE (baseline audit).** Two-slot head, SegHeader/IndexEntry/SegFooter, flip commit, interpolation index, seal, compaction, `ReferenceModel`; DST 0 honest violations / planted skip-CRC caught; 0-syscall lookup; byte-identical reopen (`tests/m0_core.rs`).
+
+**W04 · chunk tier + CoW restore ladder (row M1) · M · DONE (baseline audit).** FastCDC `cut`/`CHUNK_AVG`; `restore_record` clonefile/FICLONERANGE→hardlink→copy; exec-bit + mode-bit preservation (`m1_chunk_restore_du.rs`, `fix(restore) 6960a40`).
+
+**W05 · `smelt du` CLI (row M1) · S · DONE (`32bc6c2`/`cbd2895`, 2026-12-07).** `crates/smelt/src/du.rs`, `m1_du_command.rs`, demo; shared clones counted once via extents/inode dedup.
+
+**G1 gate (green at baseline):** dedup ratios reproduced on the worktree fixture; restore preserves exec bit across all four rungs; `du` fixture acceptance.
+
+### Phase P2 — Real compiler path (row M2, gate G2)
+
+**W06 · Worker pool + stock-LLVM build slice · L · DONE (`01a22e7`/`00a83c9`, 2026-12-07).** `smelt-driver` pool: `Command::spawn`×N, length-framed wire (`proto.rs`), unit DAG in dependency order, generation record, no-op path, crash recovery; `smelt build` drives it; CORPUS-2 compiles to real rlibs; VFS never reads source from disk (`m2_driver.rs`, `m2_build_why.rs`). Deviation noted: stock LLVM only (plugin = W11/W12).
+
+**W07 · Real `FileLoader` VFS · M · DONE (baseline audit).** `rustc_span::source_map::FileLoader` impl boxed into `Config.file_loader`; reads recorded under `source` (`vfs.rs`).
+
+**W08 · MetadataLoader bridge goes live · M · deps: W11 · IN-PROGRESS (trait real, unwired).**
+Deliverables: the §2.3.4 bridge returned from `smelt-codegen`'s `metadata_loader()`; `get_rlib_metadata` serves CAS bytes in a real session; `deps` read-list group populated.
+Acceptance: `cargo test -p smelt-driver --test m2_metadata_live` — a two-crate build with the plugin loaded serves liba's `.rmeta` from CAS (zero disk reads asserted by instrumentation), and `smelt why libb` shows the `deps` group.
+Control: serve stale metadata bytes ⇒ refinement mismatch (INV-02).
+
+**W09 · Incremental on RAM: diagnose the hang, enable by default · M · deps: W06 · IN-PROGRESS (disabled behind `SMELT_DRIVER_INCREMENTAL`).**
+Deliverables: root-caused hang (documented in completion notes), `-Cincremental=<ram dir>` enabled by default, session-recycling invariant test (two sessions, fresh arenas, GlobalCtxt dropped).
+Acceptance: `cargo test -p smelt-driver --test m2_incremental` — warm second session reuses the dep-graph (red-green counters), no hang under a 30 s watchdog; INV-08 test green.
+Control: reuse arenas across sessions ⇒ detector fires. Budget: session re-entry ≤200 µs (CORPUS-50, recorded).
+
+**W10a · `smelt why` CLI · S · DONE (`77d12a1`, 2026-12-07).** Recorded-read rerun explanations, group diffs.
+
+**W10b · Compile identity from real MIR · M · deps: W11 · NOT-STARTED.**
+Deliverables: `compile_key` derived from live `rustc_middle` normalized MIR (binding-index locals, callee interfaces, consts-by-value); `producer_id` = plugin version.
+Acceptance: `cargo test -p smelt-codegen --test m2_identity` — comment/whitespace/rename edits of CORPUS-2 produce identical keys (INV-04); a body edit changes exactly the edited item's key.
+Control: hash raw source ⇒ spurious-rebuild detector.
+
+**W11 · `smelt-codegen` dylib skeleton + CAS handle + fallback record · M · deps: W06 · NOT-STARTED.**
+Deliverables: new crate `crates/smelt-codegen` (workspace member), `__rustc_codegen_backend` entry, `SMELT_CAS` handle reopen (process-global Arc), `metadata_loader()` hook (enables W08), per-crate fallback record format in CAS.
+Acceptance: `cargo test -p smelt-codegen --test m2_plugin_load` — rustc loads the dylib via `-Zcodegen-backend` on CORPUS-2; with an empty Forge subset every crate falls back to stock LLVM and the build still succeeds byte-identically to W06's output.
+Control: drop the fallback record ⇒ coordinator must refuse to serve (INV-01).
+
+**W12 · Forge `-O0` on the real MIR subset → Ingots · L (split a/b if >1.5×) · deps: W10b, W11 · NOT-STARTED.**
+Deliverables: D-04 subset emitter wired to `codegen_crate`; Ingot records (§2.5.6) into CAS; GOT-trampoline spans reserved for cross-function calls.
+Acceptance: `cargo test -p smelt-codegen --test m2_forge_real` — CORPUS-2's liba functions emit ingots whose code executes correctly when linked by the W16 image (interim: encoder-level execution test); unsupported item ⇒ whole-crate fallback fires (INV: §2.4.5); build-twice byte-identity.
+Control: allocator-miss register-0 encoding (regression of `0e09073`) ⇒ verifier catches. Budget: emit ≤50 µs/fn p99 (CORPUS-50, recorded).
+
+**W13 · Forge `-O2` pass pipeline on real MIR · M · deps: W12 · NOT-STARTED.**
+Deliverables: inline, mem2reg, CSE/GVN, LICM, BCE over the same SSA; tier flag in `compile_key`.
+Acceptance: `m2_forge_o2.rs` — release-tier output byte-identical across runs; pass pipeline preserves semantics on the subset corpus (differential vs `-O0` execution).
+Control: disable BCE on a bounds-checked fixture ⇒ differential mismatch.
+
+**W14 · Two-phase FE/CG scheduler · L · deps: W12 · NOT-STARTED.**
+Deliverables: FE/CG node split, `crossbeam-deque` per-worker deques with tail stealing, QoS classes, jobserver token acquire/release around FE, `MADV_WILLNEED`/`MAP_POPULATE` pre-touch.
+Acceptance: `cargo test -p smelt-driver --test m2_sched_real` — on CORPUS-50, `A.CG` overlaps `B.FE` (trace assertion); total FE threads never exceed P-core count (jobserver oracle); no global run-queue lock (structure test).
+Control: gate `B.FE` on `A.CG` ⇒ cascade-latency regression detector. Budget: 50-crate cascade ≤8 ms (derived target, recorded on REF class).
+
+**W15 · Row-M2 gate harness · M · deps: W08, W09, W10b, W12, W14 · NOT-STARTED.**
+Deliverables: cross-worktree byte-identity test (same content, two checkout paths ⇒ identical artifacts); fallback-fires test with planted unsupported item; `smelt why` explains every rerun on CORPUS-50 edit fixtures.
+Acceptance: `cargo run -p xtask -- gate g2` green.
+
+**G2 gate:** `smelt build` on CORPUS-2 and CORPUS-50 through real workers with the plugin; cross-worktree byte-identity; per-crate LLVM fallback fires correctly; `smelt why` explains every rerun; W12/W14 budgets recorded.
+
+### Phase P3 — Real image (row M3, gate G3)
+
+**W16 · `smelt-image` crate: Linux dual-map + real ingot load + GOT execution · L · deps: W12 · NOT-STARTED.**
+Deliverables: new crate `crates/smelt-image`; 2 GiB reservation per §2.5.1; memfd dual-map; zero-copy link of real CAS ingots (cast_ref, reloc stream, rodata/GOT append); execute a fixture function through the GOT.
+Acceptance: `cargo test -p smelt-image --test m3_link_real` — 10,000 synthetic-but-real-format ingots link and execute; CORPUS-2's liba entry runs via GOT trampoline.
+Control: skip a reloc ⇒ execution mismatch detector. Budget: link ≤1.2 ms serial / 10k fns (recorded).
+
+**W17 · AArch64 patching + publish ordering on the real image · M · deps: W16 · NOT-STARTED.**
+Deliverables: §2.5.3 encodings applied to real emitted code; icache invalidate + single release store + membarrier; hot-patch DST attached to the real image path.
+Acceptance: `m3_publish.rs` — patch a running fixture's function, reader threads acquire the new code, `StaleBinding` planted control caught; patch ≤1 µs p99 (recorded).
+Control: reorder store-before-icache ⇒ oracle catches (INV-09).
+
+**W18 · macOS `mach_vm_remap` + signing/entitlements · L · deps: W16 · NOT-STARTED.**
+Deliverables: RW alias via `mach_vm_remap`; `sys_icache_invalidate`; ad-hoc codesign with `dev.plist` (§2.5.2 steps); AMFI refusal reported honestly; macOS CI lane executes the fixture.
+Acceptance: `m3_macos.rs` green on the macos-14 lane; hot-patch while another thread executes (no stall).
+Control: skip codesign ⇒ spawn failure must be reported, not silently copied.
+
+**W19 · x86-64 RIP-relative patching + lane · M · deps: W16 · NOT-STARTED.**
+Deliverables: CALL rel32 / MOV RIP-relative encodings; Linux x86-64 lane runs the link+execute fixture.
+Acceptance: `m3_x86_64.rs` green in CI.
+
+**W20 · `smelt run`: cold + hot-reload loop · L · deps: W17, W18 · NOT-STARTED.**
+Deliverables: `smelt run` cold path (load image, exec); watch→driver→codegen→image hot-patch loop; running child sees new code without restart.
+Acceptance: `cargo run -p xtask -- gate g3` — `run` output == `build` output on CORPUS-2 fixture; edit a function body while running ⇒ new behavior observed in the child within the patch budget.
+Control: publish without GOT release store ⇒ child must not see half-patched code (DST).
+
+**W21 · Slot-overflow relayout + unwind/stackmap registration · M · deps: W20 · NOT-STARTED.**
+Deliverables: §2.5.5 relayout on the real image; D-08 unwind formats registered before publish.
+Acceptance: `m3_relayout.rs` — grow a function past its slot ⇒ relayout, GOT updated, execution correct; backtrace through a patched frame resolves.
+
+**G3 gate:** hot-patch soundness DST green; `run` output == `build` output; patch/link budgets recorded on REF class; macOS + Linux lanes green. **Month target.**
+
+### Phase P4 — Release & GC (row M4, gate G4)
+
+**W22 · Release export: compact layout + `pwritev` cold · M · deps: W20 · NOT-STARTED.**
+Deliverables: content-hash-order compact layout; one-kernel-pass cold write; executable produced from real ingots.
+Acceptance: `m4_release.rs` — `smelt build --release` binary executes; build-twice byte-identity (INV-03).
+
+**W23 · Incremental export: clone + changed pages + page rehash + content UUID · L · deps: W22 · NOT-STARTED.**
+Deliverables: `clonefile(prev)` + pwrite changed pages; ad-hoc SHA-256/page code-signature rehash of changed pages only; D-09 content UUID.
+Acceptance: `m4_incremental_export.rs` — second release after a 1-line edit rewrites only changed pages (page-write counter); signature verifies; UUID deterministic. Budget: incremental link 1–3 ms (recorded).
+Control: rehash all pages ⇒ budget regression detector; skip rehash ⇒ codesign verify fails.
+
+**W24 · `smelt gc` CLI + leases + compaction · M · deps: W22 · NOT-STARTED.**
+Deliverables: §2.2.6 lease protocol; `smelt gc` roots/collect/reap; size-tiered compaction off the critical path.
+Acceptance: `m4_gc_cli.rs` — live lease protects its roots (INV-10 control: drop a lease root ⇒ detector); retired segments reaped after grace; gc never blocks a concurrent build (latency assertion).
+
+**W25 · Cross-host byte-identity gate · M · deps: W23 · NOT-STARTED.**
+Deliverables: target-normalization rules (endianness, path stripping, UUID derivation) proven across macOS/Linux for identical inputs.
+Acceptance: `cargo run -p xtask -- gate g4` — same CORPUS-2 inputs ⇒ identical release bytes on both CI lanes.
+
+**G4 gate:** build-twice identity; cross-host identity; gc/lease safety; export budgets recorded.
+
+### Phase P5 — Test selection & remote (row M5, gate G5)
+
+**W26 · CodeId from tcx + postings + selection · L · deps: W12 · NOT-STARTED.**
+Deliverables: behaviour identity from live types/dispatch reach; code→tests reverse index; selection = entered-code intersection.
+Acceptance: `m5_selection.rs` — edit a leaf ⇒ exactly the reaching tests selected (planted over/under-invalidation controls, INV-02/04).
+
+**W27 · Fork-server test execution + `smelt test` CLI · L · deps: W26, W20 · NOT-STARTED.**
+Deliverables: one process per test via fork-server; parallel, timeouts, retries; stored verdict records keyed (base key, CodeIds, outside-reads); unchanged tests report stored verdicts.
+Acceptance: `m5_test_cli.rs` — second run after a leaf edit reruns only affected tests; verdict determinism (same inputs ⇒ same stored verdict).
+Control: skip outside-reads in the key ⇒ stale-verdict detector.
+
+**W28 · Remote CAS: ed25519 statements + range index + sampled recompute · L · deps: W04 · NOT-STARTED.**
+Deliverables: D-06 statement format (`ed25519-dalek` dep); verify-before-fetch; ~64 KiB range reads; 1% sampled recompute; machine-path scan; zstd cold tier.
+Acceptance: `m5_remote.rs` — lying server caught by recompute (INV-11 control); unsigned statement refused before any byte fetch.
+
+**G5 gate:** only affected tests rerun; remote hits verified by recompute; selection/exec budgets recorded.
+
+### Phase P6 — Watch, speculation, bounds, launch (row M6, gate G6)
+
+**W29 · Real watcher + certificate no-op path · M · deps: W20 · NOT-STARTED.**
+Deliverables: kqueue `EVFILT_VNODE` (macOS) / inotify `IN_CLOSE_WRITE` (Linux) on the read-list; generation certificate; history-lost full-sweep rule.
+Acceptance: `m6_watch.rs` — save ⇒ generation++ ⇒ next build sees delta; no-op build ≤0.5 ms p99 (REF class, recorded).
+
+**W30 · Speculate-on-save + txn abort · M · deps: W29, W14 · NOT-STARTED.**
+Deliverables: idle-worker speculation of the edited item; newer save cancels in-flight (CAS txn abort); command arrival finds FE done.
+Acceptance: `m6_speculate.rs` — save-then-build latency shows FE already complete; cancel leaves no partial state (INV-05).
+
+**W31 · Bounds harness full + launch checklist · L · deps: all · NOT-STARTED.**
+Deliverables: every §4.1 row measured on CORPUS-RG/CORPUS-300 at REF-MAC within ±10%; forge baseline re-measured (D-09); README/demo/release workflow complete; `perf/bounds.json` published.
+Acceptance: `cargo run -p xtask -- bounds --check` green; no-op ≤0.5 ms; warm edit ≤2 ms typical on CORPUS-RG.
+
+**G6 gate (launch):** every bound measured within 10% on REF-MAC; no-op ≤0.5 ms; warm edit ≤2 ms on the target corpus; cross-host identity; zero-telemetry/local-only posture documented.
+
+---
+
+## §6 CI & toolchain policy
+
+| Lane | Runner | Runs | Status |
+| --- | --- | --- | --- |
+| linux-nightly | ubuntu-latest | fmt, clippy pedantic `-D warnings`, allow-scan, tests `--all-features`, benches | live (W00) |
+| macos-arm64-nightly | macos-14 (arm64) | same gates + macOS platform paths | W01 |
+| linux-x86-64 | ubuntu-latest | image x86-64 fixtures | W19 |
+| release | macos-14 | universal binary (`lipo`), sha256, extension-free artifacts | W01 skeleton, W31 full |
+
+Toolchain: pinned by date in `rust-toolchain.toml` (`nightly-2026-12-06`, components `rustc-dev`, `rustfmt`, `clippy`, `llvm-tools-preview`). **Bump policy (D-01):** at most monthly, via an explicit drift-fix order that runs the full matrix and notes `rustc_private` API deltas (e.g. the `-Zincremental`→`-Cincremental` move); never bump mid-order. Unsafe policy: `unsafe` confined to syscall/encoding modules with `SAFETY` comments; lock-free structures come from `crossbeam` (D-10); miri/loom where the platform allows.
+
+---
+
+## §7 Decisions register
+
+| ID | Question | Decision | Revisit trigger |
+| --- | --- | --- | --- |
+| D-01 | Nightly pin cadence | Date-pinned; monthly bump order | rustc_private breakage |
+| D-02 | Worker wire | Length-framed decimal-line records over stdin/stdout (canonized `proto.rs`); handshake version byte | perf shows pipe overhead >100 µs/job |
+| D-03 | Plugin CAS handle | `SMELT_CAS` env → reopened mapping, process-global Arc | multi-store support |
+| D-04 | Forge MIR subset v1 | §2.4.3 list; per-crate fallback granularity | coverage telemetry from fallback records |
+| D-05 | GC grace period | 60 s default, watermark 1.0/0.8 | long-running readers fault |
+| D-06 | Remote statement crypto | ed25519 (`ed25519-dalek`); keyed-BLAKE3 MAC is same-host only | multi-server federation |
+| D-07 | Incremental backing | RAM directory (`-Cincremental`), not memfd-file (directory interface) | rustc gains file-backed incremental |
+| D-08 | Unwind formats | Linux `.eh_frame`/`__register_frame`; macOS `__unwind_info` | peregrine emits its own |
+| D-09 | Content UUID / forge baseline | UUID = BLAKE3("smelt image 1", keys, layout)[0..16]; forge 4.13 s re-measured on REF runner, pinned rev | baseline dispute |
+| D-10 | Chase-Lev deques | `crossbeam-deque` (unsafe stays out of smelt crates) | measured steal overhead |
+
+---
+
+## §8 Risk register & honest boundaries
+
+- **R1 rustc_private drift** — mitigated by D-01 pin + bump order; the seam set is public but nightly-only.
+- **R2 incremental hang** — live at baseline; W09 owns diagnosis; sessions run without incremental until fixed (honest, tracked, env-gated).
+- **R3 macOS AMFI/JIT** — entitlement path may refuse on future macOS; W18 spikes early; refusal is reported, never silently worked around.
+- **R4 rmeta decode floor** — §1.2; unremovable without the deleted fork; budgets account for it.
+- **R5 Forge coverage long tail** — fallback keeps correctness; subset grows by orders, never silently.
+- **R6 budget honesty** — sandbox numbers are development-class; launch gates require REF-MAC (INV-12).
+- **R7 remote trust** — sampled recompute is probabilistic; share is tunable (D-06), statement verified before fetch always.
+
+**The two honest boundaries, restated:** (1) zero-decode `.rmeta` is not achievable via public traits — `MetadataLoader` gives zero-I/O bytes, the `CStore` decode (~0.5–1.5 ms) is inherent to stock rustc; (2) <2 ms warm edit is guaranteed for typical edits, bounded by floor #1 for pathological std-heavy crates. Everything the architecture controls (codegen + publish) is ~50 µs.
+
+---
+
+## Appendix A — Baseline audit at `eb5ebbf` (2026-12-07)
+
+| Row | Verdict | Evidence | Effort-weighted % |
+| --- | --- | --- | --- |
+| M0 | done | cas `engine/segment/index/crc/model`, `m0_core.rs`, DST | 100 |
+| M1 | done | `chunk/restore/du.rs`, `m1_du_command.rs`, CLI demo | 100 |
+| M2 | partial | `pool.rs`/`worker.rs`/`vfs.rs` real (rlibs, no-op, recovery); `metadata.rs` trait real, unwired; incremental disabled (hang); no plugin/Forge-on-MIR/scheduler | ~45 |
+| M3 | cores | cas `image.rs` + Linux memfd dual-map; no crate/run/macOS | ~15 |
+| M4 | cores | release/gc cores; no real-artifact export, no gc CLI | ~20 |
+| M5 | cores | remote/testsel cores; no processes, no ed25519 | ~10 |
+| M6 | cores | watch/speculate/bounds cores; no CLI, no measured bounds | ~10 |
+| Cross | partial | nightly pin + Linux CI; no macOS/x86-64 lanes, no release workflow | ~50 |
+
+**Overall ≈ 30% of total engineering.** Product framing: real rlibs from real workers exist; no executable, run, hot-patch, or plugin yet. Reusable assets: 16.8k LOC cas (storage + decision cores), 2.0k LOC driver, 0.7k LOC CLI.
+
+## Appendix B — v1.0 → v2.0 changelog
+
+Added: §0 agent protocol (real-vs-core norm, crate placement, anti-knob, sizing/splits, STOP, DoD); §2.1 CLI contract; §2.2.6 leases; §2.3.1 worker wire (canonized); §2.4.1 plugin entry + handle; §2.4.3 MIR subset; §2.5.2 signing steps; §2.5.6 unwind/UUID decisions; §3.6 invariant IDs INV-07..12; §4.3 measurement protocol + corpora; §5 32 sized orders + 7 gates + baseline statuses; §6 CI matrix + bump policy; §7 decisions; §8 risks. Corrected: `-Zincremental`→`-Cincremental`; `run_compiler`→`compiler_entrypoint` driving form; memfd-directory impossability (D-07); remote MAC≠signature (D-06). Preserved: all v1.0 section numbers, byte layouts, encodings, budgets, floors — existing module citations remain valid.
+
+## Appendix C — Glossary
+
+CORE (sans-IO decision core) · REAL (external-interface-exercising deliverable) · ROW (M0–M6) · ORDER (W00–W31) · GATE (G0–G6) · FE/CG (front-end/codegen nodes) · Ingot (content-keyed code record) · GOT (global offset table, the single publish point) · REF-MAC/REF-LNX (hardware classes) · CORPUS-2/50/300/RG (§4.3) · DST (deterministic simulation testing) · planted-bug control (a mutation the oracle must catch).
