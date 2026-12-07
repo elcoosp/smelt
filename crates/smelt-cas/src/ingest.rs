@@ -947,12 +947,19 @@ impl Graph {
     /// the workspace flag, keys and dependency indices verbatim. Decoding
     /// with [`Graph::decode`] reproduces the same units, keys, adjacency,
     /// and workspace membership.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Overflow`] when a count or dependency index does not
+    /// fit the `u32` field that stores it. The record decodes into a wrong
+    /// graph if a field is clamped, and the crate's contract is "never a
+    /// silent byte" — so an oversized graph is an error, not a truncated
+    /// encoding.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         push_u32(
             &mut out,
-            u32::try_from(self.units.len()).unwrap_or(u32::MAX),
+            u32::try_from(self.units.len()).map_err(|_| Error::Overflow)?,
         );
         for (i, unit) in self.units.iter().enumerate() {
             push_str(&mut out, &unit.package);
@@ -962,19 +969,23 @@ impl Graph {
             out.push(unit.kind.code());
             push_u32(
                 &mut out,
-                u32::try_from(unit.features.len()).unwrap_or(u32::MAX),
+                u32::try_from(unit.features.len()).map_err(|_| Error::Overflow)?,
             );
             for feature in &unit.features {
                 push_str(&mut out, feature);
             }
             out.extend_from_slice(unit.key.as_bytes());
-            push_u32(&mut out, u32::try_from(unit.deps.len()).unwrap_or(u32::MAX));
+            push_u32(
+                &mut out,
+                u32::try_from(unit.deps.len()).map_err(|_| Error::Overflow)?,
+            );
             for dep in &unit.deps {
-                push_u32(&mut out, u32::try_from(*dep).unwrap_or(u32::MAX));
+                let dep = u32::try_from(*dep).map_err(|_| Error::Overflow)?;
+                push_u32(&mut out, dep);
             }
             out.push(u8::from(self.workspace.contains(&i)));
         }
-        out
+        Ok(out)
     }
 
     /// Decodes a graph encoded with [`Graph::encode`]. Keys are read
