@@ -96,3 +96,11 @@ harness = false
 [[bench]]
 name = "test_exec"
 harness = false
+
+[[bench]]
+name = "vfs"
+harness = false
+
+[[bench]]
+name = "fallback"
+harness = false
