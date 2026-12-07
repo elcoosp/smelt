@@ -41,6 +41,16 @@
 //!   oversized function to a fresh slot, updates its GOT entry,
 //!   re-publishes") and re-publish the same GOT entry, so callers hold nothing
 //!   but the entry index. Exhausting a region reports [`Error::Full`].
+//! * **Every publish syncs the other cores' pipelines** (§2.5.4: "On Linux
+//!   also `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,...)` to
+//!   sync other cores' pipelines"): the write path runs write → icache clean
+//!   → sync-core membarrier → release store, and journals each publish's
+//!   issue ([`Image::publish_journal`]) so the soundness oracle can hold
+//!   every publish to the step. A kernel that refuses the call (pre-4.14,
+//!   hardened) degrades to the `dsb ish`/`isb` the icache clean already
+//!   issued — the journal records the degradation, and
+//!   [`planted_sync_core_skip`] proves the oracle catches a publish that
+//!   skips the step while the kernel supports it ([`sync_core_pipelines`]).
 //! * **macOS `mach_vm_remap` is deferred**: the dual map here is the Linux
 //!   `memfd` form; non-Linux hosts get the RAM core ([`Image::in_memory`]),
 //!   which drives the same patch/publish logic the soundness oracle checks.
@@ -300,6 +310,11 @@ pub struct Image {
     got_cursor: usize,
     /// Symbol → current binding.
     bound: BTreeMap<u64, Bound>,
+    /// One entry per publish (§2.5.4): whether the sync-core membarrier was
+    /// issued between the icache clean and the release store. A `false`
+    /// under an available kernel is the skipped step
+    /// [`Violation::SkippedSyncCore`] flags.
+    publish_log: Vec<bool>,
 }
 
 impl Image {
@@ -323,6 +338,7 @@ impl Image {
             rodata_cursor: 0,
             got_cursor: 0,
             bound: BTreeMap::new(),
+            publish_log: Vec::new(),
         })
     }
 
@@ -355,6 +371,7 @@ impl Image {
                 rodata_cursor: 0,
                 got_cursor: 0,
                 bound: BTreeMap::new(),
+                publish_log: Vec::new(),
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -402,7 +419,7 @@ impl Image {
         let placed = self.place(ingot)?;
         let got_entry = self.alloc_got()?;
         let binding = self.bind(symbol, &placed, got_entry);
-        self.emit(&binding, ingot, true)?;
+        self.emit(&binding, ingot, true, true)?;
         Ok(binding)
     }
 
@@ -426,7 +443,7 @@ impl Image {
         }
         let placed = self.place(ingot)?;
         let binding = self.bind(symbol, &placed, got_entry);
-        self.emit(&binding, ingot, true)?;
+        self.emit(&binding, ingot, true, true)?;
         Ok(binding)
     }
 
@@ -481,6 +498,17 @@ impl Image {
     pub fn code_at(&self, addr: u64, len: usize) -> Result<&[u8], Error> {
         let offset = Self::offset_of(addr)?;
         self.backing.rw_slice(offset, len)
+    }
+
+    /// The per-publish record of the §2.5.4 sync-core step: one entry per
+    /// publish (link and hot-patch alike), `true` when the membarrier was
+    /// issued between the icache clean and the release store. An entry that
+    /// reads `false` while the kernel supports the call
+    /// ([`sync_core_pipelines`]) is the skipped step
+    /// [`Violation::SkippedSyncCore`] flags.
+    #[must_use]
+    pub fn publish_journal(&self) -> &[bool] {
+        &self.publish_log
     }
 
     /// The rodata address `offset` bytes into the rodata the binding's ingot
@@ -558,22 +586,41 @@ impl Image {
 
     /// Copy code and rodata, patch the relocations, and publish. With
     /// `ordered = false` the release store lands **before** the write — the
-    /// planted §2.5.4 reorder the soundness oracle must catch.
-    fn emit(&mut self, binding: &Binding, ingot: &Ingot, ordered: bool) -> Result<(), Error> {
+    /// planted §2.5.4 reorder the soundness oracle must catch. With
+    /// `sync = false` the §2.5.4 sync-core membarrier is skipped — the
+    /// planted unsynced lever the soundness oracle must catch while the
+    /// kernel supports it. Every publish appends one journal entry to
+    /// [`Image::publish_journal`].
+    fn emit(
+        &mut self,
+        binding: &Binding,
+        ingot: &Ingot,
+        ordered: bool,
+        sync: bool,
+    ) -> Result<(), Error> {
         if ordered {
-            self.write_code_and_patch(binding, ingot)?;
+            let issued = self.write_code_and_patch(binding, ingot, sync)?;
+            self.publish_log.push(issued);
         }
         self.publish(binding);
         if !ordered {
-            self.write_code_and_patch(binding, ingot)?;
+            let issued = self.write_code_and_patch(binding, ingot, sync)?;
+            self.publish_log.push(issued);
         }
         Ok(())
     }
 
-    /// RW-view write of the code bytes and rodata, relocation patching, and
-    /// the icache clean — everything that must happen before the release
-    /// store.
-    fn write_code_and_patch(&mut self, binding: &Binding, ingot: &Ingot) -> Result<(), Error> {
+    /// RW-view write of the code bytes and rodata, relocation patching, the
+    /// icache clean, and — while `sync` asks for it and the kernel supports
+    /// the call — the §2.5.4 sync-core membarrier: everything that must
+    /// happen before the release store. Returns whether the membarrier was
+    /// issued, for the publish journal.
+    fn write_code_and_patch(
+        &mut self,
+        binding: &Binding,
+        ingot: &Ingot,
+        sync: bool,
+    ) -> Result<bool, Error> {
         let slot_off = Self::offset_of(binding.slot_addr)?;
         let code_len = ingot.code().len();
         let rw = self.backing.rw_slice_mut(slot_off, code_len)?;
@@ -593,7 +640,10 @@ impl Image {
             self.patch(binding, reloc)?;
         }
         clear_cache(self.rw_ptr_at(slot_off)?, code_len);
-        Ok(())
+        // §2.5.4: "On Linux also `membarrier(
+        // MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,...)` to sync other
+        // cores' pipelines" — the last step before the release store.
+        Ok(if sync { sync_core_pipelines() } else { false })
     }
 
     /// Patch one relocation at its site with the §2.5.3 encodings.
@@ -778,7 +828,25 @@ impl Image {
         }
         let placed = self.place(ingot)?;
         let binding = self.bind(symbol, &placed, got_entry);
-        self.emit(&binding, ingot, false)?;
+        self.emit(&binding, ingot, false, true)?;
+        Ok(binding)
+    }
+
+    /// The §2.5.4 planted lever: hot-patch in the honest write → publish
+    /// order but skip the sync-core membarrier between the icache clean and
+    /// the release store. Private; the public [`Image::hot_patch`] always
+    /// issues the step while the kernel supports it.
+    fn hot_patch_unsynced(&mut self, symbol: u64, ingot: &Ingot) -> Result<Binding, Error> {
+        let Some(bound) = self.bound.get(&symbol) else {
+            return Err(Error::Conflict);
+        };
+        let got_entry = bound.got_entry;
+        if ingot.header().symbol != symbol {
+            return Err(Error::Conflict);
+        }
+        let placed = self.place(ingot)?;
+        let binding = self.bind(symbol, &placed, got_entry);
+        self.emit(&binding, ingot, true, false)?;
         Ok(binding)
     }
 }
@@ -888,6 +956,92 @@ fn clear_cache(ptr: *mut u8, len: usize) {
     }
 }
 
+/// Linux uapi `membarrier` command (uapi `1 << 5`): sync other cores'
+/// pipelines that entered the calling process. §2.5.4.
+pub const MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE: libc::c_long = 32;
+
+/// Linux uapi `membarrier` command (uapi `1 << 6`): register the calling
+/// process for [`MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE`]. §2.5.4.
+pub const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: libc::c_long = 64;
+
+/// The §2.5.4 sync-core seam, Linux-only: `membarrier(
+/// MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE)` state.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod sync_core {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    /// The `membarrier` syscall number for the plan's Linux targets (uapi
+    /// `sys_membarrier`): x86-64 = 324, arm64 = 283.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) const SYS_MEMBARRIER: libc::c_long = 324;
+    #[cfg(target_arch = "aarch64")]
+    pub(super) const SYS_MEMBARRIER: libc::c_long = 283;
+
+    /// Registration state: `0` unknown, `1` registered, `2` unavailable.
+    static STATE: AtomicU8 = AtomicU8::new(0);
+
+    /// Issue one raw `membarrier` syscall; `true` when the kernel accepted
+    /// it (rc 0).
+    pub(super) fn call(cmd: libc::c_long) -> bool {
+        // SAFETY: `membarrier` takes the command, flags (0), and cpu id (0 —
+        // unused for the non-targeted commands); the syscall reads and
+        // writes no caller memory, so it cannot violate memory safety.
+        unsafe { libc::syscall(SYS_MEMBARRIER, cmd, 0, 0) == 0 }
+    }
+
+    /// Register once per process, then issue one sync-core barrier. `true`
+    /// when the barrier was issued; `false` when the kernel refuses the
+    /// mode (pre-4.14, hardened) — the honest degradation.
+    pub(super) fn issue() -> bool {
+        match STATE.load(Ordering::Relaxed) {
+            1 => call(super::MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE),
+            2 => false,
+            _ => {
+                let registered = call(super::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE);
+                STATE.store(if registered { 1 } else { 2 }, Ordering::Relaxed);
+                registered && call(super::MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE)
+            }
+        }
+    }
+}
+
+/// The §2.5.4 sync-core step: `membarrier(
+/// MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE)` to sync other cores'
+/// pipelines, issued between the icache clean and the GOT release store of
+/// every publish.
+///
+/// The first call registers the process for the mode (one uapi
+/// `REGISTER_PRIVATE_EXPEDITED_SYNC_CORE` call); every later call issues one
+/// barrier. The call is best-effort: a kernel without the mode (pre-4.14, or
+/// a hardened host that refuses the registration) reports `false` and the
+/// publish proceeds on the `dsb ish`/`isb` the icache clean already issued —
+/// the publish journal ([`Image::publish_journal`]) records the
+/// degradation. Non-Linux hosts report `false`: the plan's membarrier
+/// sentence is Linux-only, and macOS orders through `sys_icache_invalidate`
+/// instead.
+///
+/// Returns whether the barrier was issued.
+#[must_use]
+pub fn sync_core_pipelines() -> bool {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        sync_core::issue()
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
 /// Create the §2.5.2 dual map: one `memfd`, an RX and an RW mapping.
 ///
@@ -972,6 +1126,13 @@ pub enum ImageOp {
         /// The fixture version whose bytes are published late.
         version: u32,
     },
+    /// Hot-patch the symbol in the honest §2.5.4 write → publish order but
+    /// **without** the sync-core membarrier — the planted lever the oracle
+    /// must catch while the kernel supports the call.
+    HotPatchUnsynced {
+        /// The fixture version to publish unsynced.
+        version: u32,
+    },
     /// Execute the symbol through the GOT and require the served version to
     /// be `expect` — and, in every case, a version somebody published.
     Read {
@@ -1002,8 +1163,13 @@ fn version_of(code: &[u8]) -> u32 {
 
 /// Drive `ops` against a fresh RAM image, checking after every [`ImageOp::Read`]
 /// that the executed output identifies the version the schedule expects — and,
-/// in every case, a version somebody published. §3.7: every invariant carries a
-/// planted-bug control — [`planted_publish_reorder`] is this oracle's.
+/// in every case, a version somebody published. Every publish is also held to
+/// the §2.5.4 sync-core step: an honest publish journals the step exactly as
+/// available on this host, and a journal entry that differs — a skipped step
+/// while the kernel supports the call — is [`Violation::SkippedSyncCore`].
+/// §3.7: every invariant carries a planted-bug control —
+/// [`planted_publish_reorder`] and [`planted_sync_core_skip`] are this
+/// oracle's.
 #[must_use]
 pub fn drive_image(ops: &[ImageOp]) -> Report {
     let mut violations = Vec::new();
@@ -1016,30 +1182,51 @@ pub fn drive_image(ops: &[ImageOp]) -> Report {
             violations: vec![Violation::StoreError],
         };
     };
+    // The sync-core step's live availability, probed once per drive: every
+    // honest publish's journal entry must match it.
+    let probe = sync_core_pipelines();
     let mut published: Vec<u32> = Vec::new();
     for op in ops {
         match *op {
             ImageOp::Link { version } => {
+                let before = image.publish_journal().len();
                 if image.link(&version_ingot(version)).is_ok() {
                     published.push(version);
                 } else {
                     violations.push(Violation::StoreError);
                 }
+                check_sync(&image, before, probe, &mut violations);
             }
             ImageOp::HotPatch { version } => {
+                let before = image.publish_journal().len();
                 if image.hot_patch(DST_SYMBOL, &version_ingot(version)).is_ok() {
                     published.push(version);
                 } else {
                     violations.push(Violation::StoreError);
                 }
+                check_sync(&image, before, probe, &mut violations);
             }
             ImageOp::HotPatchReordered { version } => {
+                let before = image.publish_journal().len();
                 if image
                     .hot_patch_unordered(DST_SYMBOL, &version_ingot(version))
                     .is_err()
                 {
                     violations.push(Violation::StoreError);
                 }
+                check_sync(&image, before, probe, &mut violations);
+            }
+            ImageOp::HotPatchUnsynced { version } => {
+                let before = image.publish_journal().len();
+                if image
+                    .hot_patch_unsynced(DST_SYMBOL, &version_ingot(version))
+                    .is_ok()
+                {
+                    published.push(version);
+                } else {
+                    violations.push(Violation::StoreError);
+                }
+                check_sync(&image, before, probe, &mut violations);
             }
             ImageOp::Read { expect } => {
                 match image
@@ -1058,6 +1245,18 @@ pub fn drive_image(ops: &[ImageOp]) -> Report {
         }
     }
     Report { violations }
+}
+
+/// Flag a publish whose journal entries disagree with the sync-core step's
+/// live availability: a skipped step while the kernel supports the call is
+/// [`Violation::SkippedSyncCore`]; a degradation the kernel forced is not.
+fn check_sync(image: &Image, before: usize, available: bool, violations: &mut Vec<Violation>) {
+    if image.publish_journal()[before..]
+        .iter()
+        .any(|issued| *issued != available)
+    {
+        violations.push(Violation::SkippedSyncCore);
+    }
 }
 
 /// The §2.5.4 soundness schedule: link, read, and two honest hot patches, a
@@ -1086,6 +1285,23 @@ pub fn planted_publish_reorder() -> Report {
         ImageOp::Link { version: 1 },
         ImageOp::Read { expect: 1 },
         ImageOp::HotPatchReordered { version: 2 },
+        ImageOp::Read { expect: 2 },
+    ])
+}
+
+/// The planted control for the §2.5.4 sync-core step: one hot patch in the
+/// honest write → publish order but without the membarrier
+/// ([`ImageOp::HotPatchUnsynced`]). While the kernel supports the call, the
+/// reader still observes the new version — the ordering held — but the
+/// oracle flags [`Violation::SkippedSyncCore`]: other cores' pipelines may
+/// hold the stale instructions for the entry the release store just
+/// published.
+#[must_use]
+pub fn planted_sync_core_skip() -> Report {
+    drive_image(&[
+        ImageOp::Link { version: 1 },
+        ImageOp::Read { expect: 1 },
+        ImageOp::HotPatchUnsynced { version: 2 },
         ImageOp::Read { expect: 2 },
     ])
 }
