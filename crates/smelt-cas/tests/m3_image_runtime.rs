@@ -61,20 +61,31 @@ fn small_plan() -> ImagePlan {
         slots: 3 * 4096,
         rodata: 2 * 4096,
         got_entries: 8,
+        data: 64,
+        unwind: 8192,
     }
 }
 
 #[test]
 fn image_layout_reproduces_the_plan_dev_table() {
     // Plan §2.5.1: ".text slots 0x0000_0000 · 1 GiB | .rodata 0x4000_0000 ·
-    // 512 MiB | GOT 0x6000_0000 · 64 MiB | .data/.bss 0x6400_0000".
+    // 512 MiB | GOT 0x6000_0000 · 64 MiB | .data/.bss 0x6400_0000 · 256 MiB |
+    // unwind/stackmap 0x7400_0000 · 64 MiB".
     let plan = ImagePlan::dev();
     let layout = plan.layout();
     assert_eq!(layout.rodata_base, 0x4000_0000, ".rodata bumps past 1 GiB");
     assert_eq!(layout.got_base, 0x6000_0000, "GOT follows .rodata");
     assert_eq!(
-        layout.total_bytes, 0x6400_0000,
+        layout.data_base, 0x6400_0000,
         "the GOT region ends where the plan's .data begins"
+    );
+    assert_eq!(
+        layout.unwind_base, 0x7400_0000,
+        "unwind/stackmap follows .data/.bss"
+    );
+    assert_eq!(
+        layout.total_bytes, 0x7800_0000,
+        "the map ends where the plan's unwind/stackmap region does"
     );
 }
 
@@ -247,6 +258,8 @@ fn region_exhaustion_reports_full() {
         slots: 16,
         rodata: 16,
         got_entries: 2,
+        data: 64,
+        unwind: 8192,
     };
     let mut image = smelt_cas::Image::in_memory(plan).expect("image must map");
     image
