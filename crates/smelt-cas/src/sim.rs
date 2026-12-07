@@ -56,6 +56,11 @@ pub enum Violation {
     ExtraKey,
     /// The store returned an error for a non-read operation.
     StoreError,
+    /// A §2.5.4 publish skipped the sync-core membarrier while the kernel
+    /// supports it: other cores' pipelines may hold stale instructions for
+    /// the entry the release store just published. The image oracle flags
+    /// the skipped step; a kernel-forced degradation is not a violation.
+    SkippedSyncCore,
 }
 
 /// The oracle's findings.
