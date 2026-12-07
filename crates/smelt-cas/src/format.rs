@@ -125,7 +125,10 @@ pub enum Tag {
     ReadList = 9,
     /// An immutable `.rlib`. Eligible for hardlink restore.
     Rlib = 10,
-    /// A native object keyed by compiler, flags, and source.
+    /// A native object the §3.3 `cc` compilation produced. The record is
+    /// content-addressed — the key is the BLAKE3 of the object bytes —
+    /// while the cache decision that produced it keys by compiler, flags,
+    /// and source content ([`crate::native_key`]).
     NativeObject = 11,
     /// A code→tests reverse index (`smelt test` postings). Maps each
     /// [`crate::CodeId`] the test suite entered to the test keys that entered
