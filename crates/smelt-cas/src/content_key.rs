@@ -103,8 +103,9 @@ impl Panic {
 /// Compilation target. §1.1: "Apple Silicon (arm64) + Linux arm64/x86-64".
 ///
 /// The triple is part of the key so a cross-compiled artifact never aliases its
-/// sibling target — a foundation of cross-host byte-identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// sibling target — a foundation of cross-host byte-identity. The order is
+/// the discriminant order, so a keyed table can sort `(target, path)` pairs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Target {
     /// `aarch64-apple-darwin`.
