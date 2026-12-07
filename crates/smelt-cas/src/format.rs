@@ -105,7 +105,7 @@ impl fmt::Display for Key {
 pub enum Tag {
     /// A whole blob whose key is the BLAKE3 of its payload.
     Blob = 1,
-    /// A [`crate::chunk`] manifest of content-defined chunks.
+    /// A [`crate::cut`] manifest of content-defined chunks.
     Chunked = 2,
     /// An ingot emitted by the codegen backend.
     Ingot = 3,
@@ -121,7 +121,7 @@ pub enum Tag {
     Manifest = 8,
     /// A grouped read-list of input digests, partitioned into the five
     /// plan-named groups (source, deps, env, link, flags). One root keeps every
-    /// listed record; [`crate::why`] diffs two read-lists group by group.
+    /// listed record; [`crate::explain`] diffs two read-lists group by group.
     ReadList = 9,
     /// An immutable `.rlib`. Eligible for hardlink restore.
     Rlib = 10,
