@@ -25,7 +25,14 @@
 //! steps 3–4). The front-end's source questions are a seam as well: the
 //! §2.3.3 `FileLoader` VFS answers `file_exists/read_file/read_binary_file`
 //! from the store arena under the plan's `source` read group, never from
-//! disk on the hot path ([`CasFileLoader`]). The durable file backend's arena can also
+//! disk on the hot path ([`CasFileLoader`]). The backend's metadata getters
+//! are a seam too: the §2.3.4 `MetadataLoader` bridge serves a dependency's
+//! `.rmeta` bytes from the store arena — zero disk I/O, at most one memcpy —
+//! while stating floor #1 honestly: the front-end still decodes them
+//! ([`CasMetadataLoader`]). The §2.3.5 `-Zincremental` session is a seam as
+//! well: the dep-graph image lives in the arena — RAM, not disk — serves
+//! warm while its recorded input keys stay committed, and reads as absent
+//! the moment an input retires ([`CasIncrSession`]). The durable file backend's arena can also
 //! live in one §1.3 `MAP_SHARED` mapping with the §2.3.6 open-path advice
 //! ([`MappedStore`]), byte-identical to the RAM and file arenas.
 
@@ -44,6 +51,7 @@ mod filemap;
 mod format;
 mod gc;
 mod image;
+mod incremental;
 mod index;
 mod ingest;
 mod ingot;
@@ -51,6 +59,7 @@ mod jobserver;
 #[cfg(target_os = "linux")]
 mod mapped;
 mod memory;
+mod metadata;
 mod model;
 mod release;
 mod remote;
@@ -98,6 +107,10 @@ pub use image::{
     Binding, EntryHandle, GOT_ENTRY_BYTES, Image, ImageLayout, ImageOp, ImagePlan, TEXT_BASE,
     drive_image, hot_patch_schedule, planted_publish_reorder,
 };
+pub use incremental::{
+    CasIncrSession, IncrReport, IncrViolation, SessionRecord, drive_incremental, incr_key,
+    incremental_schedule, planted_session_lost, planted_stale_session,
+};
 pub use index::lookup;
 pub use ingest::{
     DepKind, DepSpec, Graph, LockDependency, LockPackage, Lockfile, Manifest, Profile, TargetKind,
@@ -111,6 +124,7 @@ pub use jobserver::{
 #[cfg(target_os = "linux")]
 pub use mapped::MappedStore;
 pub use memory::MemoryStore;
+pub use metadata::{CasMetadataLoader, MetadataLoader};
 pub use model::ReferenceModel;
 pub use release::{Link, Release, ReleaseHeader};
 pub use remote::{
