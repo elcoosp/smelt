@@ -52,7 +52,7 @@ pub const RELEASE_LABEL: &str = "smelt release";
 pub struct ReleaseHeader {
     /// `"SMRX"`.
     pub magic: [u8; 4],
-    /// [`VERSION`].
+    /// [`crate::FORMAT_VERSION`].
     pub version: u32,
     /// Number of ingots in the body.
     pub ingot_count: u32,
