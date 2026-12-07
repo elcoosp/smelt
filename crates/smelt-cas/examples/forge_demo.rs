@@ -69,6 +69,8 @@ fn main() {
         slots: 64 * 1024,
         rodata: 4 * 1024,
         got_entries: 8,
+        data: 64,
+        unwind: 8192,
     };
     let mut image = smelt_cas::Image::in_memory(plan).expect("the demo plan fits");
     let mut builder = IngotBuilder::new(Key::of(b"demo callee"));
