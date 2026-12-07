@@ -5,9 +5,13 @@
 //! is a memory probe: interpolation over the segment index, then bisection.
 //! A commit flips the inactive head slot only after the segment digest and
 //! `CRC32C` are in place, so a torn write is ignored and never served.
-//! Around the store, the crate carries the plan's other stable seams:
-//! `smelt du`'s private-byte accounting counts shared clones once, and the
-//! remote CAS verifies a signed statement before a byte is fetched.
+//! Around the store, the crate carries the plan's other stable seams: the
+//! global jobserver caps every worker's front-end threads at `P_core_count`
+//! (§2.1), the two-phase FE/CG scheduler gates a crate's front-end on its
+//! dependencies' metadata — never their codegen — so codegen overlaps the
+//! next front-end (§2.3.6), `smelt du`'s private-byte accounting counts
+//! shared clones once, and the remote CAS verifies a signed statement before
+//! a byte is fetched.
 
 #![deny(clippy::pedantic)]
 
@@ -23,11 +27,13 @@ mod gc;
 mod image;
 mod index;
 mod ingot;
+mod jobserver;
 mod memory;
 mod model;
 mod release;
 mod remote;
 mod restore;
+mod sched;
 mod segment;
 mod sim;
 mod testsel;
@@ -56,6 +62,10 @@ pub use image::{
 };
 pub use index::lookup;
 pub use ingot::{Ingot, IngotBuilder, IngotHeader, Reloc, RelocKind, aarch64, x86_64};
+pub use jobserver::{
+    Grant, JobOp, JobReport, JobViolation, Jobserver, drive_jobs, jobserver_schedule,
+    planted_uncapped,
+};
 pub use memory::MemoryStore;
 pub use model::ReferenceModel;
 pub use release::{Link, Release, ReleaseHeader};
@@ -65,6 +75,10 @@ pub use remote::{
     planted_remote_signature, remote_forge_schedule, remote_schedule,
 };
 pub use restore::{Method, restore_record};
+pub use sched::{
+    Class, Phase, Run, SchedReport, SchedViolation, dag_schedule, drive_sched, node,
+    planted_partial_visible, planted_wrong_edge,
+};
 pub use sim::{Report, Violation, drive, planted_slot_crc, slot_crc_schedule};
 pub use testsel::{CodeId, Postings, Select, select};
 pub use watch::{Certificate, Watcher, no_op};
