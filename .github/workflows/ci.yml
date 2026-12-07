@@ -1,0 +1,31 @@
+name: ci
+
+# Gates over the workspace's pinned nightly (rust-toolchain.toml): fmt,
+# clippy pedantic, tests, benches. The driver slices are nightly-only by
+# the plan's own header ("pinned nightly, zero rustc source patches");
+# the rustc-dev component ships the rustc crates smelt-driver drives.
+on:
+  push:
+  pull_request:
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: "rustc-dev, rustfmt, clippy, llvm-tools-preview"
+      - name: install the pinned nightly and its components
+        run: rustup toolchain install
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::pedantic
+      - name: allow-attribute scan (must be empty)
+        run: |
+          grep -rnE '#!?\[(allow|expect)\(|cfg_attr\([^)]*_allow\(' src/ crates/ tests/ benches/ examples/ build.rs 2>/dev/null && exit 1 || true
+      - name: tests
+        run: cargo test --workspace --all-features
+      - name: benches
+        run: cargo test --workspace --benches --all-features
