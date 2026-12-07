@@ -32,6 +32,9 @@ pub enum Error {
     Signature,
     /// The statement body did not match the signed digest.
     Recompute,
+    /// A cold-tier record failed to decompress, or its frame did not match
+    /// the raw length it claims (§2.2.5 "Cold tier zstd").
+    Cold,
     /// A filesystem call failed. The string is the source message.
     Io(String),
     /// A record claimed a layout this decoder does not accept.
@@ -60,6 +63,7 @@ impl fmt::Display for Error {
             Self::Recompute => {
                 formatter.write_str("sampled recompute disagreed with the statement")
             }
+            Self::Cold => formatter.write_str("cold-tier record failed to decompress"),
             Self::Io(message) => formatter.write_str(message),
             Self::Layout => formatter.write_str("CAS record layout is not valid"),
             Self::NotFound => formatter.write_str("CAS key is not committed"),
