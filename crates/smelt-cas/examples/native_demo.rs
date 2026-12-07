@@ -16,8 +16,10 @@ fn main() {
     let first = drive_native(&op);
     println!("violations: {:?}", first.violations);
     println!(
-        "cache key {} · hit: {} (no cache record)",
-        first.key, first.hit
+        "cache key {} · recomputed {} · hit: {} (no cache record)",
+        first.key,
+        native_key(&op.compiler, &op.flags, &op.source),
+        first.hit
     );
 
     // The coordinator stores the ledger after the run; feeding it back as
@@ -81,5 +83,4 @@ fn main() {
         "planted missing link input caught: {:?}",
         planted_missing_link_input().violations
     );
-    let _ = native_key;
 }
