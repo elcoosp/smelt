@@ -34,6 +34,65 @@ use std::path::PathBuf;
 use rustc_driver_impl::catch_fatal_errors;
 use smelt_cas::{FileStore, Store};
 
+/// The QoS class the pool's spawn env pins this worker to (§2.3.6): the
+/// E-class slots run codegen, link, and IO, and their processes announce
+/// themselves with `SMELT_DRIVER_QOS=utility` so the worker loop drops its
+/// own priority before the first session. The P-class slots (FE) spawn
+/// without the variable and keep the default priority.
+const QOS_ENV: &str = "SMELT_DRIVER_QOS";
+
+/// Apply the announced QoS class to this process (§2.3.6: "QoS: macOS
+/// `pthread_set_qos_class_self_np(USER_INTERACTIVE)` FE / `UTILITY` CG;
+/// Linux `nice`/`SCHED_BATCH`"). A failure is honest and silent-never: the
+/// class is an optimization, not a correctness edge, so an OS that refuses
+/// the call only costs scheduling fairness — but the refusal is reported
+/// to stderr, never swallowed.
+fn apply_qos() {
+    let Ok(class) = std::env::var(QOS_ENV) else {
+        return;
+    };
+    if class != "utility" {
+        eprintln!("smelt-driver worker: unknown QOS class `{class}`; running at default priority");
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `nice(2)` and `sched_setScheduler(2)` touch only this
+        // process's scheduling parameters; no pointers, no invariants.
+        unsafe {
+            if libc::nice(10) == -1 {
+                eprintln!("smelt-driver worker: nice(10) refused; running at default priority");
+            }
+            let param = libc::sched_param { sched_priority: 0 };
+            if libc::sched_setscheduler(0, libc::SCHED_BATCH, &param) != 0 {
+                eprintln!(
+                    "smelt-driver worker: SCHED_BATCH refused; running at default priority"
+                );
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `pthread_set_qos_class_self_np` sets this thread's QoS;
+        // the out-parameter receives the prior class, and no invariants
+        // are involved.
+        unsafe {
+            let mut prior: u32 = 0;
+            let status = libc::pthread_set_qos_class_self_np(libc::QOS_CLASS_UTILITY, 0);
+            let _ = &mut prior;
+            if status != 0 {
+                eprintln!(
+                    "smelt-driver worker: pthread_set_qos_class_self_np refused; running at                      default priority"
+                );
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        eprintln!("smelt-driver worker: no QOS mapping for this platform; running at default priority");
+    }
+}
+
 use crate::proto::{Job, Outcome, Report, Request, read_request, write_handshake, write_outcome};
 use crate::vfs::{RamVfs, materialize};
 
@@ -100,6 +159,9 @@ impl rustc_driver_impl::Callbacks for SessionCallbacks {
 /// reported its [`Outcome::Err`] first, then exits nonzero so the
 /// coordinator respawns the process — §2.3.2).
 pub fn run_worker(input: &mut impl BufRead, output: &mut impl Write, env: &WorkerEnv) -> i32 {
+    // §2.3.6: an E-class slot's process drops its priority before its
+    // first session, so its CG work never starves a P-class front-end.
+    apply_qos();
     // The protocol-version handshake (§2.3.1): one line before the first
     // request, so a version mismatch fails loudly instead of mis-framing.
     if write_handshake(output).is_err() {
