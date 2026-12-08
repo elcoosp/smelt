@@ -65,7 +65,7 @@ fn dispatch(argv: &[OsString]) -> i32 {
                 1
             }
         },
-        Command::Why { package } => match why::run(package.clone()) {
+        Command::Why { package } => match why::run(package.as_deref()) {
             Ok(report) => {
                 print!("{report}");
                 0
