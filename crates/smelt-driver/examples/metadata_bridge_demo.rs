@@ -60,7 +60,7 @@ fn build_targets() {
             .current_dir(&root)
             .status()
             .expect("cargo runs");
-        assert!(built.success(), "{:?} builds", args);
+        assert!(built.success(), "{args:?} builds");
     }
 }
 
