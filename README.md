@@ -53,6 +53,19 @@ processes and Chase-Lev deques, `kqueue`).
   `smelt-cas` accounting cores; the pending commands name their roadmap row.
 - `crates/smelt/fixtures/two_crate/` — the 2-crate fixture the M2 slice-1
   acceptance compiles through real workers.
+- `crates/smelt-codegen/` — the one backend (§2.4, order W11): the
+  `-Zcodegen-backend` plugin dylib (`__rustc_codegen_backend`), the D-03
+  `SMELT_CAS` handle contract, the §2.3.4 `metadata_loader()` bridge (W08
+  populates it), and the §2.4.5 per-crate fallback record the driver
+  verifies before re-invoking stock rustc. The empty Forge subset
+  (D-04) falls back per crate; the build lands byte-identically to the
+  stock path (`tests/m2_plugin_load.rs` pins the acceptance).
+- `crates/xtask/` — the workspace task runner (§4.3, order W02): the
+  deterministic corpus generator behind CORPUS-50/CORPUS-300
+  (`corpus gen --crates 50 --loc 10000 --fanin 3`, byte-for-byte
+  reproducible, layered DAG, no proc-macros) and the bounds harness
+  skeleton (`bounds [--check]` runs the cas benches and records
+  `perf/bounds.json` with the INV-12 tuple per row).
 
 ## Commands
 
@@ -66,6 +79,10 @@ cargo run -p smelt -- du <dir>          # §1.4 filesystem accounting (M1)
 cargo run -p smelt -- build             # compile the unit graph through the worker pool (M2 slice 1)
 cargo run -p smelt -- why [crate]       # explain a rerun from recorded reads (M2 slice 1)
 cargo run -p smelt --example du_command_demo      # the du command surface demo
+
+cargo run -p xtask -- corpus gen --crates 50 --loc 10000 --fanin 3  # §4.3 CORPUS-50 (W02)
+cargo run -p xtask -- bounds --check          # run the cas benches, record perf/bounds.json (W02)
+cargo run -p xtask --example corpus_demo      # the corpus generator demo
 ```
 
 Toolchain: `rust-toolchain.toml` pins nightly (the plan's own header: "pinned
