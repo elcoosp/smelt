@@ -22,5 +22,13 @@ crate-type = ["lib", "dylib"]
 name = "record"
 harness = false
 
+[[bench]]
+name = "metadata"
+harness = false
+
+[[bench]]
+name = "identity"
+harness = false
+
 [lints]
 workspace = true
