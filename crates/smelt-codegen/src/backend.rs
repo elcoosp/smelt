@@ -127,15 +127,47 @@ impl CodegenBackend for SmeltBackend {
                 .emit();
             tcx.sess.dcx().abort_if_errors();
         }
-        // §2.4.5: the whole crate's CG falls back — one diagnostic, one
-        // recorded reason, and the driver re-invokes without this plugin.
-        tcx.sess
-            .dcx()
-            .struct_err(format!(
-                "smelt-codegen: empty forge subset — `{crate_name}` falls back to stock LLVM \
-                 (§2.4.5); the reason is recorded under the plugin fallback key"
-            ))
-            .emit();
+        // §2.4.3/§2.4.4 (W12): the D-04 v1 subset attempts the real emit
+        // before the §2.4.5 fallback hands CG to stock rustc. A covered
+        // crate's ingots join the evidence store (one `Tag::Ingot` per
+        // body under its compile key, one `Tag::IngotIndex` for the set);
+        // an unsupported body records its reason through the fallback.
+        // Either way the stock rlib remains the artifact of record until
+        // W16's image links ingots (§1.4's slice reality) — the fallback
+        // diagnostic names which class fired.
+        match crate::forge::crate_ingots(tcx) {
+            Ok(ingots) => {
+                let count = ingots.ingots().len();
+                let tier = crate::identity::tier_of(tcx);
+                if let Err(error) = handle::record_ingots(&crate_name, &ingots) {
+                    tcx.sess
+                        .dcx()
+                        .struct_err(format!(
+                            "smelt-codegen: the ingot records for `{crate_name}` failed to \
+                             write: {error}"
+                        ))
+                        .emit();
+                    tcx.sess.dcx().abort_if_errors();
+                }
+                tcx.sess
+                    .dcx()
+                    .struct_err(format!(
+                        "smelt-codegen: forge emitted {count} ingots for `{crate_name}` at \
+                         the {tier:?} tier (§2.4.4); the stock rlib remains the artifact of \
+                         record until W16 links ingots, so the crate falls back (§2.4.5)"
+                    ))
+                    .emit();
+            }
+            Err(reason) => {
+                tcx.sess
+                    .dcx()
+                    .struct_err(format!(
+                        "smelt-codegen: `{crate_name}` falls back to stock LLVM (§2.4.5): \
+                         {reason}"
+                    ))
+                    .emit();
+            }
+        }
         tcx.sess.dcx().abort_if_errors();
         unreachable!("abort_if_errors raises a fatal error before codegen continues");
     }
