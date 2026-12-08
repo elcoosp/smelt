@@ -30,9 +30,11 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use smelt_cas::{
-    Error, FallbackRecord, FileStore, IdentityRecord, Key, Store, Tag, crate_identity_key,
-    metadata_serve_key, plugin_fallback_key,
+    CrateIngotIndex, Error, FallbackRecord, FileStore, IdentityRecord, Ingot, Key, Store, Tag,
+    crate_identity_key, crate_ingot_index_key, metadata_serve_key, plugin_fallback_key,
 };
+
+use crate::forge::CrateIngots;
 
 /// The arena path the coordinator handed this process (§2.4.1: the
 /// coordinator sets `SMELT_CAS=<arena path>`). Resolved once, process
@@ -151,6 +153,109 @@ pub fn record_identity(crate_name: &str, record: &IdentityRecord) -> Result<(), 
     })?;
     let mut store = open_or_create(path)?;
     record_identity_at(&mut store, crate_name, record)
+}
+
+/// Write the crate's W12 ingot set into `store` (§2.4.4): one `Tag::Ingot`
+/// record per emitted body, keyed by the ingot's own §2.4.2 compile key
+/// (the header vouches for it, INV-01), plus the crate's `Tag::IngotIndex`
+/// under [`crate_ingot_index_key`] — the sorted key set the acceptance and
+/// the coordinator read. A new derivation replaces the index; the ingot
+/// records themselves are content-keyed, so a re-emission of the same
+/// body writes the same bytes at the same address.
+///
+/// # Errors
+///
+/// Returns the store's failure, rendered with its context.
+pub fn record_ingots_at(
+    store: &mut FileStore,
+    crate_name: &str,
+    ingots: &CrateIngots,
+) -> Result<(), String> {
+    for (key, ingot) in ingots.ingots() {
+        store
+            .insert(*key, Tag::Ingot.pack(false), &ingot.to_bytes())
+            .map_err(|error| format!("the ingot record failed to insert: {error}"))?;
+    }
+    let index = CrateIngotIndex::new(ingots.ingots().iter().map(|(key, _)| *key).collect());
+    let encoded = index
+        .encode()
+        .map_err(|error| format!("the ingot index failed to encode: {error}"))?;
+    store
+        .insert(
+            crate_ingot_index_key(crate_name),
+            Tag::IngotIndex.pack(false),
+            &encoded,
+        )
+        .map_err(|error| format!("the ingot index failed to insert: {error}"))?;
+    store
+        .commit()
+        .map_err(|error| format!("the ingot records failed to commit: {error}"))?;
+    store
+        .flush()
+        .map_err(|error| format!("the ingot records failed to flush: {error}"))
+}
+
+/// The env-edge wrapper the backend's `codegen_crate` calls: resolve
+/// `SMELT_FALLBACKS`, open or recreate the store (the same torn-file
+/// recovery `record_fallback` applies, §3.6 invariant 5), and write the
+/// crate's ingot set.
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the missing variable or the store's
+/// failure.
+pub fn record_ingots(crate_name: &str, ingots: &CrateIngots) -> Result<(), String> {
+    let path = fallbacks_path().ok_or_else(|| {
+        "smelt-codegen: SMELT_FALLBACKS is not set; the coordinator names the records store"
+            .to_owned()
+    })?;
+    let mut store = open_or_create(path)?;
+    record_ingots_at(&mut store, crate_name, ingots)
+}
+
+/// The ingot index the plugin last emitted for `crate_name` from `store`,
+/// or `None` when the crate carries none (a fallen-back crate emits no
+/// ingots, §2.4.5).
+///
+/// # Errors
+///
+/// Returns the store's read failure; a missing store reads as `Ok(None)`.
+pub fn ingot_index_at(
+    store: &FileStore,
+    crate_name: &str,
+) -> Result<Option<CrateIngotIndex>, String> {
+    let Some((_, bytes)) = store
+        .get(&crate_ingot_index_key(crate_name))
+        .map_err(|error| format!("the ingot index failed to read: {error}"))?
+    else {
+        return Ok(None);
+    };
+    CrateIngotIndex::decode(&bytes)
+        .map(Some)
+        .map_err(|error| format!("the ingot index failed to decode: {error}"))
+}
+
+/// The ingot record `key` names in `store`, or `None` when no such record
+/// exists.
+///
+/// # Errors
+///
+/// Returns the store's read failure; a missing record reads as `Ok(None)`.
+pub fn ingot_at(store: &FileStore, key: &Key) -> Result<Option<Ingot>, String> {
+    let Some((tag, bytes)) = store
+        .get(key)
+        .map_err(|error| format!("the ingot record failed to read: {error}"))?
+    else {
+        return Ok(None);
+    };
+    let (kind, _) = Tag::unpack(tag)
+        .ok_or_else(|| "the record at an ingot key carries an unknown tag".to_owned())?;
+    if kind != Tag::Ingot {
+        return Err("the record at an ingot key is not an ingot".to_owned());
+    }
+    Ingot::from_bytes(&bytes)
+        .map(Some)
+        .map_err(|error| format!("the ingot record failed to decode: {error}"))
 }
 
 /// The identity record the plugin last derived for `crate_name` from
