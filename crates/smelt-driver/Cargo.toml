@@ -10,6 +10,11 @@ description = "SMELT-CORE's resident compile driver (§2.3): N persistent worker
 [dependencies]
 smelt-cas = { path = "../smelt-cas" }
 toml.workspace = true
+crossbeam-deque.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+xtask = { path = "../xtask" }
 
 [lib]
 name = "smelt_driver"
@@ -21,6 +26,10 @@ path = "src/main.rs"
 
 [[bench]]
 name = "reentry"
+harness = false
+
+[[bench]]
+name = "sched"
 harness = false
 
 [lints]
