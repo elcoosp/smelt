@@ -15,8 +15,11 @@
 //! Slice scope (row M2): the units are workspace lib targets with default
 //! `src/lib.rs` roots; each compile emits `--emit=link,metadata`, the
 //! `.rmeta` joins the shared arena under the output rlib's path (§2.3.4's
-//! ingest, W08), and the `-Zcodegen-backend` plugin is attempted per unit
-//! with a recorded fallback re-invoking stock LLVM (§2.4.5, W11). The
+//! ingest, W08), the `-Zcodegen-backend` plugin is attempted per unit
+//! with a recorded fallback re-invoking stock LLVM (§2.4.5, W11), and
+//! every session compiles with `-Cincremental` over the per-root RAM
+//! directory ([`incremental_root`], §2.3.5 W09) so a warm session loads
+//! the dep-graph its predecessor saved. The
 //! FE/CG two-phase scheduler (§2.3.6), Forge's real emit (W12), and
 //! release linking (§2.5.6) are later slices of the same row.
 
@@ -89,11 +92,36 @@ fn fallbacks_path(arena: &Path) -> PathBuf {
         .join("fallbacks.cas")
 }
 
+/// The per-root incremental directory (§2.3.5, D-07): beside the build's
+/// own outputs (`target/smelt/incremental`), so the store shares the
+/// outputs' filesystem. Measured constraint: rustc's work-product reuse
+/// breaks when the incremental store sits on a *different* filesystem
+/// than the outputs — a warm session whose cached objects live on tmpfs
+/// while the rlib lands on disk recomputes codegen every time (the
+/// cached object's mtime moves). D-07 prefers a RAM directory; on this
+/// kernel that preference defeats the reuse the same subsection exists
+/// for, so the store lives beside the outputs and the RAM residency is
+/// the plan drift §5 W09's completion notes report. Keyed by the build
+/// root by construction (the store is inside it), so two checkouts never
+/// share one while every build of one root re-opens the same store. The
+/// worker creates the directory when missing and never deletes it;
+/// superseded stores are the M4 `smelt gc` row's reaping business, and a
+/// killed worker leaves nothing behind because the directory is shared,
+/// not per session.
+#[must_use]
+pub fn incremental_root(root: &Path) -> PathBuf {
+    root.join("target/smelt/incremental")
+}
+
 /// The persistent worker pool (§2.3.1): up to N processes, spawned on
 /// demand, driven one job at a time, respawned on death.
 pub struct Pool {
     driver: PathBuf,
     arena: PathBuf,
+    /// The per-root RAM incremental directory every worker compiles with
+    /// (§2.3.5, D-07); it rides the spawn env, not the job, so a worker's
+    /// every session re-opens the same dep-graph store.
+    incremental: PathBuf,
     slots: Vec<Option<WorkerProc>>,
     next: usize,
 }
@@ -103,12 +131,14 @@ impl Pool {
     /// spawn on the first job that reaches their slot, so an idle pool
     /// holds no arena mappings. The fallback records store (§2.4.5) is
     /// derived from the arena's directory, exactly as the workers will
-    /// find it.
+    /// find it, and the incremental directory (§2.3.5) is the coordinator's
+    /// per-root RAM store.
     #[must_use]
-    pub fn new(driver: &Path, arena: &Path, count: usize) -> Self {
+    pub fn new(driver: &Path, arena: &Path, incremental: &Path, count: usize) -> Self {
         Self {
             driver: driver.to_path_buf(),
             arena: arena.to_path_buf(),
+            incremental: incremental.to_path_buf(),
             slots: (0..count).map(|_| None).collect(),
             next: 0,
         }
@@ -194,6 +224,9 @@ impl Pool {
             // under `SMELT_CAS`, and the fallback records store beside it.
             .env("SMELT_CAS", &self.arena)
             .env("SMELT_FALLBACKS", fallbacks_path(&self.arena))
+            // §2.3.5 (W09): the coordinator names the per-root RAM
+            // incremental directory; every session re-opens its dep-graph.
+            .env("SMELT_DRIVER_INCREMENTAL_DIR", &self.incremental)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -591,7 +624,13 @@ fn drive_units(
     // dependents' `deps` group folds in.
     let mut metadata: BTreeMap<usize, (PathBuf, Key)> = BTreeMap::new();
     let driver = pass.request.driver.clone().unwrap_or_else(driver_binary);
-    let mut pool = Pool::new(&driver, arena_path, pass.request.workers.max(1));
+    let incremental = incremental_root(&pass.request.root);
+    let mut pool = Pool::new(
+        &driver,
+        arena_path,
+        &incremental,
+        pass.request.workers.max(1),
+    );
     let mut already_built = prior.is_some();
     for &index in pass.lib_units {
         let unit = &pass.graph.units()[index];
