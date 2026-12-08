@@ -240,8 +240,9 @@ mod tests {
 
     #[test]
     fn roadmap_rows_match_the_4_2_table() {
-        // §4.2: M2 driver (build/why), M3 image (run), M4 gc, M5 tests,
-        // M6 watch. `du` is row M1 and must report itself real.
+        // §4.2: the M2 driver slice landed (`build`/`why` are real), so both
+        // must report themselves real like `du` (row M1); run/gc/test/watch
+        // name the rows that still own them (M3–M6).
         assert_eq!(
             Command::Du {
                 dir: PathBuf::new()
@@ -249,7 +250,7 @@ mod tests {
             .roadmap_row(),
             None
         );
-        assert_eq!(Command::Build.roadmap_row(), Some("M2"));
+        assert_eq!(Command::Build.roadmap_row(), None);
         assert_eq!(Command::Run.roadmap_row(), Some("M3"));
         assert_eq!(Command::Gc.roadmap_row(), Some("M4"));
         assert_eq!(Command::Test.roadmap_row(), Some("M5"));
