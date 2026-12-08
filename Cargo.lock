@@ -267,6 +267,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "smelt-image"
+version = "1.0.0"
+dependencies = [
+ "smelt-cas",
+ "smelt-driver",
+]
+
+[[package]]
 name = "syn"
 version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
