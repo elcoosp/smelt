@@ -56,6 +56,7 @@ fn emit_fixture(target: Target) -> Ingot {
     emit(
         &forge_schedule(),
         &fixture_id(7),
+        Tier::Dev,
         CALLER_SYMBOL,
         target,
         Panic::Unwind,
@@ -202,6 +203,7 @@ fn the_isel_subset_asserts_its_base_words() {
     let code = emit(
         &body,
         &id,
+        Tier::Dev,
         1,
         Target::LinuxArm64,
         Panic::Unwind,
@@ -229,6 +231,7 @@ fn the_isel_subset_asserts_its_base_words() {
     let code = emit(
         &body,
         &id,
+        Tier::Dev,
         1,
         Target::LinuxArm64,
         Panic::Unwind,
@@ -257,6 +260,7 @@ fn the_isel_subset_asserts_its_base_words() {
     let code = emit(
         &body,
         &id,
+        Tier::Dev,
         1,
         Target::LinuxArm64,
         Panic::Unwind,
@@ -293,6 +297,7 @@ fn branches_encode_position_independently() {
     let code = emit(
         &body,
         &id,
+        Tier::Dev,
         1,
         Target::LinuxArm64,
         Panic::Unwind,
@@ -320,6 +325,7 @@ fn branches_encode_position_independently() {
     let code = emit(
         &body,
         &id,
+        Tier::Dev,
         1,
         Target::LinuxArm64,
         Panic::Unwind,
@@ -339,6 +345,7 @@ fn branches_encode_position_independently() {
     let code = emit(
         &body,
         &id,
+        Tier::Dev,
         1,
         Target::LinuxArm64,
         Panic::Unwind,
@@ -445,6 +452,7 @@ fn the_same_body_emits_byte_identical_ingots() {
     let aborted = emit(
         &forge_schedule(),
         &fixture_id(7),
+        Tier::Dev,
         CALLED_SYMBOL,
         Target::LinuxArm64,
         Panic::Abort,
@@ -562,6 +570,7 @@ fn the_forged_ingot_links_into_the_image_and_publishes_through_the_got() {
     let patched = emit(
         &forge_schedule(),
         &fixture_id(8),
+        Tier::Dev,
         CALLER_SYMBOL,
         Target::LinuxArm64,
         Panic::Unwind,
@@ -628,4 +637,71 @@ fn the_report_reports_the_pipeline_facts() {
         assert!(report.code_len > 0);
         assert_eq!(report.relocs, 1, "the fixture makes exactly one call");
     }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn the_x86_forged_call_pair_executes_through_the_image() {
+    // §2.4.3's interim encoder-level execution pin, and the regression
+    // control for the two-operand IMUL: the -O0 pipeline emits a callee
+    // (`const 17; ret`) and a caller (`call; const 2; mul; ret`), the §2.5.6
+    // dev link patches the caller's `CALL rel32` span in place, and the
+    // §2.5.4 GOT release store publishes both entries. Executing the pair
+    // through the image must compute 17 * 2 — a wrong Mul encoding (the
+    // destination register multiplied instead of the source operand)
+    // returns garbage and is caught here, not on the target.
+    const CALLEE: u64 = 0xAA;
+
+    let mut body = Body::new(0);
+    let zero = body.push(Inst::const_(0, 0));
+    let other = body.push(Inst::const_(0, 0));
+    let call_site = body.push(Inst::call(0, CALLEE, zero, other));
+    let two = body.push(Inst::const_(0, 2));
+    let product = body.push(Inst::mul(0, call_site, two));
+    body.push(Inst::ret(0, product));
+
+    let emitted_caller = emit(
+        &body,
+        &fixture_id(1),
+        Tier::Dev,
+        0xBB,
+        Target::LinuxX86_64,
+        Panic::Unwind,
+        Producer::new(1),
+    )
+    .expect("the caller emits");
+    let mut callee_body = Body::new(0);
+    let seventeen = callee_body.push(Inst::const_(0, 17));
+    callee_body.push(Inst::ret(0, seventeen));
+    let emitted_leaf = emit(
+        &callee_body,
+        &fixture_id(2),
+        Tier::Dev,
+        CALLEE,
+        Target::LinuxX86_64,
+        Panic::Unwind,
+        Producer::new(1),
+    )
+    .expect("the callee emits");
+
+    let plan = ImagePlan {
+        slots: 3 * 4096,
+        rodata: 2 * 4096,
+        got_entries: 8,
+        data: 64,
+        unwind: 8192,
+    };
+    let mut image = smelt_cas::Image::dual_mapped(plan).expect("the dual map opens");
+    // Callees link before callers: the caller's CALL span names a symbol
+    // the image must have bound.
+    image.link(&emitted_leaf).expect("the callee links");
+    image.link(&emitted_caller).expect("the caller links");
+    let handle = image.entry_handle(0xBB).expect("the caller published");
+    assert_eq!(
+        handle.call_x86_64(),
+        34,
+        "the forged call pair computes 17 * 2 (INV-03's bytes are the plan's)"
+    );
+    let callee_handle = image.entry_handle(CALLEE).expect("the callee published");
+    assert_eq!(callee_handle.call_x86_64(), 17, "the callee computes 17");
 }
