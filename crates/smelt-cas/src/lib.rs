@@ -129,7 +129,7 @@ pub use engine::Store;
 pub use error::Error;
 pub use fallback::{
     Backend, FallbackRecord, FallbackReport, FallbackViolation, drive_fallback, fallback_key,
-    fallback_schedule, planted_stock_ingot, planted_unrecorded,
+    fallback_schedule, planted_stock_ingot, planted_unrecorded, plugin_fallback_key,
 };
 pub use filemap::FileStore;
 pub use forge::{
