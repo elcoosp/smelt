@@ -7,3 +7,8 @@ ship.toml
 
 # Generated measurement artifacts — the bounds harness writes here at run time (W02/W31).
 /perf
+
+# The INV-01 control (`an_unrecorded_failure_is_never_honored`) feeds rustc a
+# non-dylib backend on purpose; the fatal abort dumps a core file beside the
+# process's working directory, and the dump is debris, never evidence.
+core
