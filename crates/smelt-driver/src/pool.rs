@@ -35,8 +35,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use smelt_cas::{
-    Class, Error, FileStore, Graph, Key, Lockfile, Manifest, MappedStore, Profile, ReadList,
-    Store, Tag, TargetKind, Unit, explain,
+    Class, Error, FileStore, Graph, Key, Lockfile, Manifest, MappedStore, Profile, ReadList, Store,
+    Tag, TargetKind, Unit, explain,
 };
 
 use crate::proto::{Job, Outcome, Request, read_handshake, read_outcome, write_request};
@@ -127,7 +127,7 @@ pub fn incremental_root(root: &Path) -> PathBuf {
 /// The persistent worker pool (§2.3.1): up to N processes, spawned on
 /// demand, driven one job at a time, respawned on death. Slots carry a
 /// [`Class`] (§2.3.6: P-cores front FE, E-cores run CG — the class pins
-/// the spawned worker's OS QoS, and the scheduler routes nodes by it).
+/// the spawned worker's OS `QoS`, and the scheduler routes nodes by it).
 pub struct Pool {
     driver: PathBuf,
     arena: PathBuf,
@@ -137,7 +137,7 @@ pub struct Pool {
     incremental: PathBuf,
     /// Each slot's core class (§2.3.6): the first `ceil(n/2)` slots are
     /// P-class (FE-preferred), the rest E-class (CG, spawned under the
-    /// platform's low-priority QoS).
+    /// platform's low-priority `QoS`).
     classes: Vec<Class>,
     slots: Vec<Option<WorkerProc>>,
     /// Spawn generation per slot: bumped at every retire, matched against
@@ -158,19 +158,13 @@ impl Pool {
     /// find it, and the incremental directory (§2.3.5) is the coordinator's
     /// per-root RAM store. Half the slots (rounded up) are P-class — the
     /// FE-preferred side §2.3.6 pins — and their spawned processes carry
-    /// the default OS priority; the rest spawn at the E-class QoS.
+    /// the default OS priority; the rest spawn at the E-class `QoS`.
     #[must_use]
     pub fn new(driver: &Path, arena: &Path, incremental: &Path, count: usize) -> Self {
         let count = count.max(1);
         let fe_slots = count - count / 2;
         let classes = (0..count)
-            .map(|slot| {
-                if slot < fe_slots {
-                    Class::P
-                } else {
-                    Class::E
-                }
-            })
+            .map(|slot| if slot < fe_slots { Class::P } else { Class::E })
             .collect();
         let (sender, receiver) = mpsc::channel();
         Self {
@@ -192,7 +186,7 @@ impl Pool {
         self.classes.len()
     }
 
-    /// Each slot's core class (§2.3.6 QoS pin: FE runs on P, CG on E).
+    /// Each slot's core class (§2.3.6 `QoS` pin: FE runs on P, CG on E).
     #[must_use]
     pub fn classes(&self) -> &[Class] {
         &self.classes
@@ -202,6 +196,12 @@ impl Pool {
     /// two-phase scheduler's dispatch edge). The worker spawns on the
     /// first job that reaches the slot; a write to a dead worker retires
     /// and respawns it once (§2.3.2) before the send is reported failed.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `slot` is outside the pool's range, or when the slot's
+    /// entry went missing right after the spawn filled it — the send loop
+    /// fills the slot immediately, so the latter is an invariant breach.
     ///
     /// # Errors
     ///
@@ -213,10 +213,7 @@ impl Pool {
             if self.slots[slot].is_none() {
                 self.spawn_worker(slot)?;
             }
-            let worker = self
-                .slots[slot]
-                .as_mut()
-                .expect("the slot was just filled");
+            let worker = self.slots[slot].as_mut().expect("the slot was just filled");
             if write_request(&mut worker.stdin, &Request::Run(job.clone())).is_err()
                 || worker.stdin.flush().is_err()
             {
@@ -254,8 +251,9 @@ impl Pool {
                         return Some((slot, outcome));
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => return None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                    return None;
+                }
             }
         }
     }
@@ -274,10 +272,8 @@ impl Pool {
                 let _ = worker.child.wait();
             }
         }
-        for handle in self.reader.drain(..) {
-            if let Some(handle) = handle {
-                let _ = handle.join();
-            }
+        for handle in self.reader.drain(..).flatten() {
+            let _ = handle.join();
         }
         Ok(())
     }
@@ -300,7 +296,7 @@ impl Pool {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        // §2.3.6 QoS classes: the E-class slot's process announces itself
+        // §2.3.6 `QoS` classes: the E-class slot's process announces itself
         // and the worker loop drops its own priority (Linux nice +
         // `SCHED_BATCH`, macOS `pthread_set_qos_class_self_np`); the
         // P-class slot keeps the default so the front-ends it hosts are
@@ -334,21 +330,27 @@ impl Pool {
         // another slot's front-end is already done. The epoch tags every
         // report; a retired worker's reports are dropped by [`Pool::poll`].
         let sender = self.sender.clone();
-        let handle = std::thread::spawn(move || loop {
-            match read_outcome(&mut buffered) {
-                Ok(outcome) => {
-                    if sender.send((slot, epoch, Ok(outcome))).is_err() {
+        let handle = std::thread::spawn(move || {
+            loop {
+                match read_outcome(&mut buffered) {
+                    Ok(outcome) => {
+                        if sender.send((slot, epoch, Ok(outcome))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = sender.send((slot, epoch, Err(error)));
                         break;
                     }
-                }
-                Err(error) => {
-                    let _ = sender.send((slot, epoch, Err(error)));
-                    break;
                 }
             }
         });
         self.reader[slot] = Some(handle);
-        self.slots[slot] = Some(WorkerProc { child, stdin, epoch });
+        self.slots[slot] = Some(WorkerProc {
+            child,
+            stdin,
+            epoch,
+        });
         Ok(())
     }
 
@@ -723,7 +725,9 @@ fn drive_units(
 }
 
 /// Hash every lib unit's source into the shared arena and return the
-/// per-unit (path, key) tables (§1.4 build step 2).
+/// per-unit (name, key) tables (§1.4 build step 2). The table's names are
+/// the canonical VFS spellings ([`unit_source_name`]), not the checkout's
+/// absolute paths — the compile's path surface is checkout-free.
 fn ingest_sources(
     arena: &mut MappedStore,
     root: &Path,
@@ -740,7 +744,7 @@ fn ingest_sources(
         if !arena.contains(&key)? {
             arena.insert(key, Tag::Blob.pack(false), &bytes)?;
         }
-        unit_sources.insert(index, vec![(source_path, key)]);
+        unit_sources.insert(index, vec![(unit_source_name(&unit.package), key)]);
     }
     Ok(unit_sources)
 }
@@ -959,19 +963,34 @@ fn visit(units: &[Unit], index: usize, done: &mut [bool], order: &mut Vec<usize>
     order.push(index);
 }
 
-/// A lib unit's default source root (slice 1: the cargo default layout).
+/// A lib unit's default source root (slice 1: the cargo default layout):
+/// the absolute path the coordinator ingests the file from.
 pub(crate) fn unit_source_path(root: &Path, package: &str) -> PathBuf {
     root.join(package).join("src/lib.rs")
+}
+
+/// The canonical source name the compile sees (§2.3.3): the package's
+/// default source root, spelled relative to the checkout root. The bytes
+/// come from the CAS arena through the VFS, so the name is the stable
+/// address inside the session's path→key table — identical in every
+/// checkout, which is what makes a compiled record's bytes a function of
+/// content alone (the W15 cross-checkout identity; INV-04's edit
+/// invariance across the checkout axis). The compiler's process directory
+/// stays the coordinator's, so a relative name never resolves against the
+/// checkout's own absolute path.
+pub(crate) fn unit_source_name(package: &str) -> PathBuf {
+    Path::new(package).join("src/lib.rs")
 }
 
 /// The rustc argv one unit compiles with (without `argv[0]`): the stock
 /// LLVM fallback path, one rlib and one standalone `.rmeta` per unit
 /// (§2.4.5; the W08 metadata ingest reads the second output into the arena).
+/// The source rides under its canonical name — the compile's inputs are
+/// the arena's records, never the checkout's disk paths.
 pub(crate) fn rustc_args(
     unit: &Unit,
     deps: &[(String, PathBuf)],
     out_dir: &Path,
-    root: &Path,
     emit: &str,
 ) -> Vec<String> {
     let mut args = vec![
@@ -992,7 +1011,7 @@ pub(crate) fn rustc_args(
         format!("dependency={}", out_dir.display()),
         "-Cdebuginfo=0".to_owned(),
         "-Copt-level=0".to_owned(),
-        unit_source_path(root, &unit.package).display().to_string(),
+        unit_source_name(&unit.package).display().to_string(),
     ];
     for (name, rlib) in deps {
         args.push("--extern".to_owned());
