@@ -593,6 +593,106 @@ pub mod x86_64 {
     }
 }
 
+/// The domain label a crate's ingot index keys itself under (§2.4.4/W12).
+/// The crate name discriminates: two crates never alias their indexes.
+pub const INGOT_INDEX_LABEL: &str = "smelt ingot index 1";
+
+/// The CAS key of one crate's ingot index (§2.4.4, W12): the backend
+/// emits one `Tag::Ingot` record per forge-covered body, keyed by the
+/// §2.4.2 compile identity, and one `Tag::IngotIndex` record naming the
+/// crate's emitted set. Domain-separated so an index never aliases a
+/// content-addressed ingot or a certificate.
+#[must_use]
+pub fn crate_ingot_index_key(crate_name: &str) -> Key {
+    Key::domain(INGOT_INDEX_LABEL, &[crate_name.as_bytes()])
+}
+
+/// A crate's ingot index: the sorted, deduplicated set of compile keys the
+/// backend's W12 emit produced for the crate's forge-covered bodies
+/// (§2.4.4 "Emit `IngotHeader + code + Reloc[] + rodata + unwind +
+/// stackmap` into the CAS"). No item names and no item order — the same
+/// discipline the §2.4.2 identity record keeps (INV-03/INV-04).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CrateIngotIndex {
+    keys: Vec<Key>,
+}
+
+impl CrateIngotIndex {
+    /// An index over `keys`: sorted and deduplicated (INV-03 — the
+    /// encoding is deterministic).
+    #[must_use]
+    pub fn new(mut keys: Vec<Key>) -> Self {
+        keys.sort_unstable();
+        keys.dedup();
+        Self { keys }
+    }
+
+    /// The indexed ingot keys, in increasing order.
+    #[must_use]
+    pub fn keys(&self) -> &[Key] {
+        &self.keys
+    }
+
+    /// Encode the index: magic, wire version, count, then the keys in
+    /// increasing order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Overflow`] when the key count does not fit the
+    /// field that stores it — an honest error, never a silently clamped
+    /// count.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::with_capacity(12 + self.keys.len() * 32);
+        out.extend_from_slice(&INGOT_INDEX_MAGIC);
+        out.extend_from_slice(&INGOT_INDEX_VERSION.to_le_bytes());
+        let count = u32::try_from(self.keys.len()).map_err(|_| Error::Overflow)?;
+        out.extend_from_slice(&count.to_le_bytes());
+        for key in &self.keys {
+            out.extend_from_slice(key.as_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Decode an index written by [`CrateIngotIndex::encode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] when the bytes end mid-record, and
+    /// [`Error::Integrity`] when the magic or wire version is not one this
+    /// crate writes — a torn or foreign record is an error, never silent
+    /// bytes (§3.6 invariant 5).
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let head = bytes.get(..12).ok_or(Error::Truncated)?;
+        if head[..4] != INGOT_INDEX_MAGIC {
+            return Err(Error::Integrity);
+        }
+        let mut version = [0_u8; 4];
+        version.copy_from_slice(&head[4..8]);
+        if u32::from_le_bytes(version) != INGOT_INDEX_VERSION {
+            return Err(Error::Integrity);
+        }
+        let mut count = [0_u8; 4];
+        count.copy_from_slice(&head[8..12]);
+        let count = u32::from_le_bytes(count) as usize;
+        let mut keys = Vec::with_capacity(count.min(4096));
+        let mut at = 12;
+        for _ in 0..count {
+            let raw = bytes.get(at..at + 32).ok_or(Error::Truncated)?;
+            let mut slot = [0_u8; 32];
+            slot.copy_from_slice(raw);
+            keys.push(Key::from_bytes(slot));
+            at += 32;
+        }
+        Ok(Self { keys })
+    }
+}
+
+/// On-media magic for an ingot index: `SMII`, "smelt ingot index".
+const INGOT_INDEX_MAGIC: [u8; 4] = *b"SMII";
+
+/// The ingot index's wire format version.
+const INGOT_INDEX_VERSION: u32 = 1;
+
 #[cfg(test)]
 mod tests {
     use super::{IngotBuilder, Key, Reloc, RelocKind, aarch64, x86_64};
@@ -698,5 +798,22 @@ mod tests {
         let mut bytes = ingot.to_bytes();
         bytes[0] = 0; // corrupt magic
         assert!(super::Ingot::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn ingot_index_round_trips_sorted_and_domain_separated() {
+        let index = super::CrateIngotIndex::new(vec![key(9), key(1), key(9)]);
+        assert_eq!(index.keys(), &[key(1), key(9)], "sorted and deduplicated");
+        let bytes = index.encode().unwrap();
+        assert_eq!(super::CrateIngotIndex::decode(&bytes).unwrap(), index);
+        // The crate name discriminates: two crates never alias indexes.
+        assert_ne!(
+            super::crate_ingot_index_key("liba"),
+            super::crate_ingot_index_key("libb")
+        );
+        let mut corrupt = bytes.clone();
+        corrupt[0] = 0; // corrupt magic
+        assert!(super::CrateIngotIndex::decode(&corrupt).is_err());
+        assert!(super::CrateIngotIndex::decode(&bytes[..8]).is_err());
     }
 }
