@@ -144,6 +144,10 @@ pub enum Tag {
     /// recorded, and the checkout when the macro loads a manifest reader —
     /// never the BLAKE3 of the payload.
     Sandbox = 14,
+    /// A crate's compile-identity record (§2.4.2, W10b): the sorted
+    /// per-item compile-key set the codegen backend derived from live
+    /// MIR. Domain-keyed by crate name, so it is not content-addressed.
+    Identity = 15,
 }
 
 impl Tag {
@@ -165,6 +169,7 @@ impl Tag {
             Self::Postings => 12,
             Self::Fallback => 13,
             Self::Sandbox => 14,
+            Self::Identity => 15,
         }
     }
 
@@ -194,6 +199,7 @@ impl Tag {
             12 => Self::Postings,
             13 => Self::Fallback,
             14 => Self::Sandbox,
+            15 => Self::Identity,
             _ => return None,
         };
         Some((tag, executable))
