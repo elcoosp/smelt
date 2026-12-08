@@ -166,7 +166,10 @@ pub use ingest::{
     DepKind, DepSpec, Graph, LockDependency, LockPackage, Lockfile, Manifest, Profile, TargetKind,
     TargetSpec, UNIT_KEY_LABEL, Unit,
 };
-pub use ingot::{Ingot, IngotBuilder, IngotHeader, Reloc, RelocKind, aarch64, x86_64};
+pub use ingot::{
+    CrateIngotIndex, INGOT_INDEX_LABEL, Ingot, IngotBuilder, IngotHeader, Reloc, RelocKind,
+    VERSION, aarch64, crate_ingot_index_key, x86_64,
+};
 pub use jobserver::{
     Grant, JobOp, JobReport, JobViolation, Jobserver, drive_jobs, jobserver_schedule,
     planted_uncapped,
