@@ -1,0 +1,1341 @@
+//! The two-phase FE/CG scheduler: the real wiring of §2.3.6.
+//!
+//! §2.3.6 of `docs/ARCHITECTURE.md`:
+//!
+//! > "Each crate = two nodes: FE (front-end→metadata) and CG
+//! >  (codegen→ingots). **Edge A→B gates `B.FE` on `A.FE`, NOT `A.CG`** —
+//! >  `A.CG` overlaps `B.FE`.
+//! >  Chase-Lev lock-free deques, one per worker, steal from tail, no
+//! >  global run-queue lock. P-cores ← FE (typeck latency-critical); E-cores
+//! >  ← CG/link/IO. … Global jobserver (§2.1) caps total FE threads to
+//! >  P-core count. … Page-fault storms killed: `madvise(MADV_WILLNEED)` +
+//! >  `MAP_POPULATE` on CAS segments at open."
+//!
+//! The sans-IO contract lives in the cas core ([`smelt_cas::dag_schedule`]
+//! and its planted controls); this module is the real I/O edge driving it,
+//! over the §2.4.5 lifecycle the engine already runs (W14):
+//!
+//! * **FE(u)** is the unit's `-Zcodegen-backend` attempt (§2.4.1): the
+//!   front-end runs through the plugin, and the node completes when the
+//!   session's standalone `.rmeta` is committed into the shared arena
+//!   under the plan's §2.3.4 address — W08's ingest edge, moved to the
+//!   phase boundary the edge rule gates on. The `.rmeta` is observed
+//!   mid-flight (a two-stable read: unchanged length across a poll tick,
+//!   the plan's `rust` magic verified) so a dependent's FE unlocks while
+//!   the attempt's tail still runs, and at the latest at the attempt's own
+//!   outcome. The commit rides the cas open path the plan's pre-touch
+//!   already serves (`MAP_POPULATE` + `MADV_WILLNEED`, `smelt-cas`
+//!   `mapped.rs` §2.3.6).
+//! * **CG(u)** is the stock re-invocation (§2.4.5): `--emit=link`, the rlib
+//!   artifact of record. It gates on its dependencies' CG — the stock
+//!   loader reads their rlibs from disk — and never rewrites the
+//!   `.rmeta`, so the attempt's committed metadata stays the canonical
+//!   content at the arena address and the warm no-op path stays warm.
+//! * **QoS (§2.3.6).** Slots split P/E: FE dispatches only onto P-class
+//!   slots; CG prefers E-class slots, whose worker processes lower their
+//!   own priority (`nice` + `SCHED_BATCH` on Linux,
+//!   `pthread_set_qos_class_self_np` on macOS — announced by
+//!   `SMELT_DRIVER_QOS`). An idle slot first pops its own deque, then
+//!   steals from another slot's tail.
+//! * **Chase-Lev deques (D-10).** Every slot owns a
+//!   `crossbeam_deque::Worker`/`Stealer` pair; there is no global
+//!   run-queue lock — the structure test in `tests/m2_sched_real.rs` pins
+//!   it against this source.
+//! * **Jobserver (§2.1).** The coordinator holds a [`Jobserver`] grant for
+//!   every FE window (dispatch → metadata commit), so concurrent FE work
+//!   never exceeds the core budget; the trace is the oracle's evidence.
+//!
+//! One worker process runs one compile at a time (§2.3.1), so a node's
+//! window is what the coordinator observes of that process: FE = dispatch
+//! → committed metadata, CG = dispatch → harvested rlib. With the plugin
+//! absent (`plugin = None`, no dylib beside the driver) a unit's FE and CG
+//! collapse into one stock session — the trace marks those CG runs
+//! `joint`, and the FE gate also waits for dependencies' CG, because a
+//! stock session reads dep rlibs from disk.
+//!
+//! The trace ([`SchedTrace`]) records every run's window and class; its
+//! [`SchedTrace::audit`] re-checks the plan's edges against the observed
+//! reality — FE after its dependencies' metadata, CG after its own FE, FE
+//! on P, FE tokens under the cap — and reports every `A.CG ∥ B.FE`
+//! overlap it finds. `BuildReport` carries it, so `tests/m2_sched_real.rs`
+//! pins the W14 acceptance: on CORPUS-50, `A.CG` overlaps `B.FE`.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crossbeam_deque::{Steal, Stealer};
+use smelt_cas::{
+    Class, FileStore, Grant, Group, Jobserver, Key, MappedStore, Phase, Profile, ReadList, Store,
+    Tag, explain, metadata_key,
+};
+
+use crate::pool::{
+    BuildAnswer, BuildPass, DriverError, HarvestedUnit, Pool, UnitOutcome, UnitRecord,
+    driver_binary, incremental_root, io_error, reused_outcome, rmeta_of, rustc_args,
+};
+use crate::proto::{Job, Outcome};
+
+/// The magic every standalone `.rmeta` opens with; a mid-flight read
+/// without it is a torn write, never committed (§3.6 invariant 5).
+const RMETA_MAGIC: [u8; 4] = *b"rust";
+
+/// The mid-flight poll cadence: one tick of outcome wait between two
+/// stability probes of an in-flight FE's `.rmeta` length.
+const POLL_TICK: Duration = Duration::from_millis(2);
+
+/// How many worker processes may attempt one node before the build fails
+/// (§2.3.2: a crashed node re-runs on another worker; the third failure is
+/// a compile failure, not a crash to retry forever).
+const NODE_ATTEMPTS: u8 = 3;
+
+/// One observed run of a scheduler node (§2.3.6's FE/CG split) in wall
+/// time. A reuse-resolved node (`dispatched == false`) occupies no worker:
+/// its window is the decision instant, and its evidence is the prior
+/// generation's verified outputs.
+#[derive(Clone, Debug)]
+pub struct SchedRun {
+    /// The unit's position in the scheduled slice (0-based over the lib
+    /// units the build schedules).
+    pub unit: usize,
+    /// The unit's graph index (the position's entry in
+    /// `BuildReport.units`).
+    pub graph_index: usize,
+    /// The unit's package name.
+    pub package: String,
+    /// The unit's lib target name.
+    pub name: String,
+    /// Which half of the crate this run drove.
+    pub phase: Phase,
+    /// The core class of the slot the run executed on.
+    pub class: Class,
+    /// Microseconds from the build's start to the node's dispatch (or
+    /// decision, for a reuse-resolved node).
+    pub start_us: u64,
+    /// Microseconds to the node's commit: metadata into the arena for FE,
+    /// the harvested rlib for CG.
+    pub commit_us: u64,
+    /// Whether a worker process ran the node (`false` = reuse-resolved).
+    pub dispatched: bool,
+    /// Whether the node answered from the prior generation.
+    pub reused: bool,
+    /// Whether FE and CG shared one worker session (the no-plugin mode, or
+    /// a future Forge that compiles the whole unit in its attempt).
+    pub joint: bool,
+}
+
+/// The scheduler's observed run of the build: every node's window, the
+/// jobserver budget the FE holds were capped at, and the edge sets the
+/// audit re-checks. `BuildReport` carries it; [`SchedTrace::audit`] is the
+/// W14 acceptance's oracle over reality.
+#[derive(Clone, Debug, Default)]
+pub struct SchedTrace {
+    /// Every run, in commit order.
+    pub runs: Vec<SchedRun>,
+    /// The FE-token budget (the jobserver's cap, §2.1).
+    pub fe_cap: u32,
+    /// Each unit's FE gates: the slice positions whose metadata must
+    /// commit first (§2.3.6's edge rule), indexed like [`SchedRun::unit`].
+    pub fe_deps: Vec<Vec<usize>>,
+}
+
+/// One edge the audit found broken against the observed trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchedViolation {
+    /// A dispatched FE started before a dependency's metadata committed
+    /// (§2.3.6's edge rule).
+    Race {
+        /// The dependent that started early.
+        unit: usize,
+        /// The dependency whose metadata was not yet committed.
+        dep: usize,
+    },
+    /// A dispatched CG started before its own FE committed (§2.3.6: FE
+    /// then CG; joint sessions are exempt — one process drives both
+    /// halves).
+    CgBeforeFe {
+        /// The unit whose CG overtook its FE.
+        unit: usize,
+    },
+    /// A dispatched FE ran on an E-class slot (§2.3.6: P-cores ← FE).
+    FeOnE {
+        /// The unit whose FE lost its P-class pin.
+        unit: usize,
+    },
+    /// Concurrent FE token holds exceeded the jobserver's cap (§2.1).
+    FeOverCap {
+        /// The worst observed concurrency.
+        held: u32,
+        /// The budget it had to fit.
+        cap: u32,
+    },
+}
+
+/// The audit's findings for one trace.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SchedAudit {
+    /// Every violation, in detection order.
+    pub violations: Vec<SchedViolation>,
+    /// The `A.CG ∥ B.FE` overlaps the edge rule created: `(dependency,
+    /// dependent)` slice positions where the dependent's FE started before
+    /// the dependency's CG committed. The W14 acceptance asserts this is
+    /// non-empty on CORPUS-50.
+    pub overlaps: Vec<(usize, usize)>,
+}
+
+impl SchedTrace {
+    /// Re-check the plan's edges against the observed runs (§2.3.6, §2.1):
+    /// FE after dependencies' metadata, CG after its own FE, FE on P, FE
+    /// tokens under the cap, and every `A.CG ∥ B.FE` overlap.
+    #[must_use]
+    pub fn audit(&self) -> SchedAudit {
+        let mut audit = SchedAudit::default();
+        let commit_of = |phase: Phase, unit: usize| -> Option<u64> {
+            self.runs
+                .iter()
+                .find(|run| run.phase == phase && run.unit == unit)
+                .map(|run| run.commit_us)
+        };
+        for run in &self.runs {
+            if run.phase == Phase::Fe && run.dispatched {
+                for &dep in &self.fe_deps[run.unit] {
+                    if let Some(dep_commit) = commit_of(Phase::Fe, dep)
+                        && run.start_us < dep_commit
+                    {
+                        audit.violations.push(SchedViolation::Race { unit: run.unit, dep });
+                    }
+                }
+                if run.class == Class::E {
+                    audit.violations.push(SchedViolation::FeOnE { unit: run.unit });
+                }
+            }
+            if run.phase == Phase::Cg
+                && run.dispatched
+                && !run.joint
+                && let Some(fe_commit) = commit_of(Phase::Fe, run.unit)
+                && run.start_us < fe_commit
+            {
+                audit
+                    .violations
+                    .push(SchedViolation::CgBeforeFe { unit: run.unit });
+            }
+        }
+        // §2.3.6's overlap: a dependent's FE started while its dependency
+        // was still in CG. Recorded for every edge that created one.
+        for (unit, deps) in self.fe_deps.iter().enumerate() {
+            let Some(fe_start) = self
+                .runs
+                .iter()
+                .find(|run| run.phase == Phase::Fe && run.unit == unit && run.dispatched)
+                .map(|run| run.start_us)
+            else {
+                continue;
+            };
+            for &dep in deps {
+                if let Some(cg_commit) = commit_of(Phase::Cg, dep)
+                    && fe_start < cg_commit
+                {
+                    audit.overlaps.push((dep, unit));
+                }
+            }
+        }
+        // §2.1 jobserver oracle: sweep the dispatched FE windows in time
+        // order and flag any instant the concurrent holds exceeded the cap.
+        let mut holds: Vec<(u64, i32)> = Vec::new();
+        for run in &self.runs {
+            if run.phase == Phase::Fe && run.dispatched {
+                holds.push((run.start_us, 1));
+                holds.push((run.commit_us, -1));
+            }
+        }
+        holds.sort();
+        let mut concurrent = 0_i32;
+        let mut worst = 0_i32;
+        for (_, delta) in holds {
+            concurrent += delta;
+            worst = worst.max(concurrent);
+        }
+        let cap = i32::try_from(self.fe_cap).unwrap_or(i32::MAX);
+        if worst > cap {
+            audit.violations.push(SchedViolation::FeOverCap {
+                held: u32::try_from(worst).unwrap_or(u32::MAX),
+                cap: self.fe_cap,
+            });
+        }
+        audit
+    }
+}
+
+/// Which half of a unit the node drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodePhase {
+    Fe,
+    Cg,
+}
+
+impl NodePhase {
+    fn trace_phase(self) -> Phase {
+        match self {
+            Self::Fe => Phase::Fe,
+            Self::Cg => Phase::Cg,
+        }
+    }
+}
+
+/// Work parked in a slot's deque: the node, its job, and the paths the
+/// phase boundary observes. Moving it into an [`InFlight`] keeps it
+/// available for the §2.3.2 requeue when a worker crashes mid-node.
+struct Pending {
+    position: usize,
+    phase: NodePhase,
+    job: Job,
+    /// The `.rmeta` the FE's metadata commit reads (the CG's stock
+    /// session leaves it untouched).
+    rmeta: PathBuf,
+    /// How many worker processes have attempted this node.
+    attempts: u8,
+}
+
+impl Pending {
+    fn rmeta_of_job(&self) -> &Path {
+        &self.rmeta
+    }
+}
+
+/// The slot-local state one dispatch occupies: the node, the jobserver
+/// grant the FE window holds, and the `.rmeta` stability probe.
+struct InFlight {
+    pending: Pending,
+    grant: Option<Grant>,
+    rmeta_len: Option<u64>,
+    /// The FE node's metadata already committed mid-flight (§2.3.6: the
+    /// phase boundary is the commit, not the outcome).
+    fe_committed: bool,
+}
+
+/// One unit's scheduling state across the two phases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// Gates not yet satisfied (or the decision still pending).
+    Waiting,
+    /// FE committed — the metadata is in the arena under the §2.3.4
+    /// address, dependents' FE gates may open.
+    FeCommitted,
+    /// Both phases resolved: the unit's record is final.
+    Done,
+}
+
+struct SliceUnit {
+    graph_index: usize,
+    package: String,
+    name: String,
+    unit_key: Key,
+    profile: Profile,
+    /// The slice positions whose FE must commit before this unit's FE.
+    fe_deps: Vec<usize>,
+    /// The slice positions whose CG must commit before this unit's CG.
+    cg_deps: Vec<usize>,
+    stage: Stage,
+    /// The FE node queued for dispatch (parked in a slot deque).
+    fe_queued: bool,
+    /// The CG node queued for dispatch.
+    cg_queued: bool,
+    /// The committed metadata pair: the attempt's `.rmeta` bytes under the
+    /// §2.3.4 address — what dependents' sessions are served.
+    metadata: Option<(PathBuf, Key)>,
+    /// The rlib's content key, fresh (CG harvest) or prior-verified
+    /// (reuse); the record's `deps` group folds it.
+    rlib_key: Option<Key>,
+    /// The unit's final record, in schedule order.
+    record: Option<UnitRecord>,
+    /// The unit's report answer.
+    outcome: Option<UnitOutcome>,
+    /// Trace windows, closed at the phase boundaries.
+    fe_run: Option<SchedRun>,
+    cg_run: Option<SchedRun>,
+}
+
+impl SliceUnit {
+    /// The rlib path the record keeps: the out dir's canonical name.
+    fn rlib_path(&self, out_dir: &Path) -> PathBuf {
+        out_dir.join(format!("lib{}.rlib", self.name))
+    }
+
+    /// The `.rmeta` beside it: the FE's committed output.
+    fn rmeta_path(&self, out_dir: &Path) -> PathBuf {
+        rmeta_of(&self.rlib_path(out_dir))
+    }
+}
+
+/// Drive the build pass through the two-phase FE/CG scheduler (§2.3.6):
+/// FE nodes gate on dependencies' metadata, CG nodes on dependencies' CG,
+/// per-slot Chase-Lev deques with tail stealing route the work, and the
+/// jobserver caps the concurrent FE windows. The pass's answer comes back
+/// with the observed trace for the caller's report.
+///
+/// # Errors
+///
+/// Returns [`DriverError::Worker`] when a unit fails to compile or a node
+/// exhausts its crash retries, and [`DriverError::Io`] when the stores,
+/// the pipes, or the scheduler's own invariants fail.
+pub(crate) fn drive_two_phase(
+    pass: &BuildPass<'_>,
+    arena_path: &Path,
+    records: &mut FileStore,
+    arena: &mut MappedStore,
+) -> Result<BuildAnswer, DriverError> {
+    let mut slice = build_slice(pass);
+    let worker_count = pass.request.workers.max(1);
+    let driver = pass
+        .request
+        .driver
+        .clone()
+        .unwrap_or_else(driver_binary);
+    let incremental = incremental_root(&pass.request.root);
+    let mut pool = Pool::new(&driver, arena_path, &incremental, worker_count);
+    // §2.1: the FE-token budget is the machine's core count — every
+    // front-end the pool starts holds one token from dispatch to metadata.
+    let fe_cap = u32::try_from(
+        std::thread::available_parallelism().map_or(1, |cores| cores.get()).max(1),
+    )
+    .unwrap_or(u32::MAX);
+    let jobserver = Jobserver::new(fe_cap);
+
+    let mut slots: Vec<Slot> = pool.classes().iter().map(|class| Slot::new(*class)).collect();
+    let mut inflight: Vec<Option<InFlight>> = (0..slots.len()).map(|_| None).collect();
+    let mut trace = SchedTrace {
+        runs: Vec::new(),
+        fe_cap,
+        fe_deps: slice.iter().map(|unit| unit.fe_deps.clone()).collect(),
+    };
+    let base = Instant::now();
+    let mut dispatched_any = false;
+    let mut ready_fe: VecDeque<usize> = VecDeque::new();
+    let mut ready_cg: VecDeque<usize> = VecDeque::new();
+    let mut fe_cursor = 0_usize;
+    let mut cg_cursor = 0_usize;
+
+    loop {
+        // 1. Harvest delivered outcomes (the bounded wait keeps the
+        //    mid-flight `.rmeta` probes running while workers compile).
+        while let Some((slot, outcome)) = pool.poll(POLL_TICK) {
+            let Some(state) = inflight[slot].take() else {
+                // A report for work this coordinator already re-queued:
+                // §2.3.2 — the re-run owns the outcome, the stale one is
+                // discarded.
+                continue;
+            };
+            process_outcome(
+                pass,
+                records,
+                arena,
+                &mut slice,
+                &mut pool,
+                &base,
+                slot,
+                state,
+                outcome,
+                &mut ready_fe,
+                &mut ready_cg,
+            )?;
+        }
+
+        // 2. Mid-flight metadata: an FE whose `.rmeta` reads stable
+        //    commits now, unlocking dependents before the attempt's tail
+        //    finishes (§2.3.6's phase boundary is the commit).
+        for slot in 0..slots.len() {
+            let Some(state) = &mut inflight[slot] else {
+                continue;
+            };
+            if state.pending.phase != NodePhase::Fe || state.fe_committed {
+                continue;
+            }
+            let position = state.pending.position;
+            if try_commit_metadata(arena, pass, &mut slice[position], state, &base)? {
+                state.fe_committed = true;
+                // The FE window closes: the grant releases (§2.1).
+                state.grant = None;
+            }
+        }
+
+        // 3. Advance the gates until nothing more opens (a commit may
+        //    open a dependent's CG gate, whose resolve opens the next
+        //    unit's FE gate, and so on down the cascade).
+        let mut progressed = true;
+        while progressed {
+            progressed = false;
+            for position in 0..slice.len() {
+                progressed |= advance_unit(
+                    pass,
+                    &mut slice,
+                    position,
+                    &mut ready_fe,
+                    &mut ready_cg,
+                    &base,
+                )?;
+            }
+        }
+
+        // 4. Place ready nodes into slot deques (FE only on P; CG prefers
+        //    E), then dispatch: an idle slot pops its own deque, else
+        //    steals from another slot's tail (§2.3.6, D-10).
+        place_ready(&mut ready_fe, NodePhase::Fe, &mut slots, &mut fe_cursor, |position| {
+            fe_job(pass, position)
+        });
+        place_ready(&mut ready_cg, NodePhase::Cg, &mut slots, &mut cg_cursor, |position| {
+            cg_job(pass, position)
+        });
+        for slot in 0..slots.len() {
+            while inflight[slot].is_none() {
+                let Some(pending) = take_work(&mut slots, slot) else {
+                    break;
+                };
+                dispatched_any = true;
+                let grant = (pending.phase == NodePhase::Fe)
+                    .then(|| jobserver.acquire(1).expect("one token always fits the cap"));
+                let position = pending.position;
+                let phase = pending.phase;
+                let class = slots[slot].class;
+                // §2.3.2: a slot that cannot take the job fails the pass —
+                // the respawn already ran twice inside `send`.
+                pool.send(slot, &pending.job)?;
+                record_dispatch(&mut slice[position], position, phase, class, &base);
+                inflight[slot] = Some(InFlight {
+                    pending,
+                    grant,
+                    rmeta_len: None,
+                    fe_committed: false,
+                });
+            }
+        }
+
+        // 5. Termination.
+        if slice.iter().all(|unit| unit.stage == Stage::Done) {
+            break;
+        }
+        let idle = inflight.iter().all(Option::is_none)
+            && slots.iter().all(Slot::is_empty)
+            && ready_fe.is_empty()
+            && ready_cg.is_empty();
+        if idle {
+            let stuck: Vec<String> = slice
+                .iter()
+                .filter(|unit| unit.stage != Stage::Done)
+                .map(|unit| format!("{}::{}", unit.package, unit.name))
+                .collect();
+            return Err(DriverError::Io(format!(
+                "the scheduler stalled with unplaced units: {}",
+                stuck.join(", ")
+            )));
+        }
+    }
+
+    pool.shutdown()?;
+    // The durability checkpoint the per-front-end flips deferred (§2.2.1:
+    // "no lock and no sync"): one msync at the build's end, after which
+    // the generation is crash-safe per INV-05's recovery.
+    arena.flush()?;
+    for unit in &slice {
+        if let Some(run) = &unit.fe_run {
+            trace.runs.push(run.clone());
+        }
+        if let Some(run) = &unit.cg_run {
+            trace.runs.push(run.clone());
+        }
+    }
+    trace.runs.sort_by_key(|run| run.commit_us);
+    let outcomes: BTreeMap<usize, UnitOutcome> = slice
+        .iter()
+        .map(|unit| {
+            (
+                unit.graph_index,
+                unit.outcome.clone().expect("every unit resolved"),
+            )
+        })
+        .collect();
+    let unit_records: Vec<UnitRecord> = slice
+        .iter()
+        .map(|unit| unit.record.clone().expect("every unit resolved"))
+        .collect();
+    Ok(BuildAnswer {
+        outcomes,
+        unit_records,
+        trace,
+        already_built: !pass.prior_by_unit.is_empty() && !dispatched_any,
+    })
+}
+
+/// One worker slot's local run queue (§2.3.6, D-10): the Chase-Lev deque
+/// this slot's dispatch pops from its bottom, and the stealer the other
+/// slots' idle dispatches take from the tail. There is no global queue.
+struct Slot {
+    class: Class,
+    queue: crossbeam_deque::Worker<Pending>,
+    stealer: crossbeam_deque::Stealer<Pending>,
+    parked: usize,
+}
+
+impl Slot {
+    fn new(class: Class) -> Self {
+        let queue = crossbeam_deque::Worker::new_lifo();
+        let stealer = queue.stealer();
+        Self {
+            class,
+            queue,
+            stealer,
+            parked: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.parked == 0
+    }
+}
+
+/// The per-unit slice the scheduler drives: positions, the two gate sets
+/// (§2.3.6's edge rule), and clean state.
+fn build_slice(pass: &BuildPass<'_>) -> Vec<SliceUnit> {
+    let units = pass.graph.units();
+    let position_of: BTreeMap<usize, usize> = pass
+        .lib_units
+        .iter()
+        .enumerate()
+        .map(|(position, &index)| (index, position))
+        .collect();
+    pass.lib_units
+        .iter()
+        .map(|&index| {
+            let unit = &units[index];
+            // §1.4's slice scope: only the scheduled lib units carry
+            // edges; any other dep is outside this pass, as in the serial
+            // slice this scheduler supersedes.
+            let fe_deps: Vec<usize> = unit
+                .deps
+                .iter()
+                .filter_map(|dep| position_of.get(dep).copied())
+                .collect();
+            SliceUnit {
+                graph_index: index,
+                package: unit.package.clone(),
+                name: unit.name.clone(),
+                unit_key: unit.key,
+                profile: unit.profile,
+                fe_deps: fe_deps.clone(),
+                cg_deps: fe_deps,
+                stage: Stage::Waiting,
+                fe_queued: false,
+                cg_queued: false,
+                metadata: None,
+                rlib_key: None,
+                record: None,
+                outcome: None,
+                fe_run: None,
+                cg_run: None,
+            }
+        })
+        .collect()
+}
+
+/// One unit's gate pass: queue the FE when its gate opens (running the
+/// reuse decision on the way), queue the CG when the FE committed and the
+/// dependency rlibs resolved. Returns whether anything changed, so the
+/// caller can cascade.
+fn advance_unit(
+    pass: &BuildPass<'_>,
+    slice: &mut [SliceUnit],
+    position: usize,
+    ready_fe: &mut VecDeque<usize>,
+    ready_cg: &mut VecDeque<usize>,
+    base: &Instant,
+) -> Result<bool, DriverError> {
+    let fe_open = slice[position].fe_deps.iter().all(|&dep| {
+        slice[dep].stage == Stage::FeCommitted || slice[dep].stage == Stage::Done
+    });
+    let prior = pass.prior_by_unit.get(&slice[position].unit_key).copied();
+    // A reuse decision compares the dependency rlib keys the prior record
+    // carries, so a unit with a prior waits for its dependencies' CG;
+    // a first build has nothing to compare and queues on the FE gate.
+    let cg_open = prior.is_none_or(|_| {
+        slice[position]
+            .cg_deps
+            .iter()
+            .all(|&dep| slice[dep].rlib_key.is_some())
+    });
+    match slice[position].stage {
+        Stage::Waiting => {
+            if !(fe_open && cg_open) || slice[position].fe_queued {
+                return Ok(false);
+            }
+            if let Some(prior) = prior {
+                let current = assemble_current(pass, slice, position);
+                if reuse_is_clean(pass, prior, &slice[position], &current) {
+                    resolve_reuse(pass, slice, position, prior, current, base);
+                    return Ok(true);
+                }
+            }
+            // The unit is stale: its prior outputs must never answer again.
+            // Removing them before the FE attempt also anchors the
+            // mid-flight `.rmeta` stability probe at absence — a probe
+            // that compared against the prior build's file would commit
+            // its stale bytes (the INV-02 under-invalidation trap).
+            let rlib = slice[position].rlib_path(pass.out_dir);
+            let rmeta = rmeta_of(&rlib);
+            let _ = fs::remove_file(&rlib);
+            let _ = fs::remove_file(&rmeta);
+            slice[position].fe_queued = true;
+            ready_fe.push_back(position);
+            Ok(true)
+        }
+        Stage::FeCommitted => {
+            if !cg_open || slice[position].cg_queued {
+                return Ok(false);
+            }
+            slice[position].cg_queued = true;
+            ready_cg.push_back(position);
+            Ok(true)
+        }
+        Stage::Done => Ok(false),
+    }
+}
+
+/// The unit's full read-list at this instant: the ingested sources, the
+/// dependency rlib keys, the dependency metadata keys the bridge serves
+/// from the arena (§2.3.4, W08), and the link/flags groups (§2.1). The
+/// `Flags` group carries the request's extra rustc flags; `Link`, the
+/// target name.
+fn assemble_current(pass: &BuildPass<'_>, slice: &[SliceUnit], position: usize) -> ReadList {
+    let unit = &slice[position];
+    let mut current = ReadList::new();
+    for (_, key) in &pass.unit_sources[&unit.graph_index] {
+        current.push(Group::Source, *key);
+    }
+    for &dep in &unit.cg_deps {
+        if let Some(key) = slice[dep].rlib_key {
+            current.push(Group::Deps, key);
+        }
+        if let Some((_, key)) = &slice[dep].metadata {
+            current.push(Group::Deps, *key);
+        }
+    }
+    let mut joined_args = Vec::new();
+    for arg in &pass.request.flags {
+        joined_args.extend_from_slice(arg.as_bytes());
+        joined_args.push(b'\n');
+    }
+    let flags_key = Key::domain("smelt flags 1", &[&joined_args]);
+    let link_key = Key::domain("smelt link 1", &[unit.name.as_bytes()]);
+    current.push(Group::Link, link_key);
+    current.push(Group::Flags, flags_key);
+    current
+}
+
+/// The reuse decision (§1.4 build step 1): the prior read-list still
+/// explains the current inputs, and the prior rlib verifies by content on
+/// disk — the same test the serial slice ran, now on the scheduler's gate.
+fn reuse_is_clean(
+    pass: &BuildPass<'_>,
+    prior: &UnitRecord,
+    unit: &SliceUnit,
+    current: &ReadList,
+) -> bool {
+    let rlib = unit.rlib_path(pass.out_dir);
+    explain(&prior.read_list, current).is_clean()
+        && prior.outputs.iter().any(|(path, key)| {
+            *path == rlib && fs::read(path).is_ok_and(|bytes| Key::of(&bytes) == *key)
+        })
+}
+
+/// Resolve a reusable unit from its prior record: both phases answer
+/// without a worker, the trace records zero-length reuse runs, and the
+/// dependents fold the prior metadata pair (the arena address still
+/// carries those bytes — the CG never rewrites the `.rmeta`).
+fn resolve_reuse(
+    pass: &BuildPass<'_>,
+    slice: &mut [SliceUnit],
+    position: usize,
+    prior: &UnitRecord,
+    current: ReadList,
+    base: &Instant,
+) {
+    let now_us = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let graph_unit = &pass.graph.units()[slice[position].graph_index];
+    let rlib = slice[position].rlib_path(pass.out_dir);
+    let harvested: HarvestedUnit =
+        reused_outcome(prior, &rlib, graph_unit, current).expect("the reusable unit keeps its outputs");
+    let (outcome, record, metadata) = harvested;
+    let unit = &mut slice[position];
+    unit.reused_set(&record, &outcome, metadata, &rlib);
+    unit.fe_run = Some(SchedRun {
+        unit: position,
+        graph_index: unit.graph_index,
+        package: unit.package.clone(),
+        name: unit.name.clone(),
+        phase: Phase::Fe,
+        class: Class::P,
+        start_us: now_us,
+        commit_us: now_us,
+        dispatched: false,
+        reused: true,
+        joint: false,
+    });
+    unit.cg_run = Some(SchedRun {
+        unit: position,
+        graph_index: unit.graph_index,
+        package: unit.package.clone(),
+        name: unit.name.clone(),
+        phase: Phase::Cg,
+        class: Class::E,
+        start_us: now_us,
+        commit_us: now_us,
+        dispatched: false,
+        reused: true,
+        joint: false,
+    });
+}
+
+impl SliceUnit {
+    /// Adopt a reuse resolution: the prior outputs, the fresh read-list,
+    /// and the prior metadata pair (what the arena still carries).
+    fn reused_set(
+        &mut self,
+        record: &UnitRecord,
+        outcome: &UnitOutcome,
+        metadata: Option<(PathBuf, Key)>,
+        rlib: &Path,
+    ) {
+        self.metadata = metadata;
+        self.rlib_key = Some(
+            record
+                .outputs
+                .iter()
+                .find(|(path, _)| path.as_path() == rlib)
+                .map(|(_, key)| *key)
+                .expect("the reusable record keeps its rlib"),
+        );
+        self.record = Some(record.clone());
+        self.outcome = Some(outcome.clone());
+        self.stage = Stage::Done;
+    }
+}
+
+/// The FE attempt's job (§2.4.1): the stock argv with the plugin path
+/// riding the wire, `--emit=link,metadata` so the front-end's standalone
+/// `.rmeta` lands where the phase boundary reads it.
+fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
+    let unit = &pass.graph.units()[pass.lib_units[position]];
+    let sources = &pass.unit_sources[&pass.lib_units[position]];
+    let rlib = pass.out_dir.join(format!("lib{}.rlib", unit.name));
+    let rmeta = rmeta_of(&rlib);
+    let dep_pairs = dep_pairs_of(pass, position);
+    let mut args =
+        rustc_args(unit, &dep_pairs, pass.out_dir, &pass.request.root, "link,metadata");
+    args.extend(pass.request.flags.iter().cloned());
+    Pending {
+        position,
+        phase: NodePhase::Fe,
+        job: Job {
+            args,
+            sources: sources
+                .iter()
+                .map(|(path, key)| (path.clone(), *key))
+                .collect(),
+            outputs: vec![rlib.clone(), rmeta.clone()],
+            plugin: pass.plugin.as_ref().map(|path| path.display().to_string()),
+        },
+        rmeta,
+        attempts: 0,
+    }
+}
+
+/// The CG re-invocation's job (§2.4.5): stock rustc, `--emit=link` — the
+/// rlib artifact of record, and never a second `.rmeta` to rewrite the
+/// arena's canonical attempt metadata.
+fn cg_job(pass: &BuildPass<'_>, position: usize) -> Pending {
+    let unit = &pass.graph.units()[pass.lib_units[position]];
+    let sources = &pass.unit_sources[&pass.lib_units[position]];
+    let rlib = pass.out_dir.join(format!("lib{}.rlib", unit.name));
+    let rmeta = rmeta_of(&rlib);
+    let dep_pairs = dep_pairs_of(pass, position);
+    let mut args = rustc_args(unit, &dep_pairs, pass.out_dir, &pass.request.root, "link");
+    args.extend(pass.request.flags.iter().cloned());
+    Pending {
+        position,
+        phase: NodePhase::Cg,
+        job: Job {
+            args,
+            sources: sources
+                .iter()
+                .map(|(path, key)| (path.clone(), *key))
+                .collect(),
+            outputs: vec![rlib.clone()],
+            plugin: None,
+        },
+        rmeta,
+        attempts: 0,
+    }
+}
+
+/// The `--extern` pairs every session binds: the dependency's name and
+/// its rlib path. At the FE gate the path holds the metadata container
+/// the coordinator materialized from the dependency's committed `.rmeta`
+/// ([`materialize_metadata_container`]) — rustc stats the extern path
+/// before any metadata loader runs, so the path must exist for the FE
+/// attempt to resolve the crate — and the §2.3.4 bridge serves the bytes
+/// from the arena at one memcpy. At the CG gate the path holds the real
+/// rlib artifact of record, whose CG gate guarantees it landed.
+fn dep_pairs_of(pass: &BuildPass<'_>, position: usize) -> Vec<(String, PathBuf)> {
+    let graph_index = pass.lib_units[position];
+    let unit = &pass.graph.units()[graph_index];
+    let position_of: BTreeMap<usize, usize> = pass
+        .lib_units
+        .iter()
+        .enumerate()
+        .map(|(pos, &index)| (index, pos))
+        .collect();
+    unit.deps
+        .iter()
+        .filter_map(|dep| position_of.get(dep).map(|&pos| (dep, pos)))
+        .map(|(dep, _pos)| {
+            let dep_unit = &pass.graph.units()[*dep];
+            let rlib = pass.out_dir.join(format!("lib{}.rlib", dep_unit.name));
+            (dep_unit.name.clone(), rlib)
+        })
+        .collect()
+}
+
+/// Place every ready node into the shortest preferred-class deque
+/// (§2.3.6): FE only onto P slots; CG onto E slots, or onto P when the
+/// class has no dedicated slots. Round-robin cursors keep the placement
+/// spread so tail theft has something to find.
+fn place_ready(
+    ready: &mut VecDeque<usize>,
+    phase: NodePhase,
+    slots: &mut [Slot],
+    cursor: &mut usize,
+    job: impl Fn(usize) -> Pending,
+) {
+    let preferred: Vec<usize> = (0..slots.len())
+        .filter(|&slot| match phase {
+            NodePhase::Fe => slots[slot].class == Class::P,
+            NodePhase::Cg => slots[slot].class == Class::E,
+        })
+        .collect();
+    let fallback: Vec<usize> = (0..slots.len())
+        .filter(|&slot| slots[slot].class == Class::P)
+        .collect();
+    while let Some(position) = ready.pop_front() {
+        let pool_of = if preferred.is_empty() {
+            &fallback
+        } else {
+            &preferred
+        };
+        let mut best = pool_of[*cursor % pool_of.len()];
+        *cursor = cursor.wrapping_add(1);
+        for &slot in pool_of {
+            if slots[slot].parked < slots[best].parked {
+                best = slot;
+            }
+        }
+        slots[best].queue.push(job(position));
+        slots[best].parked += 1;
+    }
+}
+
+/// Take the next node for `slot`: its own deque's bottom first, then a
+/// tail theft from another slot (§2.3.6: "steal from tail"). An FE node
+/// only runs on a P slot — an E slot that stole one hands it to the
+/// shortest P deque instead.
+fn take_work(slots: &mut [Slot], slot: usize) -> Option<Pending> {
+    if let Some(pending) = slots[slot].queue.pop() {
+        slots[slot].parked -= 1;
+        return Some(pending);
+    }
+    let count = slots.len();
+    for offset in 1..count {
+        let other = (slot + offset) % count;
+        if let Steal::Success(pending) = slots[other].stealer.steal() {
+            slots[other].parked -= 1;
+            if pending.phase == NodePhase::Fe && slots[slot].class == Class::E {
+                // FE stays on the P side (§2.3.6): re-home the theft.
+                let target = (0..count)
+                    .filter(|&s| slots[s].class == Class::P)
+                    .min_by_key(|&s| slots[s].parked)
+                    .expect("a pool always holds a P slot");
+                slots[target].queue.push(pending);
+                slots[target].parked += 1;
+                continue;
+            }
+            return Some(pending);
+        }
+    }
+    None
+}
+
+/// Record a dispatch in the unit's trace runs: the node's window opens.
+fn record_dispatch(
+    unit: &mut SliceUnit,
+    position: usize,
+    phase: NodePhase,
+    class: Class,
+    base: &Instant,
+) {
+    let now_us = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let run = SchedRun {
+        unit: position,
+        graph_index: unit.graph_index,
+        package: unit.package.clone(),
+        name: unit.name.clone(),
+        phase: phase.trace_phase(),
+        class,
+        start_us: now_us,
+        commit_us: now_us,
+        dispatched: true,
+        reused: false,
+        joint: false,
+    };
+    match phase {
+        NodePhase::Fe => unit.fe_run = Some(run),
+        NodePhase::Cg => unit.cg_run = Some(run),
+    }
+}
+
+/// Commit an in-flight FE's metadata when its `.rmeta` reads stable: same
+/// length across a poll tick, the plan's magic verified. The commit is
+/// the phase boundary (§2.3.6) and the W08 ingest edge (§2.3.4) — the
+/// dependents' sessions are served from this record. Returns whether the
+/// boundary closed.
+fn try_commit_metadata(
+    arena: &mut MappedStore,
+    pass: &BuildPass<'_>,
+    unit: &mut SliceUnit,
+    state: &mut InFlight,
+    base: &Instant,
+) -> Result<bool, DriverError> {
+    let path = state.pending.rmeta_of_job().to_path_buf();
+    let Ok(meta) = fs::metadata(&path) else {
+        return Ok(false);
+    };
+    let len = meta.len();
+    if state.rmeta_len != Some(len) {
+        state.rmeta_len = Some(len);
+        return Ok(false);
+    }
+    let Ok(bytes) = fs::read(&path) else {
+        return Ok(false);
+    };
+    if bytes.len() as u64 != len || bytes.first_chunk::<4>() != Some(&RMETA_MAGIC) {
+        return Ok(false);
+    }
+    let key = Key::of(&bytes);
+    let rlib = unit.rlib_path(pass.out_dir);
+    arena
+        .insert(metadata_key(&rlib), Tag::Metadata.pack(false), &bytes)
+        .map_err(DriverError::from)?;
+    // §2.2.1: the flip commit is "no lock and no sync" — the segment and
+    // the head slot land in the shared mapping's page cache, which is
+    // every worker's read path (MAP_SHARED coherence), and durability is
+    // the build's end checkpoint ([`drive_two_phase`]'s final flush), not
+    // a per-front-end msync.
+    arena.commit().map_err(DriverError::from)?;
+    materialize_metadata_container(&rlib, &bytes)?;
+    unit.metadata = Some((path, key));
+    close_fe_run(unit, base);
+    Ok(true)
+}
+
+/// Materialize the metadata container at the dependency's rlib path: a
+/// minimal `ar` archive whose `lib.rmeta` member is the committed attempt
+/// bytes — the file that lets a dependent's FE attempt resolve the crate
+/// while the real rlib is still in codegen (§2.3.6's edge rule gates the
+/// dependent on this boundary).
+///
+/// The container is load-bearing for the extern resolution's two halves:
+/// rustc stats the `--extern` path and sniffs its magic *before* any
+/// metadata loader runs — a raw `.rmeta` is read straight from disk and
+/// the §2.3.4 bridge never engages — while an archive hands the lookup to
+/// the loader, whose bridge probe serves the arena's committed bytes (the
+/// one-memcpy path, journaled for `smelt why`). The bytes are exactly the
+/// committed record's, so a stock session without the plugin decodes the
+/// same metadata from the same container; the CG re-invocation replaces
+/// the file with the real rlib artifact of record when it lands.
+fn materialize_metadata_container(rlib: &Path, rmeta: &[u8]) -> Result<(), DriverError> {
+    // The 60-byte ar member header: name[16] mtime[12] uid[6] gid[6]
+    // mode[8] size[10] magic[2]. Fixed timestamps and ids keep the
+    // container byte-stable for a given record.
+    let mut container = Vec::with_capacity(8 + 60 + rmeta.len() + usize::from(rmeta.len() % 2));
+    container.extend_from_slice(b"!<arch>\n");
+    let mut header = vec![b' '; 60];
+    header[..9].copy_from_slice(b"lib.rmeta");
+    header[16..28].copy_from_slice(b"0".repeat(12).as_slice());
+    header[28..34].fill(b'0');
+    header[34..40].fill(b'0');
+    header[40..48].copy_from_slice(b"644     ");
+    let size_field = rmeta.len().to_string();
+    header[48..48 + size_field.len()].copy_from_slice(size_field.as_bytes());
+    header[58..60].copy_from_slice(b"`\n");
+    container.extend_from_slice(&header);
+    container.extend_from_slice(rmeta);
+    if rmeta.len() % 2 == 1 {
+        container.push(b'\n');
+    }
+    fs::write(rlib, &container).map_err(|error| {
+        io_error(&format!("the metadata container at {}", rlib.display()), &error)
+    })
+}
+
+/// Close the FE run's window at the metadata commit.
+fn close_fe_run(unit: &mut SliceUnit, base: &Instant) {
+    let now_us = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
+    if let Some(run) = &mut unit.fe_run {
+        run.commit_us = now_us;
+    }
+    unit.stage = Stage::FeCommitted;
+}
+
+/// Requeue a node whose worker died mid-run (§2.3.2: the unit is
+/// rescheduled on another worker; the partial output was never visible).
+/// A third crash fails the build, like a compile error.
+fn requeue_node(
+    pending: Pending,
+    ready_fe: &mut VecDeque<usize>,
+    ready_cg: &mut VecDeque<usize>,
+    slice: &mut [SliceUnit],
+) -> Result<(), DriverError> {
+    if pending.attempts >= NODE_ATTEMPTS {
+        return Err(DriverError::Worker(format!(
+            "the node for `{}::{}` crashed {} times; the pool rescheduled it each time \
+             (§2.3.2)",
+            slice[pending.position].package,
+            slice[pending.position].name,
+            pending.attempts
+        )));
+    }
+    let position = pending.position;
+    match pending.phase {
+        NodePhase::Fe => {
+            slice[position].fe_queued = true;
+            ready_fe.push_back(position);
+        }
+        NodePhase::Cg => {
+            slice[position].cg_queued = true;
+            ready_cg.push_back(position);
+        }
+    }
+    Ok(())
+}
+
+/// Handle one delivered outcome (§2.3.2, §2.4.5). The FE window's grant
+/// releases whichever way the attempt ends; a crashed worker's node
+/// requeues for another slot until its attempts run out.
+fn process_outcome(
+    pass: &BuildPass<'_>,
+    records: &mut FileStore,
+    arena: &mut MappedStore,
+    slice: &mut [SliceUnit],
+    pool: &mut Pool,
+    base: &Instant,
+    slot: usize,
+    mut state: InFlight,
+    outcome: io::Result<Outcome>,
+    ready_fe: &mut VecDeque<usize>,
+    ready_cg: &mut VecDeque<usize>,
+) -> Result<(), DriverError> {
+    let position = state.pending.position;
+    let phase = state.pending.phase;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(_error) => {
+            // A closed pipe: the worker crashed mid-node (§2.3.2). The slot
+            // is retired; the node requeues for another worker — until it
+            // has spent its attempts, which fails the build like a compile
+            // error. The crash itself is reported through the requeue's
+            // attempt budget, not this diagnostic.
+            pool.retire(slot);
+            state.grant = None;
+            requeue_node(state.pending, ready_fe, ready_cg, slice)?;
+            return Ok(());
+        }
+    };
+    // The FE window's grant ends with the outcome: the metadata committed
+    // (mid-flight) or the attempt closed either way (§2.1).
+    state.grant = None;
+    match (phase, outcome) {
+        (NodePhase::Fe, Outcome::Fallback(_reason)) => {
+            // §2.4.5: the recorded reason is the re-invocation's mandate.
+            // The worker exits after reporting; retire the slot so the CG
+            // lands on a fresh process.
+            pool.retire(slot);
+            let unit = &mut slice[position];
+            if !state.fe_committed {
+                commit_attempt_metadata(arena, pass, unit, base)?;
+            }
+            // The FE boundary is closed (mid-flight or here); the CG gate
+            // opens on the next advance pass.
+            Ok(())
+        }
+        (NodePhase::Fe, Outcome::Ok(report)) => {
+            // The plugin produced the whole unit: FE and CG close on this
+            // one session (a future Forge's success path, §2.4.4). The CG
+            // run is joint — one process drove both halves, so the audit's
+            // FE-then-CG edge is exempt, as in the no-plugin mode.
+            let unit = &mut slice[position];
+            if !state.fe_committed {
+                commit_attempt_metadata(arena, pass, unit, base)?;
+            }
+            let (outcome, record, rlib_key) = harvest_unit(
+                pass,
+                records,
+                slice,
+                position,
+                &report.reads,
+                &report.outputs,
+                base,
+            )?;
+            let now_us = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let unit = &mut slice[position];
+            unit.cg_run = Some(SchedRun {
+                unit: position,
+                graph_index: unit.graph_index,
+                package: unit.package.clone(),
+                name: unit.name.clone(),
+                phase: Phase::Cg,
+                class: unit.fe_run.as_ref().map_or(Class::P, |run| run.class),
+                start_us: unit.fe_run.as_ref().map_or(now_us, |run| run.start_us),
+                commit_us: now_us,
+                dispatched: true,
+                reused: false,
+                joint: true,
+            });
+            unit.record = Some(record);
+            unit.outcome = Some(outcome);
+            unit.rlib_key = Some(rlib_key);
+            unit.stage = Stage::Done;
+            Ok(())
+        }
+        (NodePhase::Cg, Outcome::Ok(report)) => {
+            let (outcome, record, rlib_key) = harvest_unit(
+                pass,
+                records,
+                slice,
+                position,
+                &report.reads,
+                &report.outputs,
+                base,
+            )?;
+            let unit = &mut slice[position];
+            unit.record = Some(record);
+            unit.outcome = Some(outcome);
+            unit.rlib_key = Some(rlib_key);
+            unit.stage = Stage::Done;
+            Ok(())
+        }
+        (NodePhase::Fe, Outcome::Err(message)) => {
+            pool.retire(slot);
+            Err(DriverError::Worker(message))
+        }
+        (NodePhase::Cg, Outcome::Err(message)) => {
+            pool.retire(slot);
+            Err(DriverError::Worker(message))
+        }
+        (NodePhase::Cg, Outcome::Fallback(reason)) => Err(DriverError::Worker(format!(
+            "a CG session reported a fallback without a plugin attempt: {reason}"
+        ))),
+    }
+}
+
+/// The attempt's metadata commit at outcome time: the session is over, so
+/// the `.rmeta` on disk is complete; verify the magic and commit under the
+/// §2.3.4 address (§2.3.4, W08).
+fn commit_attempt_metadata(
+    arena: &mut MappedStore,
+    pass: &BuildPass<'_>,
+    unit: &mut SliceUnit,
+    base: &Instant,
+) -> Result<(), DriverError> {
+    let path = unit.rmeta_path(pass.out_dir);
+    let bytes = fs::read(&path)
+        .map_err(|error| io_error("the attempt's .rmeta could not be read", &error))?;
+    if bytes.first_chunk::<4>() != Some(&RMETA_MAGIC) {
+        return Err(DriverError::Io(
+            "the attempt's .rmeta is not a metadata file".to_owned(),
+        ));
+    }
+    let key = Key::of(&bytes);
+    let rlib = unit.rlib_path(pass.out_dir);
+    arena
+        .insert(metadata_key(&rlib), Tag::Metadata.pack(false), &bytes)
+        .map_err(DriverError::from)?;
+    // The flip publishes through the shared mapping; the durability
+    // checkpoint is the build's end flush (§2.2.1: "no lock and no sync").
+    arena.commit().map_err(DriverError::from)?;
+    materialize_metadata_container(&rlib, &bytes)?;
+    unit.metadata = Some((path, key));
+    close_fe_run(unit, base);
+    Ok(())
+}
+
+/// The unit's record and answer after its outputs landed: the rlib's bytes
+/// are keyed and stored (§1.4 build step 5), the record's read-list is the
+/// full current set plus the session's served reads (§3.6 invariant 1:
+/// a value is valid by its key *or* its read-list — the worker's VFS
+/// journal is the honest half of that), and the CG run's window closes.
+fn harvest_unit(
+    pass: &BuildPass<'_>,
+    records: &mut FileStore,
+    slice: &mut [SliceUnit],
+    position: usize,
+    served_reads: &ReadList,
+    outputs: &[PathBuf],
+    base: &Instant,
+) -> Result<(UnitOutcome, UnitRecord, Key), DriverError> {
+    let (rlib_path, metadata_pair) = {
+        let unit = &slice[position];
+        (
+            unit.rlib_path(pass.out_dir),
+            unit.metadata.clone().expect("the FE committed before the CG harvested"),
+        )
+    };
+    let output_path = outputs
+        .iter()
+        .find(|path| path.as_path() == rlib_path.as_path())
+        .cloned()
+        .ok_or_else(|| DriverError::Worker("a worker reported no outputs".to_owned()))?;
+    let bytes = fs::read(&output_path)
+        .map_err(|error| io_error(&format!("reading {}", output_path.display()), &error))?;
+    let output_key = Key::of(&bytes);
+    records
+        .insert(output_key, Tag::Rlib.pack(false), &bytes)
+        .map_err(DriverError::from)?;
+    let mut current = assemble_current(pass, slice, position);
+    for group in Group::ALL {
+        current.push_all(group, served_reads.group(group));
+    }
+    let now_us = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let unit = &mut slice[position];
+    if let Some(run) = &mut unit.cg_run {
+        run.commit_us = now_us;
+    }
+    let profile = unit.profile;
+    let (package, name, unit_key) = (unit.package.clone(), unit.name.clone(), unit.unit_key);
+    let (rmeta, metadata_key_of_bytes) = metadata_pair;
+    Ok((
+        UnitOutcome {
+            package: package.clone(),
+            name: name.clone(),
+            profile,
+            rlib: output_path.clone(),
+            output_key,
+            rebuilt: true,
+        },
+        UnitRecord {
+            package,
+            name,
+            unit_key,
+            read_list: current,
+            outputs: vec![(output_path, output_key), (rmeta, metadata_key_of_bytes)],
+        },
+        output_key,
+    ))
+}
