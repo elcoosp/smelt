@@ -1,0 +1,40 @@
+//! `smelt-image` — the peregrine image runtime crate (§5 W16).
+//!
+//! W16 owns the crate edge of §2.5: the real image process turns CAS
+//! ingot records into executing code. The cas `Image` core (§2.5.1–§2.5.4)
+//! links and publishes; this crate owns the *real* path the plan assigns
+//! to the `smelt-image` deliverable:
+//!
+//! > "**W16 · `smelt-image` crate: Linux dual-map + real ingot load +
+//! >  GOT execution · L · deps: W12.**
+//! >  Deliverables: new crate `crates/smelt-image`; 2 GiB reservation per
+//! >  §2.5.1; memfd dual-map; zero-copy link of real CAS ingots
+//! >  (`cast_ref`, reloc stream, rodata/GOT append); execute a fixture
+//! >  function through the GOT.
+//! >  Acceptance: `cargo test -p smelt-image --test m3_link_real` —
+//! >  10,000 synthetic-but-real-format ingots link and execute; CORPUS-2's
+//! >  liba entry runs via GOT trampoline.
+//! >  Control: skip a reloc ⇒ execution mismatch detector.
+//! >  Budget: link ≤1.2 ms serial / 10k fns (recorded)."
+//!
+//! The seam lives in [`link`]: it probes the store's `Tag::IngotIndex`
+//! record the W12 emit left behind, fetches every indexed `Tag::Ingot`
+//! record, vouches each record's key against the key it is stored under
+//! (INV-01), casts the §2.5.6 layout in place (no deserialize), and links
+//! each ingot into a caller-owned [`Image`] — the §2.5.6 zero-copy link
+//! ending in the §2.5.4 GOT release store.
+//!
+//! W17 attaches the publish-ordering contract to this real path
+//! (`tests/m3_publish.rs`): the hot patch re-publishes a bound symbol's
+//! entry through one §2.5.4 release store while reader threads execute
+//! through the GOT with no lock, the image's publish journal pins the
+//! write → icache clean → sync-core membarrier → store order on every
+//! publish, the `AArch64` trampoline words the real link writes are checked
+//! against the §2.5.3 composition, and the planted publishing bugs
+//! (`WrongBytes` for the store-before-icache reorder, `SkippedSyncCore`
+//! for the skipped membarrier, `StaleBinding` for the relayout publish
+//! skip) are caught by the soundness oracle beside it.
+
+pub mod link;
+
+pub use link::{CrateLink, IngotBinding, LinkError, dev_image, link_crate_ingots};
