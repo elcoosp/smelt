@@ -11,6 +11,18 @@
 //! cargo run -p smelt --example du_command_demo [dir]
 //! ```
 
+// The load-bearing `extern crate` block every target that links
+// `smelt_driver` must declare (see `crates/smelt/src/main.rs`): this example
+// binary links the driver's rustc sysroot dylibs through the `smelt` lib.
+#![feature(rustc_private)]
+
+extern crate rustc_data_structures;
+extern crate rustc_driver as rustc_driver_impl;
+extern crate rustc_interface;
+extern crate rustc_metadata;
+extern crate rustc_span;
+extern crate rustc_target;
+
 use std::fs;
 
 use smelt::cli::{self, Command};
