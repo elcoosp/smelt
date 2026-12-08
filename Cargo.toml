@@ -26,7 +26,11 @@ unused_must_use = "deny"
 # C ABI boundary is ever crossed. The lint cannot see the contract, so the
 # workspace carries the scoped allow with this rationale instead of an
 # inline attribute (the allow-scan gate forbids those).
-improper_ctypes_definitions = { level = "allow", reason = "the §2.4.1 plugin entry symbol's type is fixed by rustc's own dlopen loader; rustc calls it from Rust and no C ABI boundary exists" }
+# The scoped allow's rationale lives in the comment above the lints
+# table: carrying it as a `reason` key warns on every build (an
+# unsupported manifest key for this cargo), so the comment is the
+# single source.
+improper_ctypes_definitions = { level = "allow" }
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
