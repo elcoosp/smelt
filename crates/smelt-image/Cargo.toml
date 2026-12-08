@@ -1,0 +1,25 @@
+[package]
+name = "smelt-image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "SMELT-CORE's peregrine image runtime crate (§2.5, W16): the Linux memfd dual-map W^X image over the §2.5.1 dev reservation, the zero-copy link of real CAS ingots (cast_ref, reloc stream, rodata/GOT append), and execution through the §2.5.4 GOT release store."
+
+[dependencies]
+smelt-cas = { path = "../smelt-cas" }
+
+[dev-dependencies]
+smelt-driver = { path = "../smelt-driver" }
+
+[lib]
+name = "smelt_image"
+path = "src/lib.rs"
+
+[[bench]]
+name = "link"
+harness = false
+
+[lints]
+workspace = true
