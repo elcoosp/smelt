@@ -11,7 +11,11 @@
 //! loop's own entry, the shape §2.3.1 names (`run_compiler(args, &mut
 //! callbacks)`, one session at a time) — so this module is that loop
 //! verbatim: read one [`Job`], materialize the session's VFS out of the
-//! shared CAS mapping, run the entrypoint once, report, repeat. The
+//! shared CAS mapping, run the entrypoint once, report, repeat. Since W09
+//! every session compiles with `-Cincremental` over the coordinator's
+//! per-root RAM directory (§2.3.5, D-07): the dep-graph a session saves
+//! is the one its successor loads, so the loop's second session of a unit
+//! answers over real recorded inputs. The
 //! §2.3.1 session-recycling invariant is structural here: each job's
 //! arenas and `GlobalCtxt` live inside one `compiler_entrypoint` call,
 //! and the process-global CAS handle is the shared mapping's path,
@@ -33,8 +37,9 @@ use smelt_cas::{FileStore, Store};
 use crate::proto::{Job, Outcome, Report, Request, read_request, write_handshake, write_outcome};
 use crate::vfs::{RamVfs, materialize};
 
-/// Where the worker finds the shared CAS mapping and builds its
-/// incremental store. The coordinator sets these per spawned process.
+/// Where the worker finds the shared CAS mapping and its incremental
+/// store. The coordinator sets these per spawned process (§2.3.1's
+/// canonized wire contract: `WorkerEnv { cas_arena_path, incremental_dir }`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerEnv {
     /// The shared CAS arena file both sides map (§1.3: one storage
@@ -45,6 +50,13 @@ pub struct WorkerEnv {
     /// when the coordinator did not name one: a plugin failure then has
     /// nothing to check and the unit fails.
     pub fallbacks: Option<PathBuf>,
+    /// The per-build-root RAM incremental directory (§2.3.5, D-07): the
+    /// directory every session of the root's units re-opens, so a warm
+    /// session loads the dep-graph its predecessor saved. The worker
+    /// creates it when missing and never deletes it — the directory
+    /// outlives sessions by design, and its lifecycle is the coordinator
+    /// root's (M4's `smelt gc` reaps superseded stores).
+    pub incremental: PathBuf,
 }
 
 impl WorkerEnv {
@@ -57,9 +69,13 @@ impl WorkerEnv {
     pub fn from_process_env() -> Result<Self, String> {
         let arena = std::env::var_os("SMELT_DRIVER_ARENA")
             .ok_or_else(|| "smelt-driver worker: SMELT_DRIVER_ARENA is not set".to_owned())?;
+        let incremental = std::env::var_os("SMELT_DRIVER_INCREMENTAL_DIR").ok_or_else(|| {
+            "smelt-driver worker: SMELT_DRIVER_INCREMENTAL_DIR is not set".to_owned()
+        })?;
         Ok(Self {
             arena: PathBuf::from(arena),
             fallbacks: std::env::var_os("SMELT_FALLBACKS").map(PathBuf::from),
+            incremental: PathBuf::from(incremental),
         })
     }
 }
@@ -77,53 +93,6 @@ impl rustc_driver_impl::Callbacks for SessionCallbacks {
         // arena, so no source file is read from disk on the hot path.
         config.file_loader = Some(Box::new(self.vfs.clone()));
     }
-}
-
-/// The RAM directory one session's incremental store lives in. §2.3.5:
-/// "rustc's red-green dep-graph lives on a memfd (RAM), not disk." A memfd
-/// cannot back the *directory* interface rustc's incremental store writes
-/// through, so the Linux honest equivalent is a directory on tmpfs — the
-/// same RAM residency, no disk byte — created per session and removed on
-/// drop; where tmpfs is unavailable (no `/dev/shm`) the session degrades
-/// to a plain temp directory.
-struct IncrementalRamDir {
-    path: PathBuf,
-}
-
-impl IncrementalRamDir {
-    /// Create this session's incremental directory.
-    fn create() -> Self {
-        // tmpfs (RAM) where the kernel provides it; a temp dir otherwise.
-        let base = if PathBuf::from("/dev/shm").is_dir() {
-            PathBuf::from("/dev/shm")
-        } else {
-            std::env::temp_dir()
-        };
-        let path = base.join(format!("smelt-incr-{}-{}", std::process::id(), nanos()));
-        let _ = std::fs::create_dir_all(&path);
-        Self { path }
-    }
-
-    /// The `-C incremental=<dir>` argument this session appends (the plan's
-    /// `-Zincremental` seam; the flag moved under `-C` on the pinned
-    /// nightly).
-    fn argument(&self) -> String {
-        format!("-Cincremental={}", self.path.display())
-    }
-}
-
-impl Drop for IncrementalRamDir {
-    fn drop(&mut self) {
-        // The session's dep-graph never touches disk twice: when the
-        // session ends, its RAM directory is gone.
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn nanos() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos())
 }
 
 /// Run the worker loop to EOF: one job per iteration, one session per job.
@@ -176,6 +145,23 @@ pub fn run_worker(input: &mut impl BufRead, output: &mut impl Write, env: &Worke
 /// (§2.4.1), the session loads the backend under `-Zcodegen-backend`; a
 /// failed attempt is a fallback only when the plugin recorded its reason
 /// (§2.4.5, INV-01), otherwise it is a plain failure.
+///
+/// Incremental is on by default (§2.3.5, W09): the session compiles with
+/// `-Cincremental=<the coordinator's per-root RAM directory>` (D-07), so
+/// a warm session re-opens the dep-graph its predecessor saved and the
+/// red-green decision runs over real inputs. The directory is created
+/// when missing and outlives the session — "dropped after the session"
+/// would leave the next session nothing to load.
+///
+/// The store is subdivided per config kind (`stock/`, `plugin/`): rustc's
+/// session directory holds ONE dep-graph per crate, and a session with a
+/// different compile config (the `-Zcodegen-backend` attempt against the
+/// stock re-invocation) refuses to load its predecessor's graph and
+/// overwrites it — measured: a stock warm session after a foreign-config
+/// session recomputes codegen (the cached object's mtime moves). Same-kind
+/// sessions sharing one store re-open it cleanly, so the subdivision is
+/// what makes the engine's warm path warm while the §2.4.5 probe thrashes
+/// only its own corner.
 fn run_session(env: &WorkerEnv, job: &Job) -> Result<Outcome, String> {
     let vfs = {
         let store = smelt_cas::MappedStore::open(&env.arena)
@@ -186,7 +172,20 @@ fn run_session(env: &WorkerEnv, job: &Job) -> Result<Outcome, String> {
         // coordinator alone, and the session holds only its own RAM arena.
     };
 
-    let incremental = IncrementalRamDir::create();
+    // §2.3.5 (W09): the session's incremental store — the coordinator's
+    // per-root RAM directory, subdivided per config kind so the stock
+    // engine's dep-graph never thrashes against a backend attempt's.
+    let incremental = if job.plugin.is_some() {
+        env.incremental.join("plugin")
+    } else {
+        env.incremental.join("stock")
+    };
+    if let Err(error) = std::fs::create_dir_all(&incremental) {
+        return Err(format!(
+            "the incremental directory {} failed to create: {error}",
+            incremental.display()
+        ));
+    }
     let mut args = Vec::with_capacity(job.args.len() + 2);
     args.push("rustc".to_owned());
     args.extend(job.args.iter().cloned());
@@ -195,10 +194,7 @@ fn run_session(env: &WorkerEnv, job: &Job) -> Result<Outcome, String> {
     if let Some(plugin) = &job.plugin {
         args.push(format!("-Zcodegen-backend={plugin}"));
     }
-    // SLICE-1 ISOLATION: incremental disabled while the hang is diagnosed.
-    if std::env::var_os("SMELT_DRIVER_INCREMENTAL").is_some() {
-        args.push(incremental.argument());
-    }
+    args.push(format!("-Cincremental={}", incremental.display()));
 
     let mut callbacks = SessionCallbacks { vfs: vfs.clone() };
     let ran = catch_fatal_errors(|| {
