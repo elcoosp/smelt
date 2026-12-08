@@ -30,7 +30,7 @@ use smelt_cas::{
     Tag, TargetKind, Unit, explain,
 };
 
-use crate::proto::{Job, Outcome, Report, Request, read_outcome, write_request};
+use crate::proto::{Job, Outcome, Request, read_handshake, read_outcome, write_request};
 
 /// Every way the driver's coordinator can fail.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +73,15 @@ struct WorkerProc {
     stdout: BufReader<ChildStdout>,
 }
 
+/// The store the plugin's per-crate fallback records live in (§2.4.5):
+/// beside the arena, named by the coordinator, verified by the worker.
+fn fallbacks_path(arena: &Path) -> PathBuf {
+    arena
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("fallbacks.cas")
+}
+
 /// The persistent worker pool (§2.3.1): up to N processes, spawned on
 /// demand, driven one job at a time, respawned on death.
 pub struct Pool {
@@ -85,7 +94,9 @@ pub struct Pool {
 impl Pool {
     /// Reserve a pool of `count` workers over the shared arena. Processes
     /// spawn on the first job that reaches their slot, so an idle pool
-    /// holds no arena mappings.
+    /// holds no arena mappings. The fallback records store (§2.4.5) is
+    /// derived from the arena's directory, exactly as the workers will
+    /// find it.
     #[must_use]
     pub fn new(driver: &Path, arena: &Path, count: usize) -> Self {
         Self {
@@ -108,7 +119,7 @@ impl Pool {
     ///
     /// Panics only on an internal invariant breach: a slot that the
     /// function itself just filled, which cannot be vacant.
-    pub fn submit(&mut self, job: &Job) -> Result<Report, DriverError> {
+    pub fn submit(&mut self, job: &Job) -> Result<Outcome, DriverError> {
         let slot = self.next;
         self.next = (self.next + 1) % self.slots.len();
         for _ in 0..2 {
@@ -125,7 +136,14 @@ impl Pool {
                 continue;
             }
             return match read_outcome(&mut worker.stdout) {
-                Ok(Outcome::Ok(report)) => Ok(report),
+                Ok(Outcome::Ok(report)) => Ok(Outcome::Ok(report)),
+                Ok(Outcome::Fallback(reason)) => {
+                    // §2.4.5: the recorded reason is the re-invocation's
+                    // mandate. The worker exits after reporting; retire the
+                    // slot so the re-invocation lands on a fresh process.
+                    self.retire(slot);
+                    Ok(Outcome::Fallback(reason))
+                }
                 Ok(Outcome::Err(message)) => {
                     // A reported failure means the session is poisoned;
                     // the worker exits nonzero itself. Retire and fail.
@@ -165,6 +183,10 @@ impl Pool {
         spawn
             .arg("worker")
             .env("SMELT_DRIVER_ARENA", &self.arena)
+            // §2.4.1 (D-03): the coordinator names the arena for the plugin
+            // under `SMELT_CAS`, and the fallback records store beside it.
+            .env("SMELT_CAS", &self.arena)
+            .env("SMELT_FALLBACKS", fallbacks_path(&self.arena))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -184,10 +206,15 @@ impl Pool {
             .stdout
             .take()
             .ok_or_else(|| DriverError::Io("the worker's stdout was closed".to_owned()))?;
+        // §2.3.1: the protocol version is handshaken before the first
+        // request, so a version mismatch fails at spawn, never mid-job.
+        let mut buffered = BufReader::new(stdout);
+        read_handshake(&mut buffered)
+            .map_err(|error| io_error("the worker's protocol version disagrees", &error))?;
         Ok(WorkerProc {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            stdout: buffered,
         })
     }
 
@@ -431,6 +458,11 @@ pub struct BuildRequest {
     /// The driver binary to spawn; `None` locates it beside this process,
     /// then on `PATH`. Tests pass the cargo-built binary explicitly.
     pub driver: Option<PathBuf>,
+    /// The `-Zcodegen-backend` dylib to attempt every unit with (§2.4.1);
+    /// a recorded fallback re-invokes the unit without it (§2.4.5).
+    /// `None` locates the plugin beside the driver binary, so a workspace
+    /// that builds `smelt-codegen` attempts the backend automatically.
+    pub plugin: Option<PathBuf>,
 }
 
 /// The build engine (§1.4 steps 1–6, slice 1): ingest, decide, schedule,
@@ -455,18 +487,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     // Ingest by content: every source is hashed into the shared arena, so
     // the workers never read a source from disk (§1.4 step 2, §2.3.3).
     let mut arena = open_arena(&arena_path)?;
-    let mut unit_sources: BTreeMap<usize, Vec<(PathBuf, Key)>> = BTreeMap::new();
-    for &index in &lib_units {
-        let unit = &graph.units()[index];
-        let source_path = unit_source_path(&request.root, &unit.package);
-        let bytes = fs::read(&source_path)
-            .map_err(|error| io_error(&format!("reading {}", source_path.display()), &error))?;
-        let key = Key::of(&bytes);
-        if !arena.contains(&key)? {
-            arena.insert(key, Tag::Blob.pack(false), &bytes)?;
-        }
-        unit_sources.insert(index, vec![(source_path, key)]);
-    }
+    let unit_sources = ingest_sources(&mut arena, &request.root, &graph, &lib_units)?;
     arena.commit()?;
     arena.flush()?;
 
@@ -477,8 +498,59 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     let cert_key = generation_certificate_key(&request.root);
     let certificate = load_certificate(&mut records, &cert_key)?;
     let prior = load_record(&mut records, certificate.map(|cert| cert.latest))?;
-    let prior_by_unit: BTreeMap<Key, &UnitRecord> = prior
-        .as_ref()
+
+    let driver = request.driver.clone().unwrap_or_else(driver_binary);
+    let pass = BuildPass {
+        request,
+        graph: &graph,
+        lib_units: &lib_units,
+        unit_sources: &unit_sources,
+        out_dir: &out_dir,
+        prior_by_unit: prior_by_unit_of(prior.as_ref()),
+        plugin: request.plugin.clone().or_else(|| plugin_beside(&driver)),
+    };
+    let answer = drive_units(&pass, &arena_path, prior.as_ref(), &mut records)?;
+    let generation = commit_generation(&mut records, &cert_key, certificate, &answer.unit_records)?;
+    records.flush()?;
+
+    let units = lib_units
+        .iter()
+        .filter_map(|index| answer.outcomes.get(index).cloned())
+        .collect();
+    Ok(BuildReport {
+        generation,
+        already_built: answer.already_built,
+        units,
+    })
+}
+
+/// The context one build pass drives units over: the request, the scheduled
+/// unit slice, the prepared source tables, the output directory, and the
+/// prior generation keyed by unit.
+struct BuildPass<'a> {
+    request: &'a BuildRequest,
+    graph: &'a Graph,
+    lib_units: &'a [usize],
+    unit_sources: &'a BTreeMap<usize, Vec<(PathBuf, Key)>>,
+    out_dir: &'a Path,
+    prior_by_unit: BTreeMap<Key, &'a UnitRecord>,
+    /// The `-Zcodegen-backend` dylib each stale unit attempts (§2.4.1);
+    /// `None` after a recorded fallback fired the stock re-invocation.
+    plugin: Option<PathBuf>,
+}
+
+/// What one build pass produced: the per-unit outcomes in the schedule's
+/// index space, the records the new generation keeps, and whether the
+/// no-op path answered (§1.4 build step 1).
+struct BuildAnswer {
+    outcomes: BTreeMap<usize, UnitOutcome>,
+    unit_records: Vec<UnitRecord>,
+    already_built: bool,
+}
+
+/// The prior generation keyed by unit key; empty on a first build.
+fn prior_by_unit_of(prior: Option<&GenerationRecord>) -> BTreeMap<Key, &UnitRecord> {
+    prior
         .map(|record| {
             record
                 .units
@@ -486,25 +558,27 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
                 .map(|unit| (unit.unit_key, unit))
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
+/// One pass in dependency order (§1.4 build step 3, slice 1: serial dispatch
+/// over the pool; the two-phase FE/CG scheduler is §2.3.6's later slice).
+/// Each unit's decision runs on the cas explain core against its current
+/// inputs; a stale unit is submitted and harvested immediately so its
+/// dependents' --extern edges bind to the fresh output.
+fn drive_units(
+    pass: &BuildPass<'_>,
+    arena_path: &Path,
+    prior: Option<&GenerationRecord>,
+    records: &mut FileStore,
+) -> Result<BuildAnswer, DriverError> {
     let mut outcomes: BTreeMap<usize, UnitOutcome> = BTreeMap::new();
     let mut unit_records: Vec<UnitRecord> = Vec::new();
-    let driver = request.driver.clone().unwrap_or_else(driver_binary);
-    let mut pool = Pool::new(&driver, &arena_path, request.workers.max(1));
+    let driver = pass.request.driver.clone().unwrap_or_else(driver_binary);
+    let mut pool = Pool::new(&driver, arena_path, pass.request.workers.max(1));
     let mut already_built = prior.is_some();
-    // One pass in dependency order (§1.4 build step 3, slice 1: serial
-    // dispatch over the pool). Each unit's decision runs on the cas explain
-    // core; a stale unit is submitted and harvested immediately so its
-    // dependents' --extern edges bind to the fresh output.
-    // One pass in dependency order (§1.4 build step 3, slice 1: serial
-    // dispatch over the pool; the two-phase FE/CG scheduler is §2.3.6's
-    // later slice). Each unit's decision (§1.4 step 1) runs on the cas
-    // explain core against its current inputs; a stale unit is submitted
-    // and harvested immediately so its dependents' --extern edges bind to
-    // the fresh output.
-    for &index in &lib_units {
-        let unit = &graph.units()[index];
+    for &index in pass.lib_units {
+        let unit = &pass.graph.units()[index];
         let dep_pairs: Vec<(String, PathBuf)> = unit
             .deps
             .iter()
@@ -519,7 +593,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
             .iter()
             .filter_map(|dep| outcomes.get(dep).map(|outcome| outcome.output_key))
             .collect();
-        let args = rustc_args(unit, &dep_pairs, &out_dir, &request.root);
+        let args = rustc_args(unit, &dep_pairs, pass.out_dir, &pass.request.root);
         let mut joined_args = Vec::new();
         for arg in &args {
             joined_args.extend_from_slice(arg.as_bytes());
@@ -529,7 +603,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         let link_key = Key::domain("smelt link 1", &[unit.name.as_bytes()]);
 
         let mut current = ReadList::new();
-        for (_, key) in &unit_sources[&index] {
+        for (_, key) in &pass.unit_sources[&index] {
             current.push(Group::Source, *key);
         }
         for key in &dep_keys {
@@ -538,88 +612,171 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         current.push(Group::Link, link_key);
         current.push(Group::Flags, flags_key);
 
-        let rlib = out_dir.join(format!("lib{}.rlib", unit.name));
-        let reusable = prior_by_unit.get(&unit.key).is_some_and(|record| {
+        let rlib = pass.out_dir.join(format!("lib{}.rlib", unit.name));
+        let reusable = pass.prior_by_unit.get(&unit.key).is_some_and(|record| {
             explain(&record.read_list, &current).is_clean()
                 && record.outputs.iter().any(|(path, key)| {
                     *path == rlib && fs::read(path).is_ok_and(|bytes| Key::of(&bytes) == *key)
                 })
         });
         if reusable {
-            let record = prior_by_unit[&unit.key];
-            let (path, key) = record
-                .outputs
-                .iter()
-                .find(|(path, _)| *path == rlib)
-                .map(|(path, key)| (path.clone(), *key))
-                .ok_or_else(|| DriverError::Io("a reusable unit lost its output".to_owned()))?;
-            outcomes.insert(
-                index,
-                UnitOutcome {
-                    package: unit.package.clone(),
-                    name: unit.name.clone(),
-                    profile: unit.profile,
-                    rlib: path,
-                    output_key: key,
-                    rebuilt: false,
-                },
-            );
-            unit_records.push(UnitRecord {
-                package: unit.package.clone(),
-                name: unit.name.clone(),
-                unit_key: unit.key,
-                read_list: current,
-                outputs: vec![(rlib, key)],
-            });
+            let (outcome, record) =
+                reused_outcome(pass.prior_by_unit[&unit.key], &rlib, unit, current)?;
+            outcomes.insert(index, outcome);
+            unit_records.push(record);
         } else {
             already_built = false;
-            let report = pool.submit(&Job {
-                args,
-                sources: unit_sources[&index]
-                    .iter()
-                    .map(|(path, key)| (path.clone(), *key))
-                    .collect(),
-                outputs: vec![rlib.clone()],
-            })?;
-            let output_path = report
-                .outputs
-                .first()
-                .cloned()
-                .ok_or_else(|| DriverError::Io("a worker reported no outputs".to_owned()))?;
-            let bytes = fs::read(&output_path)
-                .map_err(|error| io_error(&format!("reading {}", output_path.display()), &error))?;
-            let output_key = Key::of(&bytes);
-            records.insert(output_key, Tag::Rlib.pack(false), &bytes)?;
-            outcomes.insert(
-                index,
-                UnitOutcome {
-                    package: unit.package.clone(),
-                    name: unit.name.clone(),
-                    profile: unit.profile,
-                    rlib: output_path.clone(),
-                    output_key,
-                    rebuilt: true,
-                },
-            );
-            unit_records.push(UnitRecord {
-                package: unit.package.clone(),
-                name: unit.name.clone(),
-                unit_key: unit.key,
-                // The record's read-list is the full input set the next
-                // generation must match: the worker's served reads (source
-                // group) plus this unit's deps/link/flags, so explain()
-                // can decide the no-op path (§3.6 invariant 1).
-                read_list: current,
-                outputs: vec![(output_path, output_key)],
-            });
+            let (outcome, record) = compile_unit(&mut pool, pass, index, &args, current, records)?;
+            outcomes.insert(index, outcome);
+            unit_records.push(record);
         }
     }
     pool.shutdown()?;
+    Ok(BuildAnswer {
+        outcomes,
+        unit_records,
+        already_built,
+    })
+}
 
-    // Commit the new generation (§1.4 build step 6): the record, then the
-    // certificate that points at it, in one store commit.
+/// Hash every lib unit's source into the shared arena and return the
+/// per-unit (path, key) tables (§1.4 build step 2).
+fn ingest_sources(
+    arena: &mut MappedStore,
+    root: &Path,
+    graph: &Graph,
+    lib_units: &[usize],
+) -> Result<BTreeMap<usize, Vec<(PathBuf, Key)>>, DriverError> {
+    let mut unit_sources: BTreeMap<usize, Vec<(PathBuf, Key)>> = BTreeMap::new();
+    for &index in lib_units {
+        let unit = &graph.units()[index];
+        let source_path = unit_source_path(root, &unit.package);
+        let bytes = fs::read(&source_path)
+            .map_err(|error| io_error(&format!("reading {}", source_path.display()), &error))?;
+        let key = Key::of(&bytes);
+        if !arena.contains(&key)? {
+            arena.insert(key, Tag::Blob.pack(false), &bytes)?;
+        }
+        unit_sources.insert(index, vec![(source_path, key)]);
+    }
+    Ok(unit_sources)
+}
+
+/// The outcome and record a reusable unit carries into the new generation:
+/// the prior output, verified by content, re-wrapped (§1.4 build step 1).
+fn reused_outcome(
+    record: &UnitRecord,
+    rlib: &Path,
+    unit: &Unit,
+    current: ReadList,
+) -> Result<(UnitOutcome, UnitRecord), DriverError> {
+    let (path, key) = record
+        .outputs
+        .iter()
+        .find(|(path, _)| path.as_path() == rlib)
+        .map(|(path, key)| (path.clone(), *key))
+        .ok_or_else(|| DriverError::Io("a reusable unit lost its output".to_owned()))?;
+    Ok((
+        UnitOutcome {
+            package: unit.package.clone(),
+            name: unit.name.clone(),
+            profile: unit.profile,
+            rlib: path.clone(),
+            output_key: key,
+            rebuilt: false,
+        },
+        UnitRecord {
+            package: unit.package.clone(),
+            name: unit.name.clone(),
+            unit_key: unit.key,
+            read_list: current,
+            outputs: vec![(path, key)],
+        },
+    ))
+}
+
+/// Submit one stale unit to the pool, harvest its output, key and store the
+/// bytes, and return the outcome and record the generation keeps. When a
+/// plugin is in play (§2.4.1) the first attempt loads the backend; a
+/// recorded fallback re-invokes the unit without it — the exact stock-LLVM
+/// command the no-plugin path runs (§2.4.5).
+fn compile_unit(
+    pool: &mut Pool,
+    pass: &BuildPass<'_>,
+    index: usize,
+    args: &[String],
+    current: ReadList,
+    records: &mut FileStore,
+) -> Result<(UnitOutcome, UnitRecord), DriverError> {
+    let unit = &pass.graph.units()[index];
+    let sources = &pass.unit_sources[&index];
+    let rlib = pass.out_dir.join(format!("lib{}.rlib", unit.name));
+    let mut attempt = pass.plugin.as_ref().map(|path| path.display().to_string());
+    let report = loop {
+        let job = Job {
+            args: args.to_vec(),
+            sources: sources
+                .iter()
+                .map(|(path, key)| (path.clone(), *key))
+                .collect(),
+            outputs: vec![rlib.clone()],
+            plugin: attempt.clone(),
+        };
+        match pool.submit(&job)? {
+            Outcome::Ok(report) => break report,
+            Outcome::Fallback(reason) => {
+                let Some(_) = attempt.take() else {
+                    return Err(DriverError::Io(
+                        "a fallback fired without a plugin attempt".to_owned(),
+                    ));
+                };
+                eprintln!("smelt-driver: {reason}; re-invoking without the backend (§2.4.5)");
+            }
+            Outcome::Err(message) => return Err(DriverError::Worker(message)),
+        }
+    };
+    let output_path = report
+        .outputs
+        .first()
+        .cloned()
+        .ok_or_else(|| DriverError::Io("a worker reported no outputs".to_owned()))?;
+    let bytes = fs::read(&output_path)
+        .map_err(|error| io_error(&format!("reading {}", output_path.display()), &error))?;
+    let output_key = Key::of(&bytes);
+    records.insert(output_key, Tag::Rlib.pack(false), &bytes)?;
+    Ok((
+        UnitOutcome {
+            package: unit.package.clone(),
+            name: unit.name.clone(),
+            profile: unit.profile,
+            rlib: output_path.clone(),
+            output_key,
+            rebuilt: true,
+        },
+        UnitRecord {
+            package: unit.package.clone(),
+            name: unit.name.clone(),
+            unit_key: unit.key,
+            // The record's read-list is the full input set the next
+            // generation must match: the worker's served reads (source
+            // group) plus this unit's deps/link/flags, so explain()
+            // can decide the no-op path (§3.6 invariant 1).
+            read_list: current,
+            outputs: vec![(output_path, output_key)],
+        },
+    ))
+}
+
+/// Commit the new generation (§1.4 build step 6): the record, then the
+/// certificate that points at it, in one store commit.
+fn commit_generation(
+    records: &mut FileStore,
+    cert_key: &Key,
+    certificate: Option<Certificate>,
+    unit_records: &[UnitRecord],
+) -> Result<u64, DriverError> {
     let record = GenerationRecord {
-        units: unit_records,
+        units: unit_records.to_vec(),
     };
     let record_bytes = record.encode();
     let record_key = Key::of(&record_bytes);
@@ -629,22 +786,11 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         prior: certificate.map(|cert| cert.latest),
     };
     records.insert(
-        cert_key,
+        *cert_key,
         Tag::Certificate.pack(false),
         &certificate.encode(),
     )?;
-    let generation = records.commit()?;
-    records.flush()?;
-
-    let units = lib_units
-        .iter()
-        .filter_map(|index| outcomes.get(index).cloned())
-        .collect();
-    Ok(BuildReport {
-        generation,
-        already_built,
-        units,
-    })
+    Ok(records.commit()?)
 }
 
 /// The recorded answer for `smelt why`: the units that reran, and the
@@ -867,6 +1013,17 @@ fn load_record(
         },
         None => Ok(None),
     }
+}
+
+/// Locate the `-Zcodegen-backend` plugin beside the driver binary: the
+/// workspace layout puts `libsmelt_codegen.so` where the other targets
+/// land, so a build that produced the backend attempts it (§2.4.1).
+fn plugin_beside(driver: &Path) -> Option<PathBuf> {
+    let beside = driver
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(format!("{}smelt_codegen.so", std::env::consts::DLL_PREFIX));
+    beside.is_file().then_some(beside)
 }
 
 /// Locate the `smelt-driver` binary: beside this process, then on `PATH`.
