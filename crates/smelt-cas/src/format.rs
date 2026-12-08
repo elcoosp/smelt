@@ -148,6 +148,10 @@ pub enum Tag {
     /// per-item compile-key set the codegen backend derived from live
     /// MIR. Domain-keyed by crate name, so it is not content-addressed.
     Identity = 15,
+    /// A crate's ingot index (§2.4.4, W12): the sorted compile-key set of
+    /// the ingot records the backend emitted for the crate's forge-covered
+    /// bodies. Domain-keyed by crate name, so it is not content-addressed.
+    IngotIndex = 16,
 }
 
 impl Tag {
@@ -170,6 +174,7 @@ impl Tag {
             Self::Fallback => 13,
             Self::Sandbox => 14,
             Self::Identity => 15,
+            Self::IngotIndex => 16,
         }
     }
 
@@ -200,6 +205,7 @@ impl Tag {
             13 => Self::Fallback,
             14 => Self::Sandbox,
             15 => Self::Identity,
+            16 => Self::IngotIndex,
             _ => return None,
         };
         Some((tag, executable))
