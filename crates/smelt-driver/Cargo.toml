@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
-description = "SMELT-CORE's resident compile driver (§2.3): N persistent worker processes looping the rustc driver entrypoint, the CAS-backed FileLoader VFS and MetadataLoader bridge, and the RAM-resident incremental store. Requires a nightly toolchain with the rustc-dev component (see rust-toolchain.toml)."
+description = "SMELT-CORE's resident compile driver (§2.3): N persistent worker processes looping the rustc driver entrypoint, the CAS-backed FileLoader VFS and MetadataLoader bridge, and the per-root incremental store enabled by default (W09). Requires a nightly toolchain with the rustc-dev component (see rust-toolchain.toml)."
 
 [dependencies]
 smelt-cas = { path = "../smelt-cas" }
@@ -18,6 +18,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "smelt-driver"
 path = "src/main.rs"
+
+[[bench]]
+name = "reentry"
+harness = false
 
 [lints]
 workspace = true
