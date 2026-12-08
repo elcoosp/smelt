@@ -25,7 +25,7 @@ extern crate rustc_target;
 
 use std::time::Instant;
 
-use smelt_cas::{explain, Phase, ReadList};
+use smelt_cas::{Phase, ReadList, explain};
 use smelt_driver::{SchedRun, SchedTrace};
 
 /// The plan's budget line, quoted for the INV-12 record.
@@ -61,10 +61,16 @@ fn main() {
     for (unit, deps) in fe_deps.iter().enumerate() {
         let mut prior = ReadList::new();
         let mut current = ReadList::new();
-        prior.push(smelt_cas::Group::Link, smelt_cas::Key::of(unit.to_le_bytes()));
-        current.push(smelt_cas::Group::Link, smelt_cas::Key::of(unit.to_le_bytes()));
+        prior.push(
+            smelt_cas::Group::Link,
+            smelt_cas::Key::of(&unit.to_le_bytes()),
+        );
+        current.push(
+            smelt_cas::Group::Link,
+            smelt_cas::Key::of(&unit.to_le_bytes()),
+        );
         for &dep in deps {
-            let key = smelt_cas::Key::of(dep.to_le_bytes());
+            let key = smelt_cas::Key::of(&dep.to_le_bytes());
             prior.push(smelt_cas::Group::Deps, key);
             current.push(smelt_cas::Group::Deps, key);
         }
@@ -82,15 +88,39 @@ fn main() {
     // edges (§2.3.6, §2.1). The audit is what the acceptance asserts over
     // reality; here it runs over the decision layer's own schedule.
     let started = Instant::now();
+    let trace = synthesized_cascade(&fe_deps, &packages);
+    let audit = trace.audit();
+    let audit_wall = started.elapsed();
+    assert!(
+        audit.violations.is_empty(),
+        "the synthesized cascade schedules clean: {:?}",
+        audit.violations
+    );
+    assert!(
+        !audit.overlaps.is_empty(),
+        "the pipelined cascade carries A.CG ∥ B.FE overlaps"
+    );
+
+    println!(
+        "W14 decision-cost bench: {decisions} warm reuse decisions in {decision_wall:?}; \
+         {} runs audited in {audit_wall:?} ({} overlaps found) | budget: {BUDGET_LINE} | \
+         commit local (uncommitted) | runner class dev (2-core linux-x86_64 sandbox) | \
+         corpus CORPUS-50 shape (50 units, fanin 3) | command cargo test -p smelt-driver \
+         --bench sched | dev-class numbers gate nothing (INV-12)",
+        trace.runs.len(),
+        audit.overlaps.len()
+    );
+}
+
+/// The synthesized pipelined cascade (§2.3.6): every FE starts one step
+/// after its dependencies' metadata committed, every CG one step after its
+/// own FE — the schedule shape the audit must accept cleanly, with the
+/// overlaps the acceptance requires visible.
+fn synthesized_cascade(fe_deps: &[Vec<usize>], packages: &[xtask::corpus::Package]) -> SchedTrace {
     let mut runs = Vec::new();
-    let mut commit_of: Vec<(u64, u64)> = vec![(0, 0); packages.len()];
+    let mut commit_of: Vec<(u64, u64)> = vec![(0, 0); fe_deps.len()];
     for (unit, deps) in fe_deps.iter().enumerate() {
-        let fe_start = deps
-            .iter()
-            .map(|&dep| commit_of[dep].1)
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let fe_start = deps.iter().map(|&dep| commit_of[dep].1).max().unwrap_or(0) + 1;
         let fe_commit = fe_start + 1;
         commit_of[unit] = (fe_start, fe_commit);
         runs.push(SchedRun {
@@ -124,30 +154,9 @@ fn main() {
         });
         let _ = fe_start;
     }
-    let trace = SchedTrace {
+    SchedTrace {
         runs,
         fe_cap: 2,
-        fe_deps: fe_deps.clone(),
-    };
-    let audit = trace.audit();
-    let audit_wall = started.elapsed();
-    assert!(
-        audit.violations.is_empty(),
-        "the synthesized cascade schedules clean: {:?}",
-        audit.violations
-    );
-    assert!(
-        !audit.overlaps.is_empty(),
-        "the pipelined cascade carries A.CG ∥ B.FE overlaps"
-    );
-
-    println!(
-        "W14 decision-cost bench: {decisions} warm reuse decisions in {decision_wall:?}; \
-         {} runs audited in {audit_wall:?} ({} overlaps found) | budget: {BUDGET_LINE} | \
-         commit local (uncommitted) | runner class dev (2-core linux-x86_64 sandbox) | \
-         corpus CORPUS-50 shape (50 units, fanin 3) | command cargo test -p smelt-driver \
-         --bench sched | dev-class numbers gate nothing (INV-12)",
-        trace.runs.len(),
-        audit.overlaps.len()
-    );
+        fe_deps: fe_deps.to_vec(),
+    }
 }
