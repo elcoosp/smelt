@@ -10,7 +10,7 @@
 //! argument scopes the answer to one package.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::Path;
 
 use smelt_cas::Group;
 use smelt_driver::{DriverError, WhySummary, run_why};
@@ -22,7 +22,7 @@ use smelt_driver::{DriverError, WhySummary, run_why};
 ///
 /// Returns the driver's failure (no generation yet, broken certificate
 /// chain, storage failure).
-pub fn run(package: Option<String>) -> Result<String, DriverError> {
+pub fn run(package: Option<&str>) -> Result<String, DriverError> {
     let root = std::env::current_dir().map_err(|error| {
         DriverError::Io(format!("the working directory is unreadable: {error}"))
     })?;
@@ -34,9 +34,9 @@ pub fn run(package: Option<String>) -> Result<String, DriverError> {
 /// # Errors
 ///
 /// Returns the driver's failure.
-pub fn run_at(root: &PathBuf, package: Option<String>) -> Result<String, DriverError> {
+pub fn run_at(root: &Path, package: Option<&str>) -> Result<String, DriverError> {
     let summary = run_why(root)?;
-    Ok(render(&root, &summary, package.as_deref()))
+    Ok(render(root, &summary, package))
 }
 
 /// The report the command prints: one block per unit, the changed groups
