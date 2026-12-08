@@ -905,9 +905,9 @@ const fn mod_rm(reg: u8, rm: u8) -> u8 {
     0xC0 | ((reg & 0x7) << 3) | (rm & 0x7)
 }
 
-/// The byte length one instruction contributes, given its allocation and
-/// target — the pre-pass that places blocks before the encoders run.
-fn inst_bytes(inst: &Inst, _alloc: &Alloc, target: Target) -> usize {
+/// The byte length one instruction contributes, given its target — the
+/// pre-pass that places blocks before the encoders run.
+fn inst_bytes(inst: &Inst, target: Target) -> usize {
     let Some(op) = inst.op_enum() else {
         return 0;
     };
@@ -936,9 +936,12 @@ fn inst_bytes(inst: &Inst, _alloc: &Alloc, target: Target) -> usize {
             Op::Nop => 1,
             Op::Const => 10, // MOV r64, imm64
             Op::Add | Op::Sub | Op::Load | Op::Store => 3,
-            // Mul: REX 0F AF; Ret: move into rax + RET — the value never
-            // sits in rax (the call-clobbered return register).
-            Op::Mul | Op::Ret => 4,
+            // Mul: the move into the destination (3) plus REX 0F AF (4) —
+            // IMUL is two-operand, so `dst = a * b` moves `a` into `dst`
+            // first. Ret: move into rax + RET — the value never sits in
+            // rax (the call-clobbered return register).
+            Op::Mul => 7,
+            Op::Ret => 4,
             Op::Check => 11, // CMP + JGE + UD2
             Op::Br => 5,     // JMP rel32
             Op::Bz => 9,     // TEST + JE rel32
@@ -1162,11 +1165,17 @@ fn encode_x86_64_inst(
             Ok(None)
         }
         Op::Mul => {
-            let (dst, src) = (reg(inst.dst), reg(inst.b));
-            out.push(rex(true, dst >= 8, src >= 8));
+            // IMUL is two-operand (`dst = dst * src`), so the SSA `dst = a
+            // * b` moves `a` into `dst` before multiplying by `b` — the
+            // destination register holds nothing meaningful yet.
+            let (dst, a, b) = (reg(inst.dst), reg(inst.a), reg(inst.b));
+            out.push(rex(true, a >= 8, dst >= 8));
+            out.push(0x89); // MOV r/m64, r64
+            out.push(mod_rm(a, dst));
+            out.push(rex(true, dst >= 8, b >= 8));
             out.push(0x0F);
             out.push(0xAF); // IMUL r64, r/m64
-            out.push(mod_rm(dst, src));
+            out.push(mod_rm(dst, b));
             Ok(None)
         }
         Op::CmpLt => {
@@ -1299,12 +1308,16 @@ fn encode_x86_64_control(
     }
 }
 
-/// Emit the `-O0` pipeline for one verified body: isel, regalloc, and the
-/// direct encoding into an [`Ingot`] keyed by the §2.4.2 compile key at the
-/// [`Tier::Dev`] level. No assembler, no textual round-trip: the machine
-/// encodings are written straight into the code buffer, cross-function
-/// calls reserve the §2.5.3 span and carry one relocation naming the callee
-/// symbol, and the same inputs emit byte-identical bytes (§3.6 invariant 3).
+/// Emit one verified body through the selected tier's pipeline: isel,
+/// regalloc, and the direct encoding into an [`Ingot`] keyed by the
+/// §2.4.2 compile key at `tier` — the tier flag in the key is W13's
+/// deliverable ("tier flag in `compile_key`"), so an ingot from one tier
+/// is never served as another's. The pass pipeline itself is the caller's
+/// (§2.4.3: the `-O2` tier runs [`crate::passes`] over the same SSA
+/// first). No assembler, no textual round-trip: the machine encodings are
+/// written straight into the code buffer, cross-function calls reserve
+/// the §2.5.3 span and carry one relocation naming the callee symbol, and
+/// the same inputs emit byte-identical bytes (§3.6 invariant 3).
 ///
 /// # Errors
 ///
@@ -1322,6 +1335,7 @@ fn encode_x86_64_control(
 pub fn emit(
     body: &Body,
     compile_id: &CompileId,
+    tier: Tier,
     symbol: u64,
     target: Target,
     panic: Panic,
@@ -1347,10 +1361,10 @@ pub fn emit(
     };
     for inst in body.insts() {
         block_starts.entry(inst.block).or_insert(offset);
-        offset += u64::try_from(inst_bytes(inst, &alloc, target)).unwrap_or(0);
+        offset += u64::try_from(inst_bytes(inst, target)).unwrap_or(0);
     }
 
-    let key = compile_key(compile_id, Tier::Dev, target, panic, producer);
+    let key = compile_key(compile_id, tier, target, panic, producer);
     let mut relocs = Vec::new();
     match target {
         Target::AppleSilicon | Target::LinuxArm64 => {
@@ -1375,7 +1389,7 @@ pub fn emit(
                 {
                     relocs.push(reloc);
                 }
-                offset += u64::try_from(inst_bytes(inst, &alloc, target)).unwrap_or(0);
+                offset += u64::try_from(inst_bytes(inst, target)).unwrap_or(0);
             }
             let mut bytes = Vec::with_capacity(words.len() * 4);
             for word in &words {
@@ -1406,7 +1420,7 @@ pub fn emit(
                 {
                     relocs.push(reloc);
                 }
-                offset += u64::try_from(inst_bytes(inst, &alloc, target)).unwrap_or(0);
+                offset += u64::try_from(inst_bytes(inst, target)).unwrap_or(0);
             }
             build_ingot(key, symbol, &bytes, relocs)
         }
@@ -1501,6 +1515,7 @@ pub fn drive_forge_lever(body: &Body, target: Target, ignore_liveness: bool) -> 
         let Ok(ingot) = emit(
             body,
             &compile_id,
+            Tier::Dev,
             CALLED_SYMBOL,
             target,
             Panic::Unwind,
