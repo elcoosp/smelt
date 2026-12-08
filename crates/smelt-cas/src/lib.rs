@@ -85,6 +85,7 @@ mod filemap;
 mod forge;
 mod format;
 mod gc;
+mod identity;
 mod image;
 mod incremental;
 mod index;
@@ -148,6 +149,7 @@ pub use gc::{
     drive_collect, gc_schedule, planted_root_omission, reachable, reap, tiered_merge,
     watermark_collecting,
 };
+pub use identity::{IDENTITY_LABEL, IdentityRecord, crate_identity_key};
 pub use image::{
     Binding, EntryHandle, GOT_ENTRY_BYTES, Image, ImageLayout, ImageOp, ImagePlan,
     MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,
@@ -172,7 +174,7 @@ pub use jobserver::{
 #[cfg(target_os = "linux")]
 pub use mapped::MappedStore;
 pub use memory::MemoryStore;
-pub use metadata::{CasMetadataLoader, MetadataLoader};
+pub use metadata::{CasMetadataLoader, MetadataLoader, metadata_key, metadata_serve_key};
 pub use model::ReferenceModel;
 pub use native::{
     NativeOp, NativeRecord, NativeReport, NativeViolation, drive_native, native_key,
