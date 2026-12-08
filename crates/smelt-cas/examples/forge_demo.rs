@@ -8,9 +8,9 @@
 //! allocator carry the §3.7 planted-bug controls.
 
 use smelt_cas::{
-    CALLED_SYMBOL, CompileId, ImagePlan, IngotBuilder, Key, Panic, Producer, Target, drive_forge,
-    emit, forge_schedule, planted_dangling_handle, planted_double_assign, planted_read_before_def,
-    planted_register_overwrite, verify,
+    CALLED_SYMBOL, CompileId, ImagePlan, IngotBuilder, Key, Panic, Producer, Target, Tier,
+    drive_forge, emit, forge_schedule, planted_dangling_handle, planted_double_assign,
+    planted_read_before_def, planted_register_overwrite, verify,
 };
 
 fn main() {
@@ -41,6 +41,7 @@ fn main() {
     let first = emit(
         &body,
         &id,
+        Tier::Dev,
         0x5E18,
         Target::LinuxArm64,
         Panic::Unwind,
@@ -50,6 +51,7 @@ fn main() {
     let second = emit(
         &body,
         &id,
+        Tier::Dev,
         0x5E18,
         Target::LinuxArm64,
         Panic::Unwind,
