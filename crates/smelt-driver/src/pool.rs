@@ -503,6 +503,14 @@ pub struct BuildRequest {
     /// `None` locates the plugin beside the driver binary, so a workspace
     /// that builds `smelt-codegen` attempts the backend automatically.
     pub plugin: Option<PathBuf>,
+    /// Extra rustc flags every unit compiles with, appended after the
+    /// stock argv and folded into the unit's `Flags` read-list group
+    /// (§2.1: features fold into unit identity). The codegen tiers drive
+    /// this: W12's `-O0` acceptance builds the dev tier with overflow
+    /// checks off (the D-04 v1 subset's arithmetic is the Forge core's
+    /// unchecked word ops), and W13's release tier passes
+    /// `-Copt-level=2`. Empty by default: the stock argv is unchanged.
+    pub flags: Vec<String>,
 }
 
 /// The build engine (§1.4 steps 1–6, slice 1): ingest, decide, schedule,
@@ -653,7 +661,8 @@ fn drive_units(
             .iter()
             .filter_map(|dep| metadata.get(dep).cloned())
             .collect();
-        let args = rustc_args(unit, &dep_pairs, pass.out_dir, &pass.request.root);
+        let mut args = rustc_args(unit, &dep_pairs, pass.out_dir, &pass.request.root);
+        args.extend(pass.request.flags.iter().cloned());
         let mut joined_args = Vec::new();
         for arg in &args {
             joined_args.extend_from_slice(arg.as_bytes());
@@ -822,7 +831,7 @@ fn compile_unit(
             Outcome::Ok(report) => break report,
             Outcome::Fallback(reason) => {
                 let Some(_) = attempt.take() else {
-                    return Err(DriverError::Io(
+                    return Err(DriverError::Worker(
                         "a fallback fired without a plugin attempt".to_owned(),
                     ));
                 };
@@ -836,7 +845,7 @@ fn compile_unit(
         .iter()
         .find(|path| path.as_path() == rlib)
         .cloned()
-        .ok_or_else(|| DriverError::Io("a worker reported no outputs".to_owned()))?;
+        .ok_or_else(|| DriverError::Worker("a worker reported no outputs".to_owned()))?;
     let bytes = fs::read(&output_path)
         .map_err(|error| io_error(&format!("reading {}", output_path.display()), &error))?;
     let output_key = Key::of(&bytes);
