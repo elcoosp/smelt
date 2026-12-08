@@ -298,7 +298,7 @@ fn an_edited_liba_surfaces_in_whys_deps_group_alone() {
 fn the_metadata_key_domain_is_path_stable() {
     let path = PathBuf::from("/tmp/whatever/target/smelt/out/libliba.rlib");
     let first = smelt_cas::metadata_key(&path);
-    let second = smelt_cas::metadata_key(path);
+    let second = smelt_cas::metadata_key(&path);
     assert_eq!(first, second, "the same path resolves the same record key");
     assert_ne!(
         first,
