@@ -15,7 +15,7 @@
 //! by content, no worker is spawned at all.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::Path;
 
 use smelt_driver::{BuildReport, BuildRequest, DriverError};
 
@@ -38,14 +38,15 @@ pub fn run() -> Result<String, DriverError> {
 /// # Errors
 ///
 /// Returns the driver's failure.
-pub fn run_at(root: &PathBuf) -> Result<String, DriverError> {
+pub fn run_at(root: &Path) -> Result<String, DriverError> {
     let request = BuildRequest {
-        root: root.clone(),
+        root: root.to_path_buf(),
         workers: worker_count(),
         driver: None,
+        plugin: None,
     };
     let report = smelt_driver::run_build(&request)?;
-    Ok(render(&root, &report))
+    Ok(render(root, &report))
 }
 
 /// The pool size: the machine's parallelism (§2.3.1 spawns N workers; the
