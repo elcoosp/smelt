@@ -22,5 +22,9 @@ path = "src/main.rs"
 name = "corpus"
 harness = false
 
+[[bench]]
+name = "gate"
+harness = false
+
 [lints]
 workspace = true
