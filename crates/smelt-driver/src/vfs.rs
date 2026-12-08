@@ -41,6 +41,11 @@ pub struct RamVfs {
     reads: Arc<Mutex<ReadList>>,
 }
 
+/// The path→(key, bytes) table a session's arena serves. The key rides
+/// beside the bytes so every served read is recorded under its content key
+/// (§3.6 invariant 1), and `RamVfs::register` verifies the bytes against it.
+type SourceTable = BTreeMap<PathBuf, (Key, Arc<[u8]>)>;
+
 impl RamVfs {
     /// An empty arena.
     #[must_use]
@@ -243,6 +248,10 @@ mod tests {
         );
         // A second materialization is a new session with a new sink.
         let other = materialize(&store, &table).unwrap();
-        assert!(other.read_list().group(Group::Source).is_empty());
+        assert_eq!(
+            other.read_list().group(Group::Source).len(),
+            0,
+            "a new session's sink starts empty"
+        );
     }
 }
