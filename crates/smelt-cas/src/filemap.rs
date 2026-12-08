@@ -95,7 +95,10 @@ impl FileStore {
         // into a merge-commit; an up-to-date writer's flush is the plain
         // persist below — a second commit would just bump the generation.
         if let Some(tip) = committed_tip(&self.path)?
-            && tip.live.keys().any(|key| !self.engine.live.contains_key(key))
+            && tip
+                .live
+                .keys()
+                .any(|key| !self.engine.live.contains_key(key))
         {
             merge_tip(&mut self.engine, &tip);
             self.engine.commit()?;
@@ -172,8 +175,10 @@ fn committed_tip(path: &Path) -> Result<Option<Engine>, Error> {
     let bytes = fs::read(path)?;
     match Engine::from_bytes(bytes, true) {
         Ok(engine) if engine.generation > 0 => Ok(Some(engine)),
-        Ok(_) => Ok(None),
-        Err(_) => Ok(None),
+        // A valid-but-empty engine (generation 0) and a torn file read as
+        // absence alike (§2.2.1: the newest whole slot whose segment
+        // verifies is the committed generation — neither has one).
+        _ => Ok(None),
     }
 }
 
