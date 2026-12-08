@@ -279,7 +279,20 @@ impl CasBridgeAdapter {
         // happened from committed bytes, and a store failure cannot take
         // the bytes back. The journal names the crate's §2.3.4 address —
         // the rlib spelling — so one serve per dependency, either spelling.
-        let _ = handle::record_metadata_serve(&canonical_rlib(path), key);
+        // The coordinator names the store through `SMELT_FALLBACKS`; a
+        // bridge serving from an explicit arena without one (the in-crate
+        // test edge) journals beside that arena — the same derivation
+        // `pool.rs` applies when it names the env.
+        let journal = handle::fallbacks_path().cloned().or_else(|| {
+            self.arena
+                .as_deref()
+                .and_then(|arena| arena.parent().map(|parent| parent.join("fallbacks.cas")))
+        });
+        if let Some(journal) = journal
+            && let Ok(mut records) = handle::open_or_create(&journal)
+        {
+            let _ = handle::record_metadata_serve_at(&mut records, &canonical_rlib(path), key);
+        }
         Some(bytes)
     }
 }
@@ -288,7 +301,10 @@ impl CasBridgeAdapter {
 /// sibling — the path the plan's §2.3.4 address is derived from. Every
 /// other path returns unchanged.
 fn canonical_rlib(path: &Path) -> PathBuf {
-    if path.extension().is_some_and(|extension| extension == "rmeta") {
+    if path
+        .extension()
+        .is_some_and(|extension| extension == "rmeta")
+    {
         path.with_extension("rlib")
     } else {
         path.to_path_buf()
@@ -481,11 +497,10 @@ mod tests {
     /// coordinator's spawn env uses, so the journal probe here matches the
     /// real run's.
     fn journal_for(arena: &Path) -> PathBuf {
-        arena
-            .parent()
-            .map_or_else(|| PathBuf::from("fallbacks.cas"), |parent| {
-                parent.join("fallbacks.cas")
-            })
+        arena.parent().map_or_else(
+            || PathBuf::from("fallbacks.cas"),
+            |parent| parent.join("fallbacks.cas"),
+        )
     }
 
     #[test]
