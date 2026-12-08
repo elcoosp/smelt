@@ -1,8 +1,9 @@
-//! The `xtask` binary: the argv edge of the §4.3 task runner (§5 W02).
-//! `corpus gen` writes a §4.3 corpus; `bounds [--check]` runs the cas
-//! benches and records `perf/bounds.json` with the INV-12 tuple. All
-//! logic lives in the `xtask` library so the acceptance tests drive the
-//! same surface both ways.
+//! The `xtask` binary: the argv edge of the §4.3 task runner (§5 W02,
+//! §5 W15). `corpus gen` writes a §4.3 corpus; `bounds [--check]` runs
+//! the cas benches and records `perf/bounds.json` with the INV-12 tuple;
+//! `gate g2` runs the row-M2 gate harness's three stages and answers the
+//! plan's acceptance. All logic lives in the `xtask` library so the
+//! acceptance tests drive the same surface both ways.
 //!
 //! Exit codes follow the CLI contract's shape (§2.1): `0` success, `1`
 //! command failure, `2` usage error.
@@ -16,6 +17,7 @@ use xtask::bounds::{
     write_report,
 };
 use xtask::corpus::{CorpusSpec, generate, tree_key, write};
+use xtask::gate::{STAGES, StageAudit, audit_stages, gate_verdict, render_stages, run_stages};
 
 /// The default seed: the plan's own name, `SMELT`, as its bytes.
 const DEFAULT_SEED: u64 = 0x0053_4D45_4C54;
@@ -52,6 +54,7 @@ fn dispatch(argv: &[String]) -> Result<(), Failure> {
     match *head {
         "corpus" => corpus_command(&rest[1..]),
         "bounds" => bounds_command(&rest[1..]),
+        "gate" => gate_command(&rest[1..]),
         "--help" | "-h" => {
             print!("{}", usage());
             Ok(())
@@ -196,6 +199,53 @@ fn bounds_command(args: &[&str]) -> Result<(), Failure> {
     Ok(())
 }
 
+/// `xtask gate g2`: run the row-M2 gate harness (§5 W15) — audit the
+/// stage registry against the plan's three deliverables, run each
+/// stage's real `cargo test` edge, and answer the plan's acceptance.
+fn gate_command(args: &[&str]) -> Result<(), Failure> {
+    let Some(action) = args.first() else {
+        return Err(Failure::Usage(
+            "`xtask gate` needs an action: g2".to_owned(),
+        ));
+    };
+    if *action != "g2" {
+        return Err(Failure::Usage(format!("unknown gate action `{action}`")));
+    }
+    if let Some(unexpected) = args[1..].first() {
+        return Err(Failure::Usage(format!("unknown gate flag `{unexpected}`")));
+    }
+    let audit = audit_stages(&STAGES);
+    match &audit {
+        StageAudit::Clean => println!("audit: the registry is the plan's three G2 stages"),
+        StageAudit::Findings(findings) => {
+            for finding in findings {
+                println!("audit finding: {finding}");
+            }
+        }
+    }
+    println!("stages (§5 W15 deliverables, in plan order):");
+    print!("{}", render_stages(&STAGES));
+    let rows = run_stages(&workspace_root(), &STAGES)
+        .map_err(|(command, error)| Failure::Run(format!("{command}: {error}")))?;
+    for row in &rows {
+        println!(
+            "stage {}: {} ({:.1?}) — {}",
+            row.id,
+            if row.passed { "green" } else { "FAILED" },
+            std::time::Duration::from_micros(row.duration_us),
+            row.command
+        );
+    }
+    if let Err(failures) = gate_verdict(&audit, &rows) {
+        for failure in &failures {
+            eprintln!("gate g2: {failure}");
+        }
+        return Err(Failure::Run("the G2 gate is red".to_owned()));
+    }
+    println!("gate g2: green — the row-M2 acceptance holds (§5 W15)");
+    Ok(())
+}
+
 /// The workspace root, from the crate this binary was built from: xtask is
 /// a workspace-rooted tool (§5 W02: "`crates/xtask` (workspace member)").
 fn workspace_root() -> PathBuf {
@@ -218,7 +268,7 @@ fn usage() -> String {
         text,
         "xtask — SMELT-CORE's workspace task runner (docs/ARCHITECTURE.md §4.3, §5 W02)"
     );
-    let _ = writeln!(text, "commands: corpus gen, bounds [--check]");
+    let _ = writeln!(text, "commands: corpus gen, bounds [--check], gate g2");
     let _ = writeln!(
         text,
         "  corpus gen --crates N --loc L --fanin F [--seed HEX] [--out DIR]"
@@ -234,6 +284,11 @@ fn usage() -> String {
     let _ = writeln!(
         text,
         "      run the cas benches, record {PERF_JSON} with the INV-12 tuple, exit nonzero on a budget breach"
+    );
+    let _ = writeln!(text, "  gate g2");
+    let _ = writeln!(
+        text,
+        "      run the §5 W15 row-M2 gate harness: identity, fallback, why — exit nonzero on any red stage"
     );
     text
 }
