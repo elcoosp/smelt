@@ -1,0 +1,26 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "SMELT-CORE's workspace task runner (§4.3): the deterministic corpus generator behind CORPUS-50/CORPUS-300 (`xtask corpus gen`) and the bounds harness skeleton that runs the cas benches and records their verdicts with the INV-12 tuple (`xtask bounds [--check]`)."
+
+[dependencies]
+smelt-cas = { path = "../smelt-cas" }
+
+[lib]
+name = "xtask"
+path = "src/lib.rs"
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[[bench]]
+name = "corpus"
+harness = false
+
+[lints]
+workspace = true
