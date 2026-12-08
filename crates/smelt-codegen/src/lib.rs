@@ -60,5 +60,6 @@ extern crate rustc_span;
 extern crate rustc_target;
 
 pub mod backend;
+pub mod forge;
 pub mod handle;
 pub mod identity;
