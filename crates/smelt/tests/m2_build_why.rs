@@ -2,7 +2,7 @@
 //! workers.
 //!
 //! Row M2 of `docs/ARCHITECTURE.md` §4.2 — "`smelt-driver` (worker pool,
-//! FileLoader VFS, MetadataLoader bridge, memfd incremental)" — slice 1
+//! `FileLoader` VFS, `MetadataLoader` bridge, memfd incremental)" — slice 1
 //! lands the pool, the VFS, and the incremental store, with the stock LLVM
 //! backend as the plan's own fallback path (§2.4.5: "The fallback is stock
 //! rustc, zero maintenance"). The gate this file pins:
@@ -14,6 +14,18 @@
 //! spawns real `smelt-driver worker` processes; the coordinator locates
 //! that binary beside itself. Nothing here touches a mirror of the
 //! machinery.
+
+// The load-bearing `extern crate` block every target that links
+// `smelt_driver` must declare (see `crates/smelt/src/main.rs`): this test
+// binary links the driver's rustc sysroot dylibs through the `smelt` lib.
+#![feature(rustc_private)]
+
+extern crate rustc_data_structures;
+extern crate rustc_driver as rustc_driver_impl;
+extern crate rustc_interface;
+extern crate rustc_metadata;
+extern crate rustc_span;
+extern crate rustc_target;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -132,7 +144,7 @@ fn a_source_edit_reruns_only_the_changed_unit_and_why_explains_it() {
         "the changed group is named: {stdout}"
     );
     assert!(
-        stdout.contains("+") && stdout.contains("-"),
+        stdout.contains('+') && stdout.contains('-'),
         "the specific digests are printed: {stdout}"
     );
 
