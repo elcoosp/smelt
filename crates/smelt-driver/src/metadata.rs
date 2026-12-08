@@ -106,7 +106,7 @@ mod tests {
 
     /// The `rust\0\0\0` magic every `.rmeta`/`.rlib` metadata section opens
     /// with; the decode the front-end performs (floor #1) starts here.
-    const RMETA_MAGIC: [u8; 4] = [b'r', b'u', b's', b't'];
+    const RMETA_MAGIC: [u8; 4] = *b"rust";
 
     #[test]
     fn committed_metadata_serves_at_one_memcpy() {
