@@ -248,9 +248,17 @@ impl CasBridgeAdapter {
     /// group, journals the serve, and returns the committed bytes (the
     /// caller's one memcpy, §2.3.4); a miss or an unreadable mapping
     /// returns `None` and the stock supply answers instead.
+    ///
+    /// An `.rmeta` spelling names the same crate as its rlib sibling: the
+    /// two-phase scheduler's FE attempts (W14) bind the dependency's
+    /// standalone `.rmeta` — rustc stats the extern path before any
+    /// metadata loader runs, and at the FE gate only that file exists —
+    /// while the §2.3.4 address stays the one the coordinator commits
+    /// under, derived from the rlib path. Both spellings therefore probe
+    /// and journal through the same address.
     fn serve_from_arena(&self, path: &Path) -> Option<Vec<u8>> {
         let arena = self.arena.as_deref()?;
-        let probe = smelt_cas::metadata_key(path);
+        let probe = smelt_cas::metadata_key(&canonical_rlib(path));
         // Fresh open per serve (INV-08: nothing session-scoped outlives
         // the call); the coordinator may have committed between jobs.
         let store = MappedStore::open(arena).ok()?;
@@ -269,9 +277,21 @@ impl CasBridgeAdapter {
             .push(Group::Deps, key);
         // The journal is evidence, not correctness: the serve has already
         // happened from committed bytes, and a store failure cannot take
-        // the bytes back.
-        let _ = handle::record_metadata_serve(path, key);
+        // the bytes back. The journal names the crate's §2.3.4 address —
+        // the rlib spelling — so one serve per dependency, either spelling.
+        let _ = handle::record_metadata_serve(&canonical_rlib(path), key);
         Some(bytes)
+    }
+}
+
+/// The `.rmeta` spelling a W14 FE attempt binds resolves to its rlib
+/// sibling — the path the plan's §2.3.4 address is derived from. Every
+/// other path returns unchanged.
+fn canonical_rlib(path: &Path) -> PathBuf {
+    if path.extension().is_some_and(|extension| extension == "rmeta") {
+        path.with_extension("rlib")
+    } else {
+        path.to_path_buf()
     }
 }
 
@@ -318,7 +338,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use rustc_metadata::creader::MetadataLoader as RustcMetadataLoader;
-    use smelt_cas::{Group, MappedStore, Store, Tag};
+    use smelt_cas::{FileStore, Group, MappedStore, Store, Tag};
 
     use super::{CasBridgeAdapter, ClosedBridge};
 
@@ -422,6 +442,50 @@ mod tests {
             "a repeated read folds: one record key, listed once"
         );
         let _ = std::fs::remove_file(&arena);
+    }
+
+    /// The W14 spelling: an FE attempt binds the dependency's standalone
+    /// `.rmeta` (its rlib is still in codegen). The bridge resolves the
+    /// spelling to the crate's §2.3.4 address — the rlib sibling — serves
+    /// the committed bytes, and journals the serve under the rlib path so
+    /// the W08 instrumentation stays one-entry-per-dependency.
+    #[test]
+    fn an_rmeta_spelling_serves_through_the_rlib_address() {
+        let rlib = PathBuf::from("target/smelt/out/libliba.rlib");
+        let rmeta = rlib.with_extension("rmeta");
+        let bytes = metadata_bytes(7);
+        let arena = arena_with_metadata("rmeta-spelling", &rlib, &bytes);
+
+        let bridge = CasBridgeAdapter::at(Some(&arena));
+        let served = bridge
+            .get_rlib_metadata(&host_target(), &rmeta)
+            .expect("the rmeta spelling serves");
+        assert_eq!(&served[..4], &RMETA_MAGIC, "the committed bytes serve");
+        assert_eq!(
+            bridge.read_list().group(Group::Deps),
+            &[smelt_cas::Key::of(&bytes)],
+            "the serve is recorded under the deps group"
+        );
+        // The journal names the rlib spelling, one entry per dependency.
+        let store = FileStore::open(&journal_for(&arena)).expect("the journal store opens");
+        let (_, journaled) = store
+            .get(&smelt_cas::metadata_serve_key(&rlib))
+            .expect("the journal probes")
+            .expect("the serve is journaled under the rlib spelling");
+        assert_eq!(journaled.len(), 32, "the journal carries the served key");
+        let _ = std::fs::remove_file(&arena);
+        let _ = std::fs::remove_file(journal_for(&arena));
+    }
+
+    /// The evidence store beside `arena` — the same derivation the
+    /// coordinator's spawn env uses, so the journal probe here matches the
+    /// real run's.
+    fn journal_for(arena: &Path) -> PathBuf {
+        arena
+            .parent()
+            .map_or_else(|| PathBuf::from("fallbacks.cas"), |parent| {
+                parent.join("fallbacks.cas")
+            })
     }
 
     #[test]
