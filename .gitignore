@@ -4,3 +4,6 @@
 # Ship handoff artifacts — delivered in the zip but not tracked.
 ship.toml
 .github/pr-body.md
+
+# Generated measurement artifacts — the bounds harness writes here at run time (W02/W31).
+/perf
