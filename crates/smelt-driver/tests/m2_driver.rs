@@ -56,6 +56,7 @@ fn request(dir: &Path) -> BuildRequest {
         root: dir.to_path_buf(),
         workers: 2,
         driver: Some(PathBuf::from(env!("CARGO_BIN_EXE_smelt-driver"))),
+        plugin: None,
     }
 }
 
@@ -99,9 +100,8 @@ fn a_failed_session_is_reported_and_the_pool_recovers() {
     )
     .unwrap();
 
-    let error = match run_build(&request(&dir)) {
-        Ok(_) => panic!("a broken crate must fail the build"),
-        Err(error) => error,
+    let Err(error) = run_build(&request(&dir)) else {
+        panic!("a broken crate must fail the build")
     };
     let message = error.to_string();
     assert!(
