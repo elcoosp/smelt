@@ -95,6 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         workers: 2,
         driver: Some(target_dir().join("smelt-driver")),
         plugin: None, // located beside the driver binary when built
+        flags: Vec::new(),
     })?;
     println!("smelt build {}", dir.display());
     for unit in &report.units {
