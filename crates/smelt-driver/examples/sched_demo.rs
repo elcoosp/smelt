@@ -21,7 +21,8 @@ extern crate rustc_target;
 
 use std::path::{Path, PathBuf};
 
-use smelt_driver::{BuildRequest, Phase};
+use smelt_cas::Phase;
+use smelt_driver::BuildRequest;
 
 fn copy_fixture(root: &Path) -> PathBuf {
     let fixture = root.join("crates/smelt/fixtures/two_crate");
@@ -95,8 +96,16 @@ fn main() {
             run.package,
             run.name,
             run.class,
-            if run.dispatched { "" } else { " (reuse-resolved)" },
-            if run.joint { " (joint stock session)" } else { "" },
+            if run.dispatched {
+                ""
+            } else {
+                " (reuse-resolved)"
+            },
+            if run.joint {
+                " (joint stock session)"
+            } else {
+                ""
+            },
         );
     }
     let audit = report.trace.audit();
@@ -109,8 +118,10 @@ fn main() {
         println!("  violation: {violation:?}");
     }
     for (dep, unit) in &audit.overlaps {
-        println!("  overlap: the dependency at position {dep} ran CG while the dependent at \
-                  position {unit} ran FE");
+        println!(
+            "  overlap: the dependency at position {dep} ran CG while the dependent at \
+                  position {unit} ran FE"
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
