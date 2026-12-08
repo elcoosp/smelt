@@ -11,9 +11,31 @@
 //! harness could measure it — now lives in [`MappedStore`], byte-identical
 //! to what this backend writes.
 //!
+//! §2.2.1 owns the commit under concurrent writers, and the two-phase
+//! scheduler (W14) makes them real: a dependency's FE attempt and its
+//! dependent's run concurrently, and the plugin's evidence edge (the
+//! §2.4.5 fallback records, the W10b identity records, the W08 serve
+//! journal) writes this store from every session. The plan's protocol is
+//! the one implemented here:
+//!
+//! > "Writers append a new immutable segment with no lock and no sync;
+//! >  then take `flock` (jittered 100 µs→2 ms), re-read head, append
+//! >  manifest, write the *inactive* slot in place, unlock. Newest whole
+//! >  slot whose segment verifies is the committed generation."
+//!
+//! `commit` and `flush` hold an exclusive `flock` for the whole
+//! read-merge-write; the plan's jittered retry is subsumed by the kernel's
+//! wait queue (the store's write rate is per-session, so fairness is not
+//! load-bearing). Re-reading the head inside the lock and merging its
+//! records under this writer's is what makes a concurrent writer's commit
+//! land instead of being erased by a stale whole-file write — the
+//! lost-update control at the bottom of this module pins that.
+//!
 //! [`MappedStore`]: crate::MappedStore
 
 use std::fs;
+use std::ops::{Deref, DerefMut};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use crate::engine::{Engine, Store};
@@ -57,14 +79,111 @@ impl FileStore {
         })
     }
 
-    /// Persist the arena to the file.
+    /// Persist the arena to the file. A writer whose engine has fallen
+    /// behind the file first merges the file's committed tip under its own
+    /// records (§2.2.1: "re-read head"), so the write never erases a
+    /// concurrent writer's committed segment; when the file already
+    /// matches the engine, the flush is a no-op. The whole operation holds
+    /// the file's exclusive `flock`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Io`] when the write fails.
     pub fn flush(&mut self) -> Result<(), Error> {
+        let _lock = StoreLock::hold(&self.path)?;
+        // Only a tip carrying records this writer lacks turns the flush
+        // into a merge-commit; an up-to-date writer's flush is the plain
+        // persist below — a second commit would just bump the generation.
+        if let Some(tip) = committed_tip(&self.path)?
+            && tip.live.keys().any(|key| !self.engine.live.contains_key(key))
+        {
+            merge_tip(&mut self.engine, &tip);
+            self.engine.commit()?;
+        }
+        if self.path.exists() && fs::read(&self.path)? == self.engine.arena.as_slice() {
+            return Ok(());
+        }
         fs::write(&self.path, self.engine.arena.as_slice())?;
         Ok(())
+    }
+}
+
+/// The exclusive file lock §2.2.1's commit protocol holds from the head
+/// re-read through the manifest write. Dropping releases and closes.
+struct StoreLock {
+    file: fs::File,
+}
+
+impl StoreLock {
+    /// Lock `path` exclusively, creating the file when missing so a first
+    /// commit and a first flush serialize against each other too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when the file cannot open or `flock` refuses.
+    fn hold(path: &Path) -> Result<Self, Error> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        // SAFETY: `flock` operates on the file descriptor the `File` owns
+        // for this call's lifetime; no other invariants are involved.
+        let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if held != 0 {
+            return Err(Error::Io(std::io::Error::last_os_error().to_string()));
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // SAFETY: as in `hold`; the descriptor is valid until the `File`
+        // drops after this unlock.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+impl Deref for StoreLock {
+    type Target = fs::File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.file
+    }
+}
+
+impl DerefMut for StoreLock {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.file
+    }
+}
+
+/// The committed tip of the file at `path`, freshly read: the head re-read
+/// §2.2.1's protocol does inside the lock. `None` when the file is absent
+/// or has nothing committed yet; a torn file reads as absence here — the
+/// writer commits its own records rather than failing the evidence edge,
+/// and the next reader's INV-05 recovery reports the tear.
+fn committed_tip(path: &Path) -> Result<Option<Engine>, Error> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path)?;
+    match Engine::from_bytes(bytes, true) {
+        Ok(engine) if engine.generation > 0 => Ok(Some(engine)),
+        Ok(_) => Ok(None),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Merge a freshly read tip under this writer's records: every tip key
+/// this writer has not itself inserted joins the live set, so both
+/// writers' segments survive. On a key collision this writer's record
+/// wins — its intent is the newer one (the certificate rewrite case).
+fn merge_tip(engine: &mut Engine, tip: &Engine) {
+    for (key, record) in &tip.live {
+        engine.live.entry(*key).or_insert_with(|| record.clone());
     }
 }
 
@@ -75,8 +194,18 @@ impl Store for FileStore {
     fn insert(&mut self, key: Key, tag: u16, bytes: &[u8]) -> Result<(), Error> {
         self.engine.insert(key, tag, bytes)
     }
+    /// §2.2.1's two-slot flip under concurrent writers: hold the file's
+    /// `flock`, re-read the head, merge the tip's records under this
+    /// writer's, append the merged segment, write the inactive slot, and
+    /// persist — the whole read-merge-write inside the lock.
     fn commit(&mut self) -> Result<u64, Error> {
-        self.engine.commit()
+        let _lock = StoreLock::hold(&self.path)?;
+        if let Some(tip) = committed_tip(&self.path)? {
+            merge_tip(&mut self.engine, &tip);
+        }
+        let generation = self.engine.commit()?;
+        fs::write(&self.path, self.engine.arena.as_slice())?;
+        Ok(generation)
     }
     fn seal(&mut self) -> Result<(), Error> {
         self.engine.seal()
@@ -95,5 +224,75 @@ impl Store for FileStore {
     }
     fn len(&self) -> usize {
         self.engine.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FileStore, Store};
+    use crate::format::Key;
+    use std::path::PathBuf;
+
+    /// The scratch path for one writer's store file.
+    fn scratch(name: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "smelt-cas-filemap-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_file(&dir);
+        dir
+    }
+
+    /// The W14 control for §2.2.1's protocol: two writers hold handles on
+    /// one file; each opened before the other committed. The serial slice
+    /// never exercised this — the two-phase scheduler's overlapping plugin
+    /// sessions do, and a stale whole-file write would erase the first
+    /// writer's record. Both must survive, verified by a third reader.
+    #[test]
+    fn two_writers_do_not_lose_each_others_records() {
+        let path = scratch("lost-update");
+        let mut first = FileStore::create(&path).expect("the first store creates");
+        let mut second = FileStore::create(&path).expect("the second store creates");
+
+        first
+            .insert(
+                Key::of(b"first record"),
+                crate::Tag::Blob.pack(false),
+                b"first record",
+            )
+            .expect("the first record inserts");
+        first.commit().expect("the first writer commits");
+
+        // The second writer opened before the first committed; its stale
+        // whole-file write must not erase the first record.
+        second
+            .insert(
+                Key::of(b"second record"),
+                crate::Tag::Blob.pack(false),
+                b"second record",
+            )
+            .expect("the second record inserts");
+        second.commit().expect("the second writer commits");
+
+        let reader = FileStore::open(&path).expect("the file reopens");
+        assert!(
+            reader
+                .get(&Key::of(b"first record"))
+                .expect("the reader probes")
+                .is_some(),
+            "the first writer's record survived the concurrent commit"
+        );
+        assert!(
+            reader
+                .get(&Key::of(b"second record"))
+                .expect("the reader probes")
+                .is_some(),
+            "the second writer's record survived too"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
