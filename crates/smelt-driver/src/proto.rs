@@ -21,6 +21,12 @@ use std::path::PathBuf;
 
 use smelt_cas::{Key, ReadList};
 
+/// The wire version the two sides handshake before the first request
+/// (§2.3.1: "The protocol is dependency-free and versioned by a
+/// `proto_version` handshake byte; bump it on any framing change"). v2
+/// adds the per-job plugin path and the `fallback` reply (§2.4.5, W11).
+pub const PROTO_VERSION: u32 = 2;
+
 /// One compile job the coordinator hands a worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
@@ -35,6 +41,10 @@ pub struct Job {
     /// The paths a successful compile must produce. The worker reports the
     /// subset that exists; a successful run missing one is an error.
     pub outputs: Vec<PathBuf>,
+    /// The `-Zcodegen-backend` dylib to attempt this unit with, when the
+    /// coordinator wants the plugin tried (§2.4.1). `None` is the
+    /// stock-LLVM path (§2.4.5's re-invocation target).
+    pub plugin: Option<String>,
 }
 
 /// What a worker reports after one job.
@@ -48,6 +58,10 @@ pub enum Outcome {
     /// worker exits after reporting so the coordinator can respawn it
     /// (§2.3.2 crash recovery treats a dead worker the same way).
     Err(String),
+    /// The plugin attempt failed but recorded its reason (§2.4.5): the
+    /// coordinator re-invokes the unit without `-Zcodegen-backend`. The
+    /// message carries the recorded reason's summary.
+    Fallback(String),
 }
 
 /// The payload of an [`Outcome::Ok`].
@@ -92,9 +106,45 @@ pub fn write_request(pipe: &mut impl Write, request: &Request) -> std::io::Resul
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect::<Vec<_>>(),
             )?;
+            match &job.plugin {
+                Some(path) => {
+                    pipe.write_all(b"1\n")?;
+                    write_string(pipe, path)?;
+                }
+                None => pipe.write_all(b"0\n")?,
+            }
             Ok(())
         }
     }
+}
+
+/// Write the protocol-version handshake the worker sends on connect
+/// (§2.3.1). The coordinator verifies it with [`read_handshake`] before
+/// its first request.
+///
+/// # Errors
+///
+/// Returns the underlying `io` error when the pipe rejects a write.
+pub fn write_handshake(pipe: &mut impl Write) -> std::io::Result<()> {
+    writeln!(pipe, "version {PROTO_VERSION}")
+}
+
+/// Read and verify the protocol-version handshake the worker sends on
+/// connect. A mismatched version is a framing error: the two sides would
+/// disagree about every later field.
+///
+/// # Errors
+///
+/// Returns an `InvalidData` error on a wrong or unreadable version.
+pub fn read_handshake(pipe: &mut impl BufRead) -> std::io::Result<()> {
+    let line = read_command_line(pipe)?;
+    let expected = format!("version {PROTO_VERSION}");
+    if line != expected {
+        return Err(bad(&format!(
+            "the worker speaks `{line}`, this coordinator speaks `{expected}`"
+        )));
+    }
+    Ok(())
 }
 
 /// Read one request. [`read_request`] is the worker's side of [`write_request`].
@@ -118,10 +168,16 @@ pub fn read_request(pipe: &mut impl BufRead) -> std::io::Result<Request> {
                 sources.insert(path, Key::from_bytes(key));
             }
             let outputs = read_strings(pipe)?.into_iter().map(PathBuf::from).collect();
+            let plugin = if read_count(pipe)? == 1 {
+                Some(read_string(pipe)?)
+            } else {
+                None
+            };
             Ok(Request::Run(Job {
                 args,
                 sources,
                 outputs,
+                plugin,
             }))
         }
         other => Err(bad(&format!("unknown request `{other}`"))),
@@ -140,6 +196,10 @@ pub fn write_outcome(pipe: &mut impl Write, outcome: &Outcome) -> std::io::Resul
         Outcome::Err(message) => {
             pipe.write_all(b"err\n")?;
             write_string(pipe, message)
+        }
+        Outcome::Fallback(reason) => {
+            pipe.write_all(b"fallback\n")?;
+            write_string(pipe, reason)
         }
         Outcome::Ok(report) => {
             pipe.write_all(b"ok\n")?;
@@ -169,6 +229,7 @@ pub fn read_outcome(pipe: &mut impl BufRead) -> std::io::Result<Outcome> {
     let line = read_command_line(pipe)?;
     match line.as_str() {
         "err" => Ok(Outcome::Err(read_string(pipe)?)),
+        "fallback" => Ok(Outcome::Fallback(read_string(pipe)?)),
         "ok" => {
             let outputs = read_strings(pipe)?.into_iter().map(PathBuf::from).collect();
             let len = read_count(pipe)?;
@@ -244,7 +305,8 @@ fn read_strings(pipe: &mut impl BufRead) -> std::io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Job, Outcome, Report, Request, read_outcome, read_request, write_outcome, write_request,
+        Job, Outcome, Report, Request, read_handshake, read_outcome, read_request, write_handshake,
+        write_outcome, write_request,
     };
     use std::collections::BTreeMap;
     use std::io::Cursor;
@@ -285,11 +347,29 @@ mod tests {
             ],
             sources,
             outputs: vec![PathBuf::from("target/smelt/out/libliba.rlib")],
+            plugin: Some("libsmelt_codegen.so".to_owned()),
         };
         assert_eq!(
             roundtrip_request(&Request::Run(job.clone())),
-            Request::Run(job)
+            Request::Run(job.clone())
         );
+        // A job without the plugin attempt carries the absence verbatim.
+        let mut plain = job.clone();
+        plain.plugin = None;
+        assert_eq!(
+            roundtrip_request(&Request::Run(plain.clone())),
+            Request::Run(plain)
+        );
+    }
+
+    #[test]
+    fn the_handshake_agrees_and_rejects_a_mismatch() {
+        let mut wire = Vec::new();
+        write_handshake(&mut wire).unwrap();
+        assert!(read_handshake(&mut Cursor::new(wire.clone())).is_ok());
+        let mut wrong = Vec::new();
+        wrong.extend_from_slice(b"version 1\n");
+        assert!(read_handshake(&mut Cursor::new(wrong)).is_err());
     }
 
     #[test]
@@ -306,7 +386,19 @@ mod tests {
                 assert_eq!(report.outputs, vec![PathBuf::from("out/liblibb.rlib")]);
                 assert_eq!(report.reads.key(), reads.key());
             }
-            Outcome::Err(message) => panic!("the ok outcome lost its body: {message}"),
+            Outcome::Fallback(_) | Outcome::Err(_) => {
+                panic!("the ok outcome lost its body")
+            }
+        }
+    }
+
+    #[test]
+    fn a_fallback_outcome_carries_the_reason() {
+        let outcome =
+            Outcome::Fallback("`liba` fell back to stock LLVM: empty forge subset".to_owned());
+        match roundtrip_outcome(&outcome) {
+            Outcome::Fallback(reason) => assert!(reason.contains("liba")),
+            _ => panic!("the fallback outcome lost its body"),
         }
     }
 
@@ -315,7 +407,7 @@ mod tests {
         let outcome = Outcome::Err("error: could not compile `libb`".to_owned());
         match roundtrip_outcome(&outcome) {
             Outcome::Err(message) => assert_eq!(message, "error: could not compile `libb`"),
-            Outcome::Ok(_) => panic!("the err outcome lost its body"),
+            Outcome::Ok(_) | Outcome::Fallback(_) => panic!("the err outcome lost its body"),
         }
     }
 
