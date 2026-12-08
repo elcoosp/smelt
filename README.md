@@ -86,9 +86,12 @@ processes and Chase-Lev deques, `kqueue`).
 - `crates/xtask/` — the workspace task runner (§4.3, order W02): the
   deterministic corpus generator behind CORPUS-50/CORPUS-300
   (`corpus gen --crates 50 --loc 10000 --fanin 3`, byte-for-byte
-  reproducible, layered DAG, no proc-macros) and the bounds harness
+  reproducible, layered DAG, no proc-macros), the bounds harness
   skeleton (`bounds [--check]` runs the cas benches and records
-  `perf/bounds.json` with the INV-12 tuple per row).
+  `perf/bounds.json` with the INV-12 tuple per row), and the row-M2 gate
+  harness (W15: `gate g2` audits the stage registry, then runs the three
+  §5 W15 acceptance edges — cross-checkout identity, planted-item
+  fallback, why-explains-every-rerun on CORPUS-50 edit fixtures).
 
 ## Commands
 
@@ -106,6 +109,7 @@ cargo run -p smelt --example du_command_demo      # the du command surface demo
 cargo run -p xtask -- corpus gen --crates 50 --loc 10000 --fanin 3  # §4.3 CORPUS-50 (W02)
 cargo run -p xtask -- bounds --check          # run the cas benches, record perf/bounds.json (W02)
 cargo run -p xtask --example corpus_demo      # the corpus generator demo
+cargo run -p xtask -- gate g2                 # the row-M2 gate harness: identity, fallback, why (W15)
 
 cargo run -p smelt-driver --example metadata_bridge_demo  # the W08 live bridge demo
 cargo run -p smelt-driver --example incremental_demo      # the W09 warm dep-graph demo
