@@ -213,10 +213,8 @@ fn gating_b_fe_on_a_cg_is_the_regression_the_detector_catches() {
 /// the module source, the same way the CI allow-scan pins its invariant.
 #[test]
 fn the_run_queue_has_no_global_lock() {
-    let source = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sched.rs"),
-    )
-    .expect("the scheduler module reads");
+    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sched.rs"))
+        .expect("the scheduler module reads");
     assert!(
         source.contains("crossbeam_deque::Worker<"),
         "each slot owns a Chase-Lev worker deque"
