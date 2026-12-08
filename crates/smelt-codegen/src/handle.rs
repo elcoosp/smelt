@@ -15,13 +15,24 @@
 //! honoring a re-invocation — an unrecorded fallback is refused, never
 //! served (INV-01).
 //!
+//! The third edge is the W08 serve journal: when the backend's metadata
+//! bridge serves a dependency's bytes out of the `SMELT_CAS` mapping, it
+//! journals the serve under [`metadata_serve_key`] — the cross-process
+//! evidence that the session's metadata read came from the CAS mapping
+//! and never from disk (the worker cannot carry the bridge's reads over
+//! the pipe; the plugin is dlopen'd inside rustc).
+//!
 //! [`FallbackRecord`]: smelt_cas::FallbackRecord
 //! [`plugin_fallback_key`]: smelt_cas::plugin_fallback_key
+//! [`metadata_serve_key`]: smelt_cas::metadata_serve_key
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use smelt_cas::{Error, FallbackRecord, FileStore, Store, Tag, plugin_fallback_key};
+use smelt_cas::{
+    Error, FallbackRecord, FileStore, IdentityRecord, Key, Store, Tag, crate_identity_key,
+    metadata_serve_key, plugin_fallback_key,
+};
 
 /// The arena path the coordinator handed this process (§2.4.1: the
 /// coordinator sets `SMELT_CAS=<arena path>`). Resolved once, process
@@ -91,6 +102,78 @@ pub fn record_fallback(crate_name: &str) -> Result<(), String> {
     record_fallback_at(&mut store, crate_name)
 }
 
+/// Write the crate's compile-identity record into `store` (§2.4.2, W10b):
+/// the sorted per-item compile-key set under [`crate_identity_key`], no
+/// item names and no item order — a rename or a reorder must read as
+/// unchanged (INV-04), and a behaviour edit shows as exactly the changed
+/// keys. A new derivation replaces the old one: the address is per-crate,
+/// not content-addressed.
+///
+/// # Errors
+///
+/// Returns the store's failure, rendered with its context.
+pub fn record_identity_at(
+    store: &mut FileStore,
+    crate_name: &str,
+    record: &IdentityRecord,
+) -> Result<(), String> {
+    let encoded = record
+        .encode()
+        .map_err(|error| format!("the identity record failed to encode: {error}"))?;
+    store
+        .insert(
+            crate_identity_key(crate_name),
+            Tag::Identity.pack(false),
+            &encoded,
+        )
+        .map_err(|error| format!("the identity record failed to insert: {error}"))?;
+    store
+        .commit()
+        .map_err(|error| format!("the identity record failed to commit: {error}"))?;
+    store
+        .flush()
+        .map_err(|error| format!("the identity record failed to flush: {error}"))
+}
+
+/// The env-edge wrapper the backend's `codegen_crate` calls: resolve
+/// `SMELT_FALLBACKS`, open or recreate the store (the same torn-file
+/// recovery `record_fallback` applies, §3.6 invariant 5), and write the
+/// crate's identity record.
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the missing variable or the store's
+/// failure.
+pub fn record_identity(crate_name: &str, record: &IdentityRecord) -> Result<(), String> {
+    let path = fallbacks_path().ok_or_else(|| {
+        "smelt-codegen: SMELT_FALLBACKS is not set; the coordinator names the records store"
+            .to_owned()
+    })?;
+    let mut store = open_or_create(path)?;
+    record_identity_at(&mut store, crate_name, record)
+}
+
+/// The identity record the plugin last derived for `crate_name` from
+/// `store`, or `None` when the crate carries none.
+///
+/// # Errors
+///
+/// Returns the store's read failure; a missing store reads as `Ok(None)`.
+pub fn identity_record_at(
+    store: &FileStore,
+    crate_name: &str,
+) -> Result<Option<IdentityRecord>, String> {
+    let Some((_, bytes)) = store
+        .get(&crate_identity_key(crate_name))
+        .map_err(|error| format!("the identity record failed to read: {error}"))?
+    else {
+        return Ok(None);
+    };
+    IdentityRecord::decode(&bytes)
+        .map(Some)
+        .map_err(|error| format!("the identity record failed to decode: {error}"))
+}
+
 /// Whether the plugin recorded a fallback reason for `crate_name` in
 /// `store` — the check the driver runs before honoring a re-invocation
 /// (INV-01: a key missing an input is a bug, and an unrecorded fallback is
@@ -102,8 +185,8 @@ pub fn fallback_recorded_at(store: &FileStore, crate_name: &str) -> bool {
         .is_ok_and(|hit| hit.is_some())
 }
 
-/// Whether the plugin recorded a fallback reason for `crate_name` in the
-/// store the coordinator named. A missing store reads as *not recorded*:
+/// Whether the plugin recorded a fallback reason for `crate_name` in
+/// the store the coordinator named. A missing store reads as *not recorded*:
 /// the driver then refuses the re-invocation (INV-01).
 #[must_use]
 pub fn fallback_recorded(crate_name: &str) -> bool {
@@ -114,6 +197,77 @@ pub fn fallback_recorded(crate_name: &str) -> bool {
         return false;
     };
     fallback_recorded_at(&store, crate_name)
+}
+
+/// Journal one CAS metadata serve into `store` (§2.3.4, W08): the record
+/// under [`metadata_serve_key`] carries the served bytes' content key.
+/// Only the loaded plugin's bridge writes it, and only when the bytes came
+/// out of the arena probe — never for a stock-delegated lookup — so an
+/// entry is the cross-process evidence that a session's metadata read was
+/// zero-disk-read. The worker cannot carry the bridge's reads over the
+/// pipe (the plugin is dlopen'd inside rustc), so this journal is the
+/// observable trace the acceptance instruments.
+///
+/// # Errors
+///
+/// Returns the store's failure, rendered with its context.
+pub fn record_metadata_serve_at(
+    store: &mut FileStore,
+    rlib_path: &Path,
+    served: Key,
+) -> Result<(), String> {
+    store
+        .insert(
+            metadata_serve_key(rlib_path),
+            Tag::Metadata.pack(false),
+            served.as_bytes(),
+        )
+        .map_err(|error| format!("the metadata serve journal failed to insert: {error}"))?;
+    store
+        .commit()
+        .map_err(|error| format!("the metadata serve journal failed to commit: {error}"))?;
+    store
+        .flush()
+        .map_err(|error| format!("the metadata serve journal failed to flush: {error}"))
+}
+
+/// The key whose bytes the bridge last served for `rlib_path` from the
+/// CAS arena, or `None` when that path was never served (or only ever
+/// delegated to the stock loader).
+///
+/// # Errors
+///
+/// Returns the store's read failure; a missing store reads as `Ok(None)`.
+pub fn metadata_served_at(store: &FileStore, rlib_path: &Path) -> Result<Option<Key>, String> {
+    let Some((_, bytes)) = store
+        .get(&metadata_serve_key(rlib_path))
+        .map_err(|error| format!("the metadata serve journal failed to read: {error}"))?
+    else {
+        return Ok(None);
+    };
+    let raw: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "a serve journal entry is not a 32-byte key".to_owned())?;
+    Ok(Some(Key::from_bytes(raw)))
+}
+
+/// The env-edge wrapper the bridge's serve path calls: resolve
+/// `SMELT_FALLBACKS`, open or recreate the store (the same torn-file
+/// recovery `record_fallback` applies, §3.6 invariant 5), and journal the
+/// serve.
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the missing variable or the store's
+/// failure.
+pub fn record_metadata_serve(rlib_path: &Path, served: Key) -> Result<(), String> {
+    let path = fallbacks_path().ok_or_else(|| {
+        "smelt-codegen: SMELT_FALLBACKS is not set; the coordinator names the records store"
+            .to_owned()
+    })?;
+    let mut store = open_or_create(path)?;
+    record_metadata_serve_at(&mut store, rlib_path, served)
 }
 
 /// Open the records store, recreating it when a previous session left it
