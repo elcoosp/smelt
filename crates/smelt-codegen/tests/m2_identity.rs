@@ -61,7 +61,7 @@ fn build_targets() {
             .current_dir(&root)
             .status()
             .expect("cargo runs");
-        assert!(built.success(), "{:?} builds", args);
+        assert!(built.success(), "{args:?} builds");
     }
 }
 
@@ -124,9 +124,9 @@ const LIBA: &str = "pub fn anchor() -> i32 {\n    17\n}\n";
 /// The fixture's libb, verbatim.
 const LIBB: &str = "pub fn doubled() -> i32 {\n    liba::anchor() * 2\n}\n";
 
-fn write_sources(dir: &Path, liba: &str, libb: &str) {
-    fs::write(dir.join("liba/src/lib.rs"), liba).expect("liba's source writes");
-    fs::write(dir.join("libb/src/lib.rs"), libb).expect("libb's source writes");
+fn write_sources(dir: &Path, anchor_src: &str, dependent_src: &str) {
+    fs::write(dir.join("liba/src/lib.rs"), anchor_src).expect("liba's source writes");
+    fs::write(dir.join("libb/src/lib.rs"), dependent_src).expect("libb's source writes");
 }
 
 /// The §5 W10b acceptance, first half: comment, whitespace, and rename
@@ -161,9 +161,9 @@ fn comment_whitespace_and_rename_edits_produce_identical_keys() {
     // normalized identity has no name spelling, and the callee interface
     // (signature shape) is unchanged — same keys, no item names in the
     // record.
-    let renamed_liba = "pub fn anchor2() -> i32 {\n    17\n}\n";
-    let renamed_libb = "pub fn doubled() -> i32 {\n    liba::anchor2() * 2\n}\n";
-    write_sources(&dir, renamed_liba, renamed_libb);
+    let renamed_anchor = "pub fn anchor2() -> i32 {\n    17\n}\n";
+    let renamed_dependent = "pub fn doubled() -> i32 {\n    liba::anchor2() * 2\n}\n";
+    write_sources(&dir, renamed_anchor, renamed_dependent);
     let after = identity_of(&dir);
     assert_eq!(
         baseline, after,
