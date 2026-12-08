@@ -211,3 +211,72 @@ impl<S: Store> CasMetadataLoader<S> {
         Ok(Arc::from(bytes))
     }
 }
+
+/// The domain label under which a dependency's committed metadata record
+/// lives: `metadata_key(rlib_path)` is the one fixed address both sides of
+/// the §2.3.4 seam derive. The coordinator commits a unit's `.rmeta` bytes
+/// under its output rlib's path (W08's ingest edge); the backend's bridge
+/// probes the same key when the front-end asks for that rlib's metadata —
+/// no table has to cross the dylib boundary for the serve to resolve.
+///
+/// [`Tag::Metadata`] is not content-addressed, so a rebuilt dependency
+/// re-commits fresh bytes under the same address; the probe always names
+/// the generation the coordinator last committed for that path.
+///
+/// [`Tag::Metadata`]: crate::Tag::Metadata
+pub const METADATA_LABEL: &str = "smelt metadata 1";
+
+/// The domain label under which the live bridge journals one CAS serve
+/// (W08's zero-disk-read instrumentation). The record's payload is the
+/// served bytes' content key: only the loaded plugin's bridge writes it,
+/// and only when the bytes came out of the arena probe, so a journal entry
+/// is the cross-process proof that a session's metadata read never
+/// touched the disk supply.
+pub const METADATA_SERVE_LABEL: &str = "smelt metadata serve 1";
+
+/// The record address a dependency's committed metadata lives under.
+#[must_use]
+pub fn metadata_key(rlib_path: &Path) -> Key {
+    Key::domain(METADATA_LABEL, &[rlib_path.as_os_str().as_encoded_bytes()])
+}
+
+/// The journal address one dependency path's CAS serve is recorded under.
+#[must_use]
+pub fn metadata_serve_key(rlib_path: &Path) -> Key {
+    Key::domain(
+        METADATA_SERVE_LABEL,
+        &[rlib_path.as_os_str().as_encoded_bytes()],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{Path, metadata_key, metadata_serve_key};
+
+    #[test]
+    fn the_metadata_key_domain_is_path_stable_and_alias_free() {
+        let path = Path::new("/fixture/target/smelt/out/libliba.rlib");
+        let same_path = PathBuf::from("/fixture/target/smelt/out/libliba.rlib");
+        assert_eq!(
+            metadata_key(path),
+            metadata_key(&same_path),
+            "the same path resolves the same record address"
+        );
+        assert_ne!(
+            metadata_key(path),
+            metadata_key(Path::new("/fixture/other/libliba.rlib")),
+            "a different path never aliases the record"
+        );
+        assert_ne!(
+            metadata_serve_key(path),
+            metadata_key(path),
+            "the journal namespace is distinct from the record namespace"
+        );
+        // The labels are the §2.3.4 seam's own names; changing one would
+        // orphan every committed record, so they are pinned here.
+        assert_eq!(super::METADATA_LABEL, "smelt metadata 1");
+        assert_eq!(super::METADATA_SERVE_LABEL, "smelt metadata serve 1");
+    }
+}
