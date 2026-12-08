@@ -45,21 +45,28 @@ processes and Chase-Lev deques, `kqueue`).
 - `crates/smelt-cas/examples/` — one runnable demo per seam (`*_demo.rs`).
 - `crates/smelt-driver/` — the resident compile driver (§2.3): persistent
   worker processes looping the rustc driver entrypoint, the CAS-backed
-  FileLoader VFS, the `rustc_metadata::MetadataLoader` bridge, and the
-  RAM-resident incremental store. Nightly + `rustc-dev` (pinned in
-  `rust-toolchain.toml`).
+  FileLoader VFS, the `rustc_metadata::MetadataLoader` bridge (live through
+  the plugin since W08: each unit's `.rmeta` is committed into the shared
+  arena and served to dependent sessions at one memcpy, with the served
+  keys recorded under the `deps` group), and the RAM-resident incremental
+  store. Nightly + `rustc-dev` (pinned in `rust-toolchain.toml`).
 - `crates/smelt/` — the CLI + coordinator (§2.1): `smelt du [dir]` (row M1)
   and `smelt build` / `smelt why [crate]` (row M2 slice 1) over the
   `smelt-cas` accounting cores; the pending commands name their roadmap row.
 - `crates/smelt/fixtures/two_crate/` — the 2-crate fixture the M2 slice-1
   acceptance compiles through real workers.
-- `crates/smelt-codegen/` — the one backend (§2.4, order W11): the
-  `-Zcodegen-backend` plugin dylib (`__rustc_codegen_backend`), the D-03
-  `SMELT_CAS` handle contract, the §2.3.4 `metadata_loader()` bridge (W08
-  populates it), and the §2.4.5 per-crate fallback record the driver
-  verifies before re-invoking stock rustc. The empty Forge subset
-  (D-04) falls back per crate; the build lands byte-identically to the
-  stock path (`tests/m2_plugin_load.rs` pins the acceptance).
+- `crates/smelt-codegen/` — the one backend (§2.4, orders W11/W08/W10b):
+  the `-Zcodegen-backend` plugin dylib (`__rustc_codegen_backend`), the
+  D-03 `SMELT_CAS` handle contract, the §2.3.4 `metadata_loader()` bridge
+  live (W08: committed `.rmeta` records serve from the mapping at one
+  memcpy, every serve journaled; `tests/m2_metadata_live.rs` in the driver
+  crate pins the acceptance), the §2.4.2 compile identity derived from
+  live MIR (W10b: the per-crate record is the sorted key set, no item
+  names; `tests/m2_identity.rs` pins the INV-04 gate), and the §2.4.5
+  per-crate fallback record the driver verifies before re-invoking stock
+  rustc. The empty Forge subset (D-04) falls back per crate; the build
+  lands byte-identically to the stock path (`tests/m2_plugin_load.rs`
+  pins that acceptance).
 - `crates/xtask/` — the workspace task runner (§4.3, order W02): the
   deterministic corpus generator behind CORPUS-50/CORPUS-300
   (`corpus gen --crates 50 --loc 10000 --fanin 3`, byte-for-byte
@@ -83,6 +90,9 @@ cargo run -p smelt --example du_command_demo      # the du command surface demo
 cargo run -p xtask -- corpus gen --crates 50 --loc 10000 --fanin 3  # §4.3 CORPUS-50 (W02)
 cargo run -p xtask -- bounds --check          # run the cas benches, record perf/bounds.json (W02)
 cargo run -p xtask --example corpus_demo      # the corpus generator demo
+
+cargo run -p smelt-driver --example metadata_bridge_demo  # the W08 live bridge demo
+cargo run -p smelt-codegen --example identity_demo        # the W10b identity record demo
 ```
 
 Toolchain: `rust-toolchain.toml` pins nightly (the plan's own header: "pinned
