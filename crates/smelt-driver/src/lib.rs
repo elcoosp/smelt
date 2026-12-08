@@ -45,6 +45,7 @@ extern crate rustc_target;
 pub mod metadata;
 pub mod pool;
 pub mod proto;
+pub mod sched;
 pub mod vfs;
 pub mod worker;
 
@@ -53,3 +54,4 @@ pub use pool::{
     UnitRecord, UnitWhy, WhySummary, generation_certificate_key, incremental_root, run_build,
     run_why,
 };
+pub use sched::{SchedAudit, SchedRun, SchedTrace, SchedViolation};
