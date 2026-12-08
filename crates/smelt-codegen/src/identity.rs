@@ -528,7 +528,7 @@ fn hash_terminator<'tcx>(
             args,
             fn_span,
         } => {
-            hash_tail_call(out, tcx, func, args, fn_span, shapes);
+            hash_tail_call(out, tcx, func, args, *fn_span, shapes);
         }
         other => {
             tag(out, b'?');
@@ -698,7 +698,7 @@ fn hash_aggregate_kind<'tcx>(
                 tag(out, b'~');
             }
             u32_field(out, variant.as_u32());
-            hash_generic_args(out, tcx, args, shapes);
+            hash_generic_args(out, tcx, *args, shapes);
             // The user annotation index is HIR bookkeeping; the active
             // field is structure.
             let _ = user_annotation;
@@ -710,17 +710,17 @@ fn hash_aggregate_kind<'tcx>(
         mir::AggregateKind::Closure(def, args) => {
             tag(out, b'F');
             hash_def_shape(out, *def, shapes);
-            hash_generic_args(out, tcx, args, shapes);
+            hash_generic_args(out, tcx, *args, shapes);
         }
         mir::AggregateKind::Coroutine(def, args) => {
             tag(out, b'G');
             hash_def_shape(out, *def, shapes);
-            hash_generic_args(out, tcx, args, shapes);
+            hash_generic_args(out, tcx, *args, shapes);
         }
         mir::AggregateKind::CoroutineClosure(def, args) => {
             tag(out, b'H');
             hash_def_shape(out, *def, shapes);
-            hash_generic_args(out, tcx, args, shapes);
+            hash_generic_args(out, tcx, *args, shapes);
         }
         mir::AggregateKind::RawPtr(ty, mutability) => {
             tag(out, b'*');
@@ -813,7 +813,7 @@ fn hash_const_of<'tcx>(
             hash_ty(out, tcx, *ty, shapes);
             // The const item's identity rides its type and generic-args
             // shapes, never its name or def id (§2.4.2, INV-04).
-            hash_generic_args(out, tcx, &unevaluated.args, shapes);
+            hash_generic_args(out, tcx, unevaluated.args, shapes);
         }
     }
 }
@@ -1013,36 +1013,26 @@ fn hash_float_shape(out: &mut Vec<u8>, float: rustc_middle::ty::FloatTy) {
 }
 
 fn hash_ty<'tcx>(out: &mut Vec<u8>, tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, shapes: &mut Shapes) {
-    use rustc_middle::ty::{FloatTy, IntTy, TyKind, UintTy};
+    use rustc_middle::ty::TyKind;
+    // The pinned nightly's `Ty::kind()` hands out `&TyKind`; the shape
+    // helpers take the primitive kinds by value, so the bindings deref.
     match ty.kind() {
         TyKind::Bool => tag(out, b'b'),
         TyKind::Char => tag(out, b'c'),
-        TyKind::Int(int) => hash_int_shape(out, int),
-        TyKind::Uint(int) => hash_uint_shape(out, int),
-        TyKind::Float(float) => hash_float_shape(out, float),
+        TyKind::Int(int) => hash_int_shape(out, *int),
+        TyKind::Uint(int) => hash_uint_shape(out, *int),
+        TyKind::Float(float) => hash_float_shape(out, *float),
         TyKind::Str => tag(out, b'S'),
         TyKind::Tuple(fields) => {
             tag(out, b'T');
             u32_field(out, u32::try_from(fields.len()).unwrap_or(u32::MAX));
-            for field in fields.iter() {
+            for field in *fields {
                 hash_ty(out, tcx, field, shapes);
             }
         }
         TyKind::Adt(def, args) => {
             tag(out, b'A');
-            if shapes.enter(def.did()) {
-                u32_field(out, u32::try_from(def.variants().len()).unwrap_or(u32::MAX));
-                for variant in def.variants() {
-                    u32_field(out, u32::try_from(variant.fields.len()).unwrap_or(u32::MAX));
-                    for field in &variant.fields {
-                        hash_ty(out, tcx, field.ty(tcx, *args).skip_normalization(), shapes);
-                    }
-                }
-                shapes.leave();
-            } else {
-                tag(out, b'~');
-            }
-            hash_generic_args(out, tcx, args, shapes);
+            hash_adt_shape(out, tcx, *def, *args, shapes);
         }
         TyKind::Ref(region, pointee, mutability) => {
             tag(out, b'&');
@@ -1074,7 +1064,7 @@ fn hash_ty<'tcx>(out: &mut Vec<u8>, tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, shapes: &mu
             // The callee interface: the signature's shapes, not the
             // callee's name (§2.4.2; INV-04 rename invariance).
             tag(out, b'F');
-            hash_fndef_shape(out, tcx, def, bound_args, shapes);
+            hash_fndef_shape(out, tcx, *def, *bound_args, shapes);
         }
         TyKind::FnPtr(sig_tys, header) => {
             tag(out, b'P');
@@ -1112,8 +1102,8 @@ fn hash_ty<'tcx>(out: &mut Vec<u8>, tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, shapes: &mu
 fn hash_adt_shape<'tcx>(
     out: &mut Vec<u8>,
     tcx: TyCtxt<'tcx>,
-    def: &rustc_middle::ty::AdtDef<'tcx>,
-    args: &rustc_middle::ty::GenericArgs<'tcx>,
+    def: rustc_middle::ty::AdtDef<'tcx>,
+    args: rustc_middle::ty::GenericArgs<'tcx>,
     shapes: &mut Shapes,
 ) {
     if shapes.enter(def.did()) {
@@ -1121,7 +1111,7 @@ fn hash_adt_shape<'tcx>(
         for variant in def.variants() {
             u32_field(out, u32::try_from(variant.fields.len()).unwrap_or(u32::MAX));
             for field in &variant.fields {
-                hash_ty(out, tcx, field.ty(tcx, *args).skip_normalization(), shapes);
+                hash_ty(out, tcx, field.ty(tcx, args).skip_normalization(), shapes);
             }
         }
         shapes.leave();
@@ -1137,15 +1127,15 @@ fn hash_adt_shape<'tcx>(
 fn hash_fndef_shape<'tcx>(
     out: &mut Vec<u8>,
     tcx: TyCtxt<'tcx>,
-    def: &rustc_span::def_id::DefId,
-    bound_args: &rustc_middle::ty::Binder<'tcx, rustc_middle::ty::GenericArgs<'tcx>>,
+    def: rustc_span::def_id::DefId,
+    bound_args: rustc_middle::ty::Binder<'tcx, rustc_middle::ty::GenericArgs<'tcx>>,
     shapes: &mut Shapes,
 ) {
-    if shapes.enter(*def) {
-        let signature = tcx.fn_sig(*def).skip_binder().skip_binder();
+    if shapes.enter(def) {
+        let signature = tcx.fn_sig(def).skip_binder().skip_binder();
         hash_fn_signature(out, tcx, signature, shapes);
         let args = bound_args.skip_binder();
-        hash_generic_args(out, tcx, &args, shapes);
+        hash_generic_args(out, tcx, args, shapes);
         shapes.leave();
     } else {
         tag(out, b'~');
@@ -1173,12 +1163,12 @@ fn hash_fn_signature<'tcx>(
 fn hash_generic_args<'tcx>(
     out: &mut Vec<u8>,
     tcx: TyCtxt<'tcx>,
-    args: &rustc_middle::ty::GenericArgs<'tcx>,
+    args: rustc_middle::ty::GenericArgs<'tcx>,
     shapes: &mut Shapes,
 ) {
     tag(out, b'G');
     u32_field(out, u32::try_from(args.len()).unwrap_or(u32::MAX));
-    for arg in args.iter() {
+    for arg in args {
         match arg.kind() {
             rustc_middle::ty::GenericArgKind::Type(ty) => {
                 tag(out, b't');
