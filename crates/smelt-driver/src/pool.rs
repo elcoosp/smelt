@@ -12,11 +12,13 @@
 //! generation's read-lists ([`smelt_cas::explain`] is the decision core;
 //! this module only feeds it).
 //!
-//! Slice scope (row M2, slice 1): the units are workspace lib targets with
-//! default `src/lib.rs` roots and the stock LLVM backend (§2.4.5's fallback
-//! path — "don't load the plugin"); the FE/CG two-phase scheduler
-//! (§2.3.6), the `-Zcodegen-backend` plugin (§2.4), and release linking
-//! (§2.5.6) are later slices of the same row.
+//! Slice scope (row M2): the units are workspace lib targets with default
+//! `src/lib.rs` roots; each compile emits `--emit=link,metadata`, the
+//! `.rmeta` joins the shared arena under the output rlib's path (§2.3.4's
+//! ingest, W08), and the `-Zcodegen-backend` plugin is attempted per unit
+//! with a recorded fallback re-invoking stock LLVM (§2.4.5, W11). The
+//! FE/CG two-phase scheduler (§2.3.6), Forge's real emit (W12), and
+//! release linking (§2.5.6) are later slices of the same row.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -27,7 +29,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use smelt_cas::{
     Error, FileStore, Graph, Group, Key, Lockfile, Manifest, MappedStore, Profile, ReadList, Store,
-    Tag, TargetKind, Unit, explain,
+    Tag, TargetKind, Unit, explain, metadata_key,
 };
 
 use crate::proto::{Job, Outcome, Request, read_handshake, read_outcome, write_request};
@@ -65,6 +67,11 @@ impl From<Error> for DriverError {
 fn io_error(context: &str, error: &std::io::Error) -> DriverError {
     DriverError::Io(format!("{context}: {error}"))
 }
+
+/// What one unit's compile harvested: the outcome, the record the
+/// generation keeps, and the unit's committed metadata pair (output rmeta
+/// path and content key) when the unit carries one.
+type HarvestedUnit = (UnitOutcome, UnitRecord, Option<(PathBuf, Key)>);
 
 /// One spawned worker process: a persistent loop over its pipe pair.
 struct WorkerProc {
@@ -509,7 +516,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         prior_by_unit: prior_by_unit_of(prior.as_ref()),
         plugin: request.plugin.clone().or_else(|| plugin_beside(&driver)),
     };
-    let answer = drive_units(&pass, &arena_path, prior.as_ref(), &mut records)?;
+    let answer = drive_units(&pass, &arena_path, prior.as_ref(), &mut records, &mut arena)?;
     let generation = commit_generation(&mut records, &cert_key, certificate, &answer.unit_records)?;
     records.flush()?;
 
@@ -565,15 +572,24 @@ fn prior_by_unit_of(prior: Option<&GenerationRecord>) -> BTreeMap<Key, &UnitReco
 /// over the pool; the two-phase FE/CG scheduler is §2.3.6's later slice).
 /// Each unit's decision runs on the cas explain core against its current
 /// inputs; a stale unit is submitted and harvested immediately so its
-/// dependents' --extern edges bind to the fresh output.
+/// dependents' --extern edges bind to the fresh output. W08's ingest rides
+/// the same harvest: the unit's `.rmeta` is committed into the shared arena
+/// under its output rlib's path before any dependent is scheduled, and the
+/// committed metadata's content key folds into the dependents' `deps`
+/// read-list group — the served bytes' key is what `smelt why` diffs.
 fn drive_units(
     pass: &BuildPass<'_>,
     arena_path: &Path,
     prior: Option<&GenerationRecord>,
     records: &mut FileStore,
+    arena: &mut MappedStore,
 ) -> Result<BuildAnswer, DriverError> {
     let mut outcomes: BTreeMap<usize, UnitOutcome> = BTreeMap::new();
     let mut unit_records: Vec<UnitRecord> = Vec::new();
+    // The metadata each completed unit carries: (output rlib path,
+    // content key of its committed `.rmeta` bytes) — the table the
+    // dependents' `deps` group folds in.
+    let mut metadata: BTreeMap<usize, (PathBuf, Key)> = BTreeMap::new();
     let driver = pass.request.driver.clone().unwrap_or_else(driver_binary);
     let mut pool = Pool::new(&driver, arena_path, pass.request.workers.max(1));
     let mut already_built = prior.is_some();
@@ -593,6 +609,11 @@ fn drive_units(
             .iter()
             .filter_map(|dep| outcomes.get(dep).map(|outcome| outcome.output_key))
             .collect();
+        let dep_metadata: Vec<(PathBuf, Key)> = unit
+            .deps
+            .iter()
+            .filter_map(|dep| metadata.get(dep).cloned())
+            .collect();
         let args = rustc_args(unit, &dep_pairs, pass.out_dir, &pass.request.root);
         let mut joined_args = Vec::new();
         for arg in &args {
@@ -609,6 +630,13 @@ fn drive_units(
         for key in &dep_keys {
             current.push(Group::Deps, *key);
         }
+        // The metadata the bridge will serve this unit's session from the
+        // arena (§2.3.4): its content key joins the `deps` group, so a
+        // dependency whose metadata changed invalidates the dependent
+        // (§3.6 invariant 1) and `smelt why` names the group.
+        for (_, key) in &dep_metadata {
+            current.push(Group::Deps, *key);
+        }
         current.push(Group::Link, link_key);
         current.push(Group::Flags, flags_key);
 
@@ -620,15 +648,20 @@ fn drive_units(
                 })
         });
         if reusable {
-            let (outcome, record) =
+            let (outcome, record, unit_metadata) =
                 reused_outcome(pass.prior_by_unit[&unit.key], &rlib, unit, current)?;
             outcomes.insert(index, outcome);
             unit_records.push(record);
+            if let Some(pair) = unit_metadata {
+                metadata.insert(index, pair);
+            }
         } else {
             already_built = false;
-            let (outcome, record) = compile_unit(&mut pool, pass, index, &args, current, records)?;
+            let (outcome, record, unit_metadata) =
+                compile_unit(&mut pool, pass, index, &args, current, records, arena)?;
             outcomes.insert(index, outcome);
             unit_records.push(record);
+            metadata.insert(index, unit_metadata);
         }
     }
     pool.shutdown()?;
@@ -664,18 +697,26 @@ fn ingest_sources(
 
 /// The outcome and record a reusable unit carries into the new generation:
 /// the prior output, verified by content, re-wrapped (§1.4 build step 1).
+/// The record keeps the unit's full output list — the rlib it verified and
+/// the `.rmeta` whose record the arena still carries — so the dependents'
+/// `deps` group folds the metadata key across generations (W08).
 fn reused_outcome(
     record: &UnitRecord,
     rlib: &Path,
     unit: &Unit,
     current: ReadList,
-) -> Result<(UnitOutcome, UnitRecord), DriverError> {
+) -> Result<HarvestedUnit, DriverError> {
     let (path, key) = record
         .outputs
         .iter()
         .find(|(path, _)| path.as_path() == rlib)
         .map(|(path, key)| (path.clone(), *key))
         .ok_or_else(|| DriverError::Io("a reusable unit lost its output".to_owned()))?;
+    let metadata = record
+        .outputs
+        .iter()
+        .find(|(path, _)| path.as_path() == rmeta_of(rlib))
+        .map(|(path, key)| (path.clone(), *key));
     Ok((
         UnitOutcome {
             package: unit.package.clone(),
@@ -690,9 +731,16 @@ fn reused_outcome(
             name: unit.name.clone(),
             unit_key: unit.key,
             read_list: current,
-            outputs: vec![(path, key)],
+            outputs: record.outputs.clone(),
         },
+        metadata,
     ))
+}
+
+/// The standalone `.rmeta` output that rides beside an rlib: the same stem
+/// with the metadata extension (`--emit=link,metadata` writes both).
+fn rmeta_of(rlib: &Path) -> PathBuf {
+    rlib.with_extension("rmeta")
 }
 
 /// Submit one stale unit to the pool, harvest its output, key and store the
@@ -700,6 +748,13 @@ fn reused_outcome(
 /// plugin is in play (§2.4.1) the first attempt loads the backend; a
 /// recorded fallback re-invokes the unit without it — the exact stock-LLVM
 /// command the no-plugin path runs (§2.4.5).
+///
+/// W08's ingest edge: the session compiles with `--emit=link,metadata`, so
+/// the harvest reads the `.rmeta` beside the rlib and commits it into the
+/// shared arena under [`metadata_key`] of the rlib's path — the fixed
+/// address the backend's bridge probes (§2.3.4) — before the dependents
+/// are scheduled. The commit flips a fresh generation (§2.2.1), so the
+/// dependent's worker sees it through its per-session reopen.
 fn compile_unit(
     pool: &mut Pool,
     pass: &BuildPass<'_>,
@@ -707,10 +762,12 @@ fn compile_unit(
     args: &[String],
     current: ReadList,
     records: &mut FileStore,
-) -> Result<(UnitOutcome, UnitRecord), DriverError> {
+    arena: &mut MappedStore,
+) -> Result<(UnitOutcome, UnitRecord, (PathBuf, Key)), DriverError> {
     let unit = &pass.graph.units()[index];
     let sources = &pass.unit_sources[&index];
     let rlib = pass.out_dir.join(format!("lib{}.rlib", unit.name));
+    let rmeta = rmeta_of(&rlib);
     let mut attempt = pass.plugin.as_ref().map(|path| path.display().to_string());
     let report = loop {
         let job = Job {
@@ -719,7 +776,7 @@ fn compile_unit(
                 .iter()
                 .map(|(path, key)| (path.clone(), *key))
                 .collect(),
-            outputs: vec![rlib.clone()],
+            outputs: vec![rlib.clone(), rmeta.clone()],
             plugin: attempt.clone(),
         };
         match pool.submit(&job)? {
@@ -737,13 +794,28 @@ fn compile_unit(
     };
     let output_path = report
         .outputs
-        .first()
+        .iter()
+        .find(|path| path.as_path() == rlib)
         .cloned()
         .ok_or_else(|| DriverError::Io("a worker reported no outputs".to_owned()))?;
     let bytes = fs::read(&output_path)
         .map_err(|error| io_error(&format!("reading {}", output_path.display()), &error))?;
     let output_key = Key::of(&bytes);
     records.insert(output_key, Tag::Rlib.pack(false), &bytes)?;
+
+    // The W08 ingest: the dependency's metadata joins the shared arena
+    // under the rlib's path, and the next session's bridge serves it at
+    // one memcpy (§2.3.4). Commit before returning: the dependent's job
+    // opens the mapping fresh and must see this record.
+    let rmeta_bytes = fs::read(&rmeta)
+        .map_err(|error| io_error(&format!("reading {}", rmeta.display()), &error))?;
+    let metadata_key_of_bytes = Key::of(&rmeta_bytes);
+    arena
+        .insert(metadata_key(&rlib), Tag::Metadata.pack(false), &rmeta_bytes)
+        .map_err(DriverError::from)?;
+    arena.commit().map_err(DriverError::from)?;
+    arena.flush().map_err(DriverError::from)?;
+
     Ok((
         UnitOutcome {
             package: unit.package.clone(),
@@ -759,11 +831,16 @@ fn compile_unit(
             unit_key: unit.key,
             // The record's read-list is the full input set the next
             // generation must match: the worker's served reads (source
-            // group) plus this unit's deps/link/flags, so explain()
-            // can decide the no-op path (§3.6 invariant 1).
+            // group) plus this unit's deps/link/flags — the deps group
+            // carries the metadata keys the bridge serves from the arena
+            // (§3.6 invariant 1) — so explain() can decide the no-op path.
             read_list: current,
-            outputs: vec![(output_path, output_key)],
+            outputs: vec![
+                (output_path, output_key),
+                (rmeta.clone(), metadata_key_of_bytes),
+            ],
         },
+        (rmeta, metadata_key_of_bytes),
     ))
 }
 
@@ -939,7 +1016,8 @@ fn unit_source_path(root: &Path, package: &str) -> PathBuf {
 }
 
 /// The rustc argv one unit compiles with (without `argv[0]`): the stock
-/// LLVM fallback path, one rlib per unit (§2.4.5).
+/// LLVM fallback path, one rlib and one standalone `.rmeta` per unit
+/// (§2.4.5; the W08 metadata ingest reads the second output into the arena).
 fn rustc_args(unit: &Unit, deps: &[(String, PathBuf)], out_dir: &Path, root: &Path) -> Vec<String> {
     let mut args = vec![
         "--edition=2021".to_owned(),
@@ -947,7 +1025,7 @@ fn rustc_args(unit: &Unit, deps: &[(String, PathBuf)], out_dir: &Path, root: &Pa
         unit.name.clone(),
         "--crate-type".to_owned(),
         "lib".to_owned(),
-        "--emit=link".to_owned(),
+        "--emit=link,metadata".to_owned(),
         "--out-dir".to_owned(),
         out_dir.display().to_string(),
         "-Cdebuginfo=0".to_owned(),
