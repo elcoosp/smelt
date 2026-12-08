@@ -60,7 +60,7 @@ pub fn producer_id() -> Producer {
 
 /// The session's tier (§2.4.3): `-C opt-level=0` is the dev tier, every
 /// stronger level the release tier.
-fn tier_of(tcx: TyCtxt<'_>) -> Tier {
+pub(crate) fn tier_of(tcx: TyCtxt<'_>) -> Tier {
     match tcx.sess.opts.optimize {
         rustc_session::config::OptLevel::No => Tier::Dev,
         _ => Tier::Release,
@@ -68,7 +68,7 @@ fn tier_of(tcx: TyCtxt<'_>) -> Tier {
 }
 
 /// The session's panic strategy, folded into the key (§2.4.2).
-fn panic_of(tcx: TyCtxt<'_>) -> Result<Panic, String> {
+pub(crate) fn panic_of(tcx: TyCtxt<'_>) -> Result<Panic, String> {
     match tcx.sess.panic_strategy() {
         rustc_target::spec::PanicStrategy::Unwind => Ok(Panic::Unwind),
         rustc_target::spec::PanicStrategy::Abort => Ok(Panic::Abort),
@@ -82,7 +82,7 @@ fn panic_of(tcx: TyCtxt<'_>) -> Result<Panic, String> {
 /// (§4.3 names the three). A triple outside the plan's classes is an
 /// honest miss: the identity is not derivable, and the crate falls back
 /// with the reason recorded (§2.4.5), never a wrong key.
-fn target_of(tcx: TyCtxt<'_>) -> Result<Target, String> {
+pub(crate) fn target_of(tcx: TyCtxt<'_>) -> Result<Target, String> {
     let triple = tcx.sess.opts.target_triple.tuple().to_owned();
     match triple.as_str() {
         "aarch64-apple-darwin" => Ok(Target::AppleSilicon),
@@ -115,12 +115,22 @@ pub fn crate_identity(tcx: TyCtxt<'_>) -> Result<IdentityRecord, String> {
     let mut keys = Vec::with_capacity(bodies.len());
     for def in bodies {
         let body = tcx.optimized_mir(def);
-        let mut normalized = Vec::new();
-        hash_body(&mut normalized, tcx, body);
-        let compile_id = CompileId::from_bytes(*Key::of(&normalized).as_bytes());
+        let compile_id = body_identity(tcx, body);
         keys.push(compile_key(&compile_id, tier, target, panic, producer));
     }
     Ok(IdentityRecord::new(keys))
+}
+
+/// One body owner's compile identity (§2.4.2): the normalized MIR body
+/// hashed under [`smelt_cas::Key::of`], as a [`CompileId`]. The crate
+/// record ([`crate_identity`]) and the W12 ingot emit fold the same
+/// derivation into their keys, so an ingot's key always names the
+/// identity-derived key of the body it carries (INV-01).
+#[must_use]
+pub fn body_identity<'tcx>(tcx: TyCtxt<'tcx>, body: &'tcx mir::Body<'tcx>) -> CompileId {
+    let mut normalized = Vec::new();
+    hash_body(&mut normalized, tcx, body);
+    CompileId::from_bytes(*Key::of(&normalized).as_bytes())
 }
 
 /// A deterministic tag for an enum arm the walk does not enumerate: the
