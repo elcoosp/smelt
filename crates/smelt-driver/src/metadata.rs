@@ -14,13 +14,15 @@
 //! is served here at one memcpy's distance, with every serve recorded
 //! under the plan's `deps` group for `smelt why`.
 //!
-//! Wiring status, stated plainly: the loader is reachable through the
-//! backend seam (`Config.make_codegen_backend`, the same hook the
-//! `-Zcodegen-backend` dylib path feeds) that lands with the `smelt-codegen`
-//! slice of row M2. While the stock LLVM backend serves the units
-//! (§2.4.5's fallback path), it supplies its own metadata loader, so this
-//! bridge is exercised by tests — the real trait, real `.rmeta` bytes, the
-//! real serve path — and awaits its backend to go live.
+//! Wiring status, stated plainly (W08): the bridge is live through the
+//! plugin's `metadata_loader()` — the coordinator commits each unit's
+//! `.rmeta` into the shared arena under `metadata_key` of its output rlib's
+//! path (`pool.rs`'s harvest), and the loaded backend serves dependent
+//! sessions from that mapping at one memcpy, every serve recorded under
+//! the `deps` group. The driver's own loader here stays the seam's
+//! materialized shape — the real trait, real `.rmeta` bytes, the real
+//! serve path, exercised by unit tests — and the live end-to-end
+//! acceptance is `tests/m2_metadata_live.rs`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
