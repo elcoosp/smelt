@@ -25,23 +25,26 @@
 //! without the plugin flag, exactly W06's stock command (the acceptance
 //! pins the output byte-identical).
 //!
-//! Wiring status of the metadata hook, stated plainly: the bridge this
-//! backend returns is the §2.3.4 seam in the driver-bridge's materialized
-//! form (a path→bytes table with a `deps`-group read sink, the shape
-//! `rustc_metadata::creader::MetadataLoaderDyn`'s `DynSend`/`DynSync`
-//! bounds require). Its table is empty until the coordinator's metadata
-//! ingest lands (W08: "the bridge goes live through `metadata_loader()`
-//! when the coordinator commits `.rmeta` records"); a pair the table does
-//! not carry delegates to the stock metadata loader — the same supply the
-//! stock LLVM backend uses — so a plugin-loaded session never invents
-//! metadata and never stalls on the pairs W08 has not registered yet. The
-//! backend's working CAS edge today is the fallback record (§2.4.5),
-//! which the driver verifies before honoring any re-invocation (INV-01).
+//! Wiring status of the metadata hook, W08 live: the bridge this backend
+//! returns is the §2.3.4 seam over the `SMELT_CAS` mapping. The
+//! coordinator commits each dependency's `.rmeta` bytes under
+//! [`smelt_cas::metadata_key`] of its output rlib's path before any
+//! dependent's session; `get_rlib_metadata`/`get_dylib_metadata` probe
+//! that address in the mapping, serve the committed bytes at one memcpy
+//! (§2.3.4: "zero disk I/O, at most one memcpy"), record the serve under
+//! the plan's `deps` group, and journal it through
+//! [`handle::record_metadata_serve`] — the cross-process evidence that
+//! the read never touched the disk supply. A pair the mapping does not
+//! carry delegates to the stock metadata loader — the sysroot crates'
+//! supply, exactly what the stock LLVM backend uses — so the bridge never
+//! invents metadata and never stalls on paths the coordinator has not
+//! committed (INV-01). The backend's other working CAS edge is the
+//! fallback record (§2.4.5), which the driver verifies before honoring
+//! any re-invocation.
 
 use std::any::Any;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_data_structures::owned_slice::{OwnedSlice, slice_owned};
@@ -50,7 +53,7 @@ use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
 use rustc_span::def_id::LOCAL_CRATE;
 use rustc_target::spec::Target as RustcTarget;
-use smelt_cas::Group;
+use smelt_cas::{Group, Key, MappedStore, Store, Tag};
 
 use crate::handle;
 
@@ -71,11 +74,12 @@ impl CodegenBackend for SmeltBackend {
     }
 
     fn metadata_loader(&self) -> Box<MetadataLoaderDyn> {
-        // §2.3.4: "the hook that makes the bridge live (W11)". The handle
-        // gate is the D-03 contract: a plugin spawned without the
-        // coordinator's env refuses every getter, never invents bytes.
+        // §2.3.4, W08 live: the bridge serves the coordinator's committed
+        // metadata out of the `SMELT_CAS` mapping. The handle gate is the
+        // D-03 contract: a plugin spawned without the coordinator's env
+        // refuses every getter, never invents bytes.
         match handle::arena_path() {
-            Some(_arena) => Box::new(CasBridgeAdapter::new()),
+            Some(arena) => Box::new(CasBridgeAdapter::at(Some(arena))),
             None => Box::new(ClosedBridge {
                 reason: "SMELT_CAS is not set; the coordinator names the arena".to_owned(),
             }),
@@ -84,6 +88,36 @@ impl CodegenBackend for SmeltBackend {
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
         let crate_name = tcx.crate_name(LOCAL_CRATE).to_string();
+        // §2.4.2 (W10b): the compile identity is derived from the live
+        // MIR before the fallback aborts the session, and the per-crate
+        // record — the sorted key set, no item names (INV-04) — joins the
+        // evidence store. A derivation miss is honest: the reason names
+        // itself in the fallback diagnostic's shadow, the record is
+        // absent, and the crate still falls back (§2.4.5) — never a wrong
+        // key.
+        match crate::identity::crate_identity(tcx) {
+            Ok(record) => {
+                if let Err(error) = handle::record_identity(&crate_name, &record) {
+                    tcx.sess
+                        .dcx()
+                        .struct_err(format!(
+                            "smelt-codegen: the identity record for `{crate_name}` failed to \
+                             write: {error}"
+                        ))
+                        .emit();
+                    tcx.sess.dcx().abort_if_errors();
+                }
+            }
+            Err(reason) => {
+                tcx.sess
+                    .dcx()
+                    .struct_warn(format!(
+                        "smelt-codegen: the compile identity for `{crate_name}` was not derived \
+                         (W10b honest miss): {reason}"
+                    ))
+                    .emit();
+            }
+        }
         if let Err(error) = handle::record_fallback(&crate_name) {
             tcx.sess
                 .dcx()
@@ -127,57 +161,85 @@ impl CodegenBackend for SmeltBackend {
 }
 
 /// The §2.3.4 bridge the backend's `metadata_loader()` returns: the real
-/// `rustc_metadata::MetadataLoader` trait over a materialized
-/// `(path → rmeta bytes)` table, with every serve recorded under the
-/// plan's `deps` group. A pair the table does not carry delegates to the
-/// stock metadata loader — the exact supply the stock LLVM backend uses —
-/// so a plugin-loaded session reads dependency metadata exactly as W06's
-/// path does while W08's ingest has not registered CAS records yet.
+/// `rustc_metadata::MetadataLoader` trait over the `SMELT_CAS` mapping,
+/// with every CAS serve recorded under the plan's `deps` group and
+/// journaled through the plugin's evidence store. A path the mapping does
+/// not carry delegates to the stock metadata loader — the sysroot supply
+/// the stock LLVM backend uses — so a plugin-loaded session reads
+/// uncommitted metadata exactly as W06's path does.
+///
+/// The arena is opened per serve, not held: the coordinator commits
+/// between jobs, and a snapshot taken at session start would lie about
+/// records that land after the session began. The open is the §2.3.6
+/// advised path (`MAP_POPULATE` + `MADV_WILLNEED`), bounded by the tip
+/// parse, and the store drops before the getter returns — nothing
+/// session-scoped outlives the serve (INV-08).
 pub struct CasBridgeAdapter {
-    records: BTreeMap<PathBuf, Arc<[u8]>>,
+    arena: Option<PathBuf>,
     reads: Mutex<smelt_cas::ReadList>,
     stock: rustc_codegen_ssa::back::metadata::DefaultMetadataLoader,
 }
 
-impl Default for CasBridgeAdapter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl CasBridgeAdapter {
-    /// An empty bridge: nothing is registered, every pair delegates to the
-    /// stock loader.
+    /// A bridge over `arena`'s committed metadata; `None` names no
+    /// mapping, and every getter then answers from the stock supply.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn at(arena: Option<&Path>) -> Self {
         Self {
-            records: BTreeMap::new(),
+            arena: arena.map(Path::to_path_buf),
             reads: Mutex::new(smelt_cas::ReadList::new()),
             stock: rustc_codegen_ssa::back::metadata::DefaultMetadataLoader,
         }
     }
 
-    /// Register `bytes` as the metadata the bridge serves for `path` (the
-    /// W08 coordinator ingest's entry point).
-    pub fn register(&mut self, path: impl Into<PathBuf>, bytes: Arc<[u8]>) {
-        self.records.insert(path.into(), bytes);
+    /// The read-list this bridge recorded so far (the `deps` group).
+    #[must_use]
+    pub fn read_list(&self) -> smelt_cas::ReadList {
+        self.reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn serve(&self, target: &RustcTarget, path: &Path) -> Result<OwnedSlice, String> {
-        if let Some(bytes) = self.records.get(path) {
-            self.reads
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(Group::Deps, smelt_cas::Key::of(bytes));
-            // §2.3.4: "zero disk I/O, at most one memcpy" — the clone is
-            // that memcpy, taken so the owned slice outlives the borrow.
-            let owner = bytes.to_vec();
-            return Ok(slice_owned(owner, |bytes| &bytes[..]));
+        if let Some(bytes) = self.serve_from_arena(path) {
+            return Ok(slice_owned(bytes.clone(), |owner| &owner[..]));
         }
-        // W08 has not registered this pair: the stock supply answers, so
-        // the session reads dependency metadata exactly as the stock
-        // backend does (§2.3.4's stated wiring status).
+        // W08's honest boundary: the stock supply answers for every path
+        // the coordinator has not committed — the sysroot crates, exactly
+        // the supply the stock LLVM backend uses (§2.3.4).
         self.stock.get_rlib_metadata(target, path)
+    }
+
+    /// Probe the `SMELT_CAS` mapping for the metadata the coordinator
+    /// committed for `path`. A hit records the read under the `deps`
+    /// group, journals the serve, and returns the committed bytes (the
+    /// caller's one memcpy, §2.3.4); a miss or an unreadable mapping
+    /// returns `None` and the stock supply answers instead.
+    fn serve_from_arena(&self, path: &Path) -> Option<Vec<u8>> {
+        let arena = self.arena.as_deref()?;
+        let probe = smelt_cas::metadata_key(path);
+        // Fresh open per serve (INV-08: nothing session-scoped outlives
+        // the call); the coordinator may have committed between jobs.
+        let store = MappedStore::open(arena).ok()?;
+        let (tag, bytes) = store.get(&probe).ok().flatten()?;
+        let (kind, _) = Tag::unpack(tag)?;
+        if kind != Tag::Metadata {
+            // A wrong-tag record at the metadata address is corruption,
+            // not absence: refuse the serve, never serve wrong bytes
+            // (§3.6 invariant 5).
+            return None;
+        }
+        let key = Key::of(&bytes);
+        self.reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Group::Deps, key);
+        // The journal is evidence, not correctness: the serve has already
+        // happened from committed bytes, and a store failure cannot take
+        // the bytes back.
+        let _ = handle::record_metadata_serve(path, key);
+        Some(bytes)
     }
 }
 
@@ -222,15 +284,60 @@ pub extern "C" fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
     use rustc_metadata::creader::MetadataLoader as RustcMetadataLoader;
+    use smelt_cas::{Group, MappedStore, Store, Tag};
 
     use super::{CasBridgeAdapter, ClosedBridge};
 
     /// The `rust\0\0\0` magic every `.rmeta`/`.rlib` metadata section opens
     /// with; the decode the front-end performs (floor #1) starts here.
     const RMETA_MAGIC: [u8; 4] = *b"rust";
+
+    /// A committed arena with `bytes` under the metadata record address of
+    /// `rlib` — the coordinator's W08 ingest edge, verbatim.
+    fn arena_with_metadata(name: &str, rlib: &Path, bytes: &[u8]) -> PathBuf {
+        let arena = std::env::temp_dir().join(format!(
+            "smelt-codegen-w08-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_file(&arena);
+        let mut store = MappedStore::create(&arena).expect("the arena creates");
+        store
+            .insert(
+                smelt_cas::metadata_key(rlib),
+                Tag::Metadata.pack(false),
+                bytes,
+            )
+            .expect("the metadata record commits");
+        store.commit().expect("the generation flips");
+        arena
+    }
+
+    /// Re-commit `bytes` under the same address: the coordinator's
+    /// re-ingest after a rebuilt dependency (the §2.2.1 replacement that a
+    /// non-content-addressed tag admits).
+    fn recommit_metadata(arena: &Path, rlib: &Path, bytes: &[u8]) {
+        let mut store = MappedStore::open(arena).expect("the arena reopens");
+        store
+            .insert(
+                smelt_cas::metadata_key(rlib),
+                Tag::Metadata.pack(false),
+                bytes,
+            )
+            .expect("the metadata record commits");
+        store.commit().expect("the generation flips");
+    }
+
+    fn metadata_bytes(seed: u8) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&RMETA_MAGIC);
+        bytes.extend_from_slice(format!("version tables the front-end decodes {seed}").as_bytes());
+        bytes
+    }
 
     #[test]
     fn the_entry_symbol_returns_the_backend() {
@@ -258,37 +365,112 @@ mod tests {
     }
 
     #[test]
-    fn the_bridge_serves_registered_records_at_one_memcpy() {
-        let mut bridge = CasBridgeAdapter::new();
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&RMETA_MAGIC);
-        bytes.extend_from_slice(b"version tables the front-end decodes");
-        let path = PathBuf::from("target/smelt/out/libliba.rlib");
-        bridge.register(&path, Arc::from(&bytes[..]));
+    fn the_bridge_serves_committed_metadata_at_one_memcpy() {
+        let rlib = PathBuf::from("target/smelt/out/libliba.rlib");
+        let bytes = metadata_bytes(1);
+        let arena = arena_with_metadata("serve", &rlib, &bytes);
 
+        let bridge = CasBridgeAdapter::at(Some(&arena));
         let served = bridge
-            .get_rlib_metadata(&host_target(), &path)
-            .expect("a registered record serves");
+            .get_rlib_metadata(&host_target(), &rlib)
+            .expect("a committed record serves");
         assert_eq!(&served[..4], &RMETA_MAGIC, "the bytes round-trip verbatim");
-        let dylib = bridge
-            .get_dylib_metadata(&host_target(), &path)
-            .expect("the same record serves through the dylib getter");
-        assert_eq!(&dylib[..], &bytes[..]);
         assert_eq!(
-            bridge
-                .reads
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .group(smelt_cas::Group::Deps),
+            bridge.read_list().group(Group::Deps),
             &[smelt_cas::Key::of(&bytes)],
             "every serve is recorded under the deps group"
         );
+        let dylib = bridge
+            .get_dylib_metadata(&host_target(), &rlib)
+            .expect("the same record serves through the dylib getter");
+        assert_eq!(&dylib[..], &bytes[..], "one record, both getters");
+        assert_eq!(
+            bridge.read_list().group(Group::Deps),
+            &[smelt_cas::Key::of(&bytes)],
+            "a repeated read folds: one record key, listed once"
+        );
+        let _ = std::fs::remove_file(&arena);
+    }
 
+    #[test]
+    fn an_uncommitted_path_delegates_to_the_stock_supply() {
+        let rlib = PathBuf::from("target/smelt/out/libliba.rlib");
+        let arena = arena_with_metadata("delegate", &rlib, &metadata_bytes(2));
+
+        let bridge = CasBridgeAdapter::at(Some(&arena));
+        // A path the coordinator never committed: the stock loader answers,
+        // and refuses a file that does not exist — naming the path.
         let Err(error) = bridge.get_rlib_metadata(&host_target(), &PathBuf::from("nope.rlib"))
         else {
-            panic!("an unregistered pair is refused");
+            panic!("an uncommitted pair cannot be served from the arena");
         };
         assert!(error.contains("nope.rlib"), "the path is named: {error}");
+        assert!(
+            bridge.read_list().group(Group::Deps).is_empty(),
+            "a delegated lookup records no CAS read"
+        );
+        // A bridge with no mapping named serves nothing from CAS either.
+        let bare = CasBridgeAdapter::at(None);
+        let Err(error) = bare.get_rlib_metadata(&host_target(), &PathBuf::from("nope.rlib")) else {
+            panic!("a mapping-less bridge delegates");
+        };
+        assert!(error.contains("nope.rlib"), "the path is named: {error}");
+        let _ = std::fs::remove_file(&arena);
+    }
+
+    /// The W08 control (INV-02): a stale serve cannot take the no-op path.
+    /// The bridge serves exactly the committed bytes and records their
+    /// content key — so when the coordinator re-commits fresh bytes under
+    /// the same address, the recorded reads of the stale serve mismatch the
+    /// fresh commit and [`smelt_cas::explain`] reports the `deps` group
+    /// changed. A unit whose reads say `A` while the arena carries `B`
+    /// rebuilds; it is never answered as clean.
+    #[test]
+    fn a_stale_serve_cannot_take_the_no_op_path() {
+        let rlib = PathBuf::from("target/smelt/out/libliba.rlib");
+        let stale = metadata_bytes(3);
+        let fresh = metadata_bytes(4);
+        let arena = arena_with_metadata("stale", &rlib, &stale);
+
+        let stale_session = CasBridgeAdapter::at(Some(&arena));
+        let served_stale = stale_session
+            .get_rlib_metadata(&host_target(), &rlib)
+            .expect("the stale record serves");
+        assert_eq!(&served_stale[..], &stale[..], "the committed bytes serve");
+        let stale_reads = stale_session.read_list();
+
+        recommit_metadata(&arena, &rlib, &fresh);
+        // A second session: the fresh open sees the re-committed record.
+        let fresh_session = CasBridgeAdapter::at(Some(&arena));
+        let served_fresh = fresh_session
+            .get_rlib_metadata(&host_target(), &rlib)
+            .expect("the fresh record serves");
+        assert_eq!(
+            &served_fresh[..],
+            &fresh[..],
+            "the re-committed bytes serve"
+        );
+        let fresh_reads = fresh_session.read_list();
+
+        let report = smelt_cas::explain(&stale_reads, &fresh_reads);
+        match report.group(Group::Deps) {
+            smelt_cas::GroupDiff::Changed { added, removed } => {
+                assert_eq!(added, &[smelt_cas::Key::of(&fresh)], "the fresh key added");
+                assert_eq!(
+                    removed,
+                    &[smelt_cas::Key::of(&stale)],
+                    "the stale key removed"
+                );
+            }
+            smelt_cas::GroupDiff::Unchanged => {
+                panic!("a stale serve must mismatch the fresh commit (INV-02)")
+            }
+        }
+        assert!(
+            !report.is_clean(),
+            "the stale serve's reads cannot pass as a no-op"
+        );
+        let _ = std::fs::remove_file(&arena);
     }
 
     /// The host target, resolved through the plan-pinned toolchain's
