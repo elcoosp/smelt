@@ -1,0 +1,26 @@
+[package]
+name = "smelt-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "SMELT-CORE's one codegen backend (§2.4): the `-Zcodegen-backend` plugin entry with the process-global `SMELT_CAS` handle (D-03), the §2.3.4 `metadata_loader` hook, and the per-crate §2.4.5 fallback record. Requires a nightly toolchain with the rustc-dev component (see rust-toolchain.toml)."
+
+[dependencies]
+smelt-cas = { path = "../smelt-cas" }
+
+[dev-dependencies]
+smelt-driver = { path = "../smelt-driver" }
+
+[lib]
+name = "smelt_codegen"
+path = "src/lib.rs"
+crate-type = ["lib", "dylib"]
+
+[[bench]]
+name = "record"
+harness = false
+
+[lints]
+workspace = true
