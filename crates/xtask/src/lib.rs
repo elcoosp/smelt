@@ -1,12 +1,14 @@
 //! `xtask` — SMELT-CORE's workspace task runner (`docs/ARCHITECTURE.md`
-//! §4.3, §5 order W02):
+//! §4.3, §5 orders W02/W15):
 //!
 //! > "Deliverables: `crates/xtask` (workspace member) with `corpus gen`
 //! >  (§4.3 params, deterministic seed) and `bounds [--check]` writing
 //! >  `perf/bounds.json` with INV-12 tuples; `CORPUS-50`/`CORPUS-300`
 //! >  generation reproducible byte-for-byte."
 //!
-//! Two seams, each a sans-IO decision core in the library with the real
+//! > "W15 … Acceptance: `cargo run -p xtask -- gate g2` green."
+//!
+//! Three seams, each a sans-IO decision core in the library with the real
 //! edge beside it, like every crate in this workspace:
 //!
 //! * [`corpus`] — the deterministic corpus generator behind `CORPUS-50` /
@@ -16,6 +18,10 @@
 //! * [`bounds`] — the §4.3 bounds harness skeleton: the real `cargo bench`
 //!   edge over the cas benches, the INV-12 recording, and the `--check`
 //!   verdict; the cas [`drive_bounds`] oracle stays the decision core.
+//! * [`gate`] — the §5 W15 row-M2 gate harness: the fixed registry of the
+//!   plan's three G2 stages, the harness audit over it, and the why
+//!   stage's decision core; the real `cargo test` edges live in the
+//!   crates that own the machinery.
 //!
 //! The binary (`src/main.rs`) is the argv edge only; the acceptance tests
 //! drive the same surface both ways.
@@ -26,3 +32,4 @@
 
 pub mod bounds;
 pub mod corpus;
+pub mod gate;
