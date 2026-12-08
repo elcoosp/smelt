@@ -101,6 +101,7 @@ fn identity_of(dir: &Path) -> BTreeMap<String, smelt_cas::IdentityRecord> {
         workers: 2,
         driver: Some(target_dir().join("smelt-driver")),
         plugin: None, // beside the driver binary: the plugin attempt runs
+        flags: Vec::new(),
     })
     .expect("the build succeeds");
 
