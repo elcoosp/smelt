@@ -292,6 +292,26 @@ impl Engine {
         if self.sealed {
             return Err(Error::Sealed);
         }
+        // The snapshot-per-commit segment format grows the mapping by one
+        // live-set image per commit; §2.2.6's watermark shape bounds it —
+        // when the history outgrows four live sets (and at least a floor
+        // the small stores of M0's gates never reach), the mapping is
+        // rewritten to its committed tip before the next append, so a long
+        // build's mapping stays bounded by the records it carries. Staged
+        // records live in `self.live` across the rewrite and join the next
+        // segment; uncommitted work was never durable (§2.3.2). W14's
+        // CORPUS-50 build — fifty front-end commits against a growing
+        // evidence set — is the first workload the unbounded history
+        // bites: the arena ended such a build at 13× its live bytes.
+        let live_bytes: usize = self
+            .live
+            .values()
+            .map(|(_, bytes)| bytes.len().saturating_add(64))
+            .sum();
+        let floor = 64 * 1024 * 1024;
+        if self.arena.as_slice().len() > live_bytes.saturating_mul(4).max(floor) {
+            self.compact()?;
+        }
         let records: Vec<Record<'_>> = self
             .live
             .iter()
