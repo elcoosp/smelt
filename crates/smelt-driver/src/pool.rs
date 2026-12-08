@@ -19,20 +19,24 @@
 //! with a recorded fallback re-invoking stock LLVM (§2.4.5, W11), and
 //! every session compiles with `-Cincremental` over the per-root RAM
 //! directory ([`incremental_root`], §2.3.5 W09) so a warm session loads
-//! the dep-graph its predecessor saved. The
-//! FE/CG two-phase scheduler (§2.3.6), Forge's real emit (W12), and
-//! release linking (§2.5.6) are later slices of the same row.
+//! the dep-graph its predecessor saved. The FE/CG two-phase scheduler
+//! (§2.3.6, W14) drives this module's dispatch — [`crate::sched`] owns the
+//! node split, the per-slot deques, the jobserver cap, and the trace
+//! audit; release linking (§2.5.6) stays the row's later slice.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Sender};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use smelt_cas::{
-    Error, FileStore, Graph, Group, Key, Lockfile, Manifest, MappedStore, Profile, ReadList, Store,
-    Tag, TargetKind, Unit, explain, metadata_key,
+    Class, Error, FileStore, Graph, Key, Lockfile, Manifest, MappedStore, Profile, ReadList,
+    Store, Tag, TargetKind, Unit, explain,
 };
 
 use crate::proto::{Job, Outcome, Request, read_handshake, read_outcome, write_request};
@@ -67,20 +71,27 @@ impl From<Error> for DriverError {
     }
 }
 
-fn io_error(context: &str, error: &std::io::Error) -> DriverError {
+pub(crate) fn io_error(context: &str, error: &std::io::Error) -> DriverError {
     DriverError::Io(format!("{context}: {error}"))
 }
 
 /// What one unit's compile harvested: the outcome, the record the
 /// generation keeps, and the unit's committed metadata pair (output rmeta
 /// path and content key) when the unit carries one.
-type HarvestedUnit = (UnitOutcome, UnitRecord, Option<(PathBuf, Key)>);
+pub(crate) type HarvestedUnit = (UnitOutcome, UnitRecord, Option<(PathBuf, Key)>);
 
-/// One spawned worker process: a persistent loop over its pipe pair.
+/// One spawned worker process: a persistent loop over its pipe pair. The
+/// pipe's outcome side is drained by a dedicated reader thread
+/// ([`Pool::spawn_worker`]) so the coordinator's dispatch loop never
+/// blocks on one worker while another finishes.
 struct WorkerProc {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    /// Which spawn generation this process belongs to. Outcomes from a
+    /// retired worker carry its epoch and are dropped — never attributed
+    /// to the job that replaced it (§2.3.2: a dead worker's partial
+    /// output is never visible).
+    epoch: u64,
 }
 
 /// The store the plugin's per-crate fallback records live in (§2.4.5):
@@ -114,7 +125,9 @@ pub fn incremental_root(root: &Path) -> PathBuf {
 }
 
 /// The persistent worker pool (§2.3.1): up to N processes, spawned on
-/// demand, driven one job at a time, respawned on death.
+/// demand, driven one job at a time, respawned on death. Slots carry a
+/// [`Class`] (§2.3.6: P-cores front FE, E-cores run CG — the class pins
+/// the spawned worker's OS QoS, and the scheduler routes nodes by it).
 pub struct Pool {
     driver: PathBuf,
     arena: PathBuf,
@@ -122,8 +135,19 @@ pub struct Pool {
     /// (§2.3.5, D-07); it rides the spawn env, not the job, so a worker's
     /// every session re-opens the same dep-graph store.
     incremental: PathBuf,
+    /// Each slot's core class (§2.3.6): the first `ceil(n/2)` slots are
+    /// P-class (FE-preferred), the rest E-class (CG, spawned under the
+    /// platform's low-priority QoS).
+    classes: Vec<Class>,
     slots: Vec<Option<WorkerProc>>,
-    next: usize,
+    /// Spawn generation per slot: bumped at every retire, matched against
+    /// reader-thread reports so a dead worker's outcome is never served.
+    epochs: Vec<u64>,
+    /// Job serial per slot: the reader threads deliver outcomes in request
+    /// order, and the coordinator pairs them against the job it sent.
+    sender: Sender<(usize, u64, std::io::Result<Outcome>)>,
+    receiver: mpsc::Receiver<(usize, u64, std::io::Result<Outcome>)>,
+    reader: Vec<Option<JoinHandle<()>>>,
 }
 
 impl Pool {
@@ -132,38 +156,67 @@ impl Pool {
     /// holds no arena mappings. The fallback records store (§2.4.5) is
     /// derived from the arena's directory, exactly as the workers will
     /// find it, and the incremental directory (§2.3.5) is the coordinator's
-    /// per-root RAM store.
+    /// per-root RAM store. Half the slots (rounded up) are P-class — the
+    /// FE-preferred side §2.3.6 pins — and their spawned processes carry
+    /// the default OS priority; the rest spawn at the E-class QoS.
     #[must_use]
     pub fn new(driver: &Path, arena: &Path, incremental: &Path, count: usize) -> Self {
+        let count = count.max(1);
+        let fe_slots = count - count / 2;
+        let classes = (0..count)
+            .map(|slot| {
+                if slot < fe_slots {
+                    Class::P
+                } else {
+                    Class::E
+                }
+            })
+            .collect();
+        let (sender, receiver) = mpsc::channel();
         Self {
             driver: driver.to_path_buf(),
             arena: arena.to_path_buf(),
             incremental: incremental.to_path_buf(),
+            classes,
             slots: (0..count).map(|_| None).collect(),
-            next: 0,
+            epochs: vec![0; count],
+            sender,
+            receiver,
+            reader: (0..count).map(|_| None).collect(),
         }
     }
 
-    /// Run one job on the pool: round-robin over the slots, respawning any
-    /// dead worker once (§2.3.2 crash recovery), and failing the job only
-    /// when the respawn fails twice.
+    /// The slot count.
+    #[must_use]
+    pub fn slots(&self) -> usize {
+        self.classes.len()
+    }
+
+    /// Each slot's core class (§2.3.6 QoS pin: FE runs on P, CG on E).
+    #[must_use]
+    pub fn classes(&self) -> &[Class] {
+        &self.classes
+    }
+
+    /// Send one job to a slot without waiting for its outcome (the
+    /// two-phase scheduler's dispatch edge). The worker spawns on the
+    /// first job that reaches the slot; a write to a dead worker retires
+    /// and respawns it once (§2.3.2) before the send is reported failed.
     ///
     /// # Errors
     ///
-    /// Returns [`DriverError::Worker`] when a worker reports the job as
-    /// failed, and [`DriverError::Io`] when the pipes or the respawn fail.
-    /// # Panics
-    ///
-    /// Panics only on an internal invariant breach: a slot that the
-    /// function itself just filled, which cannot be vacant.
-    pub fn submit(&mut self, job: &Job) -> Result<Outcome, DriverError> {
-        let slot = self.next;
-        self.next = (self.next + 1) % self.slots.len();
+    /// Returns [`DriverError::Io`] when the pipes reject the request even
+    /// after one respawn, and [`DriverError::Worker`] when a fresh spawn
+    /// fails.
+    pub fn send(&mut self, slot: usize, job: &Job) -> Result<(), DriverError> {
         for _ in 0..2 {
             if self.slots[slot].is_none() {
-                self.slots[slot] = Some(self.spawn_worker()?);
+                self.spawn_worker(slot)?;
             }
-            let worker = self.slots[slot].as_mut().expect("the slot was just filled");
+            let worker = self
+                .slots[slot]
+                .as_mut()
+                .expect("the slot was just filled");
             if write_request(&mut worker.stdin, &Request::Run(job.clone())).is_err()
                 || worker.stdin.flush().is_err()
             {
@@ -172,30 +225,39 @@ impl Pool {
                 self.retire(slot);
                 continue;
             }
-            return match read_outcome(&mut worker.stdout) {
-                Ok(Outcome::Ok(report)) => Ok(Outcome::Ok(report)),
-                Ok(Outcome::Fallback(reason)) => {
-                    // §2.4.5: the recorded reason is the re-invocation's
-                    // mandate. The worker exits after reporting; retire the
-                    // slot so the re-invocation lands on a fresh process.
-                    self.retire(slot);
-                    Ok(Outcome::Fallback(reason))
-                }
-                Ok(Outcome::Err(message)) => {
-                    // A reported failure means the session is poisoned;
-                    // the worker exits nonzero itself. Retire and fail.
-                    self.retire(slot);
-                    Err(DriverError::Worker(message))
-                }
-                Err(error) => {
-                    self.retire(slot);
-                    Err(io_error("the worker's report could not be read", &error))
-                }
-            };
+            return Ok(());
         }
         Err(DriverError::Io(format!(
             "the worker at slot {slot} could not be respawned"
         )))
+    }
+
+    /// Take the next delivered outcome, dropping reports from retired
+    /// workers (their epoch no longer matches). `timeout` bounds the wait;
+    /// `None` means nothing deliverable arrived in it.
+    pub fn poll(&mut self, timeout: Duration) -> Option<(usize, std::io::Result<Outcome>)> {
+        loop {
+            // Reports already queued: skip stale epochs without waiting.
+            let mut stale = false;
+            while let Ok((slot, epoch, outcome)) = self.receiver.try_recv() {
+                if self.slots[slot].as_ref().is_some_and(|w| w.epoch == epoch) {
+                    return Some((slot, outcome));
+                }
+                stale = true;
+            }
+            if stale {
+                continue;
+            }
+            match self.receiver.recv_timeout(timeout) {
+                Ok((slot, epoch, outcome)) => {
+                    if self.slots[slot].as_ref().is_some_and(|w| w.epoch == epoch) {
+                        return Some((slot, outcome));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => return None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
     }
 
     /// Drain every live worker and collect the processes.
@@ -204,18 +266,26 @@ impl Pool {
     ///
     /// Returns [`DriverError::Io`] when a drain write fails.
     pub fn shutdown(&mut self) -> Result<(), DriverError> {
-        for slot in &mut self.slots {
-            if let Some(mut worker) = slot.take() {
+        for slot in 0..self.slots.len() {
+            if let Some(mut worker) = self.slots[slot].take() {
                 if write_request(&mut worker.stdin, &Request::Quit).is_ok() {
                     let _ = worker.stdin.flush();
                 }
                 let _ = worker.child.wait();
             }
         }
+        for handle in self.reader.drain(..) {
+            if let Some(handle) = handle {
+                let _ = handle.join();
+            }
+        }
         Ok(())
     }
 
-    fn spawn_worker(&self) -> Result<WorkerProc, DriverError> {
+    fn spawn_worker(&mut self, slot: usize) -> Result<(), DriverError> {
+        let class = self.classes[slot];
+        let epoch = self.epochs[slot] + 1;
+        self.epochs[slot] = epoch;
         let mut spawn = Command::new(&self.driver);
         spawn
             .arg("worker")
@@ -230,6 +300,14 @@ impl Pool {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        // §2.3.6 QoS classes: the E-class slot's process announces itself
+        // and the worker loop drops its own priority (Linux nice +
+        // `SCHED_BATCH`, macOS `pthread_set_qos_class_self_np`); the
+        // P-class slot keeps the default so the front-ends it hosts are
+        // never starved by the codegen side.
+        if class == Class::E {
+            spawn.env("SMELT_DRIVER_QOS", "utility");
+        }
         // The rustc private crates are dynamic libraries in the sysroot;
         // the worker process finds them through the loader path.
         if let Some(libdir) = sysroot_libdir() {
@@ -251,14 +329,30 @@ impl Pool {
         let mut buffered = BufReader::new(stdout);
         read_handshake(&mut buffered)
             .map_err(|error| io_error("the worker's protocol version disagrees", &error))?;
-        Ok(WorkerProc {
-            child,
-            stdin,
-            stdout: buffered,
-        })
+        // The outcome side drains on its own thread: the coordinator's
+        // dispatch loop never blocks behind one worker's session while
+        // another slot's front-end is already done. The epoch tags every
+        // report; a retired worker's reports are dropped by [`Pool::poll`].
+        let sender = self.sender.clone();
+        let handle = std::thread::spawn(move || loop {
+            match read_outcome(&mut buffered) {
+                Ok(outcome) => {
+                    if sender.send((slot, epoch, Ok(outcome))).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = sender.send((slot, epoch, Err(error)));
+                    break;
+                }
+            }
+        });
+        self.reader[slot] = Some(handle);
+        self.slots[slot] = Some(WorkerProc { child, stdin, epoch });
+        Ok(())
     }
 
-    fn retire(&mut self, slot: usize) {
+    pub(crate) fn retire(&mut self, slot: usize) {
         if let Some(mut worker) = self.slots[slot].take() {
             let _ = worker.child.kill();
             let _ = worker.child.wait();
@@ -464,6 +558,9 @@ fn read_string(bytes: &[u8], cursor: &mut usize) -> Result<String, DriverError> 
 pub struct BuildReport {
     /// The committed generation number (the records store's generation).
     pub generation: u64,
+    /// The two-phase scheduler's observed run (§2.3.6, W14): every FE/CG
+    /// node's window and class, with the edge audit over it.
+    pub trace: crate::sched::SchedTrace,
     /// Whether the no-op path answered: stored reads match the current
     /// inputs and every output exists, so no worker was spawned.
     pub already_built: bool,
@@ -557,7 +654,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         prior_by_unit: prior_by_unit_of(prior.as_ref()),
         plugin: request.plugin.clone().or_else(|| plugin_beside(&driver)),
     };
-    let answer = drive_units(&pass, &arena_path, prior.as_ref(), &mut records, &mut arena)?;
+    let answer = drive_units(&pass, &arena_path, &mut records, &mut arena)?;
     let generation = commit_generation(&mut records, &cert_key, certificate, &answer.unit_records)?;
     records.flush()?;
 
@@ -567,6 +664,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         .collect();
     Ok(BuildReport {
         generation,
+        trace: answer.trace,
         already_built: answer.already_built,
         units,
     })
@@ -575,29 +673,30 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
 /// The context one build pass drives units over: the request, the scheduled
 /// unit slice, the prepared source tables, the output directory, and the
 /// prior generation keyed by unit.
-struct BuildPass<'a> {
-    request: &'a BuildRequest,
-    graph: &'a Graph,
-    lib_units: &'a [usize],
-    unit_sources: &'a BTreeMap<usize, Vec<(PathBuf, Key)>>,
-    out_dir: &'a Path,
-    prior_by_unit: BTreeMap<Key, &'a UnitRecord>,
+pub(crate) struct BuildPass<'a> {
+    pub request: &'a BuildRequest,
+    pub graph: &'a Graph,
+    pub lib_units: &'a [usize],
+    pub unit_sources: &'a BTreeMap<usize, Vec<(PathBuf, Key)>>,
+    pub out_dir: &'a Path,
+    pub prior_by_unit: BTreeMap<Key, &'a UnitRecord>,
     /// The `-Zcodegen-backend` dylib each stale unit attempts (§2.4.1);
     /// `None` after a recorded fallback fired the stock re-invocation.
-    plugin: Option<PathBuf>,
+    pub plugin: Option<PathBuf>,
 }
 
 /// What one build pass produced: the per-unit outcomes in the schedule's
 /// index space, the records the new generation keeps, and whether the
 /// no-op path answered (§1.4 build step 1).
-struct BuildAnswer {
-    outcomes: BTreeMap<usize, UnitOutcome>,
-    unit_records: Vec<UnitRecord>,
-    already_built: bool,
+pub(crate) struct BuildAnswer {
+    pub outcomes: BTreeMap<usize, UnitOutcome>,
+    pub unit_records: Vec<UnitRecord>,
+    pub trace: crate::sched::SchedTrace,
+    pub already_built: bool,
 }
 
 /// The prior generation keyed by unit key; empty on a first build.
-fn prior_by_unit_of(prior: Option<&GenerationRecord>) -> BTreeMap<Key, &UnitRecord> {
+pub(crate) fn prior_by_unit_of(prior: Option<&GenerationRecord>) -> BTreeMap<Key, &UnitRecord> {
     prior
         .map(|record| {
             record
@@ -609,115 +708,18 @@ fn prior_by_unit_of(prior: Option<&GenerationRecord>) -> BTreeMap<Key, &UnitReco
         .unwrap_or_default()
 }
 
-/// One pass in dependency order (§1.4 build step 3, slice 1: serial dispatch
-/// over the pool; the two-phase FE/CG scheduler is §2.3.6's later slice).
-/// Each unit's decision runs on the cas explain core against its current
-/// inputs; a stale unit is submitted and harvested immediately so its
-/// dependents' --extern edges bind to the fresh output. W08's ingest rides
-/// the same harvest: the unit's `.rmeta` is committed into the shared arena
-/// under its output rlib's path before any dependent is scheduled, and the
-/// committed metadata's content key folds into the dependents' `deps`
-/// read-list group — the served bytes' key is what `smelt why` diffs.
+/// Drive the pass over the pool through the two-phase FE/CG scheduler
+/// (§2.3.6): FE of a unit gates on the metadata of each dependency, never
+/// on its codegen, so a dependency's CG overlaps its dependent's FE. The
+/// scheduling contract, the trace, and the audit live in [`crate::sched`];
+/// this entry keeps the build engine's shape (§1.4 build step 3).
 fn drive_units(
     pass: &BuildPass<'_>,
     arena_path: &Path,
-    prior: Option<&GenerationRecord>,
     records: &mut FileStore,
     arena: &mut MappedStore,
 ) -> Result<BuildAnswer, DriverError> {
-    let mut outcomes: BTreeMap<usize, UnitOutcome> = BTreeMap::new();
-    let mut unit_records: Vec<UnitRecord> = Vec::new();
-    // The metadata each completed unit carries: (output rlib path,
-    // content key of its committed `.rmeta` bytes) — the table the
-    // dependents' `deps` group folds in.
-    let mut metadata: BTreeMap<usize, (PathBuf, Key)> = BTreeMap::new();
-    let driver = pass.request.driver.clone().unwrap_or_else(driver_binary);
-    let incremental = incremental_root(&pass.request.root);
-    let mut pool = Pool::new(
-        &driver,
-        arena_path,
-        &incremental,
-        pass.request.workers.max(1),
-    );
-    let mut already_built = prior.is_some();
-    for &index in pass.lib_units {
-        let unit = &pass.graph.units()[index];
-        let dep_pairs: Vec<(String, PathBuf)> = unit
-            .deps
-            .iter()
-            .filter_map(|dep| {
-                outcomes
-                    .get(dep)
-                    .map(|outcome| (outcome.name.clone(), outcome.rlib.clone()))
-            })
-            .collect();
-        let dep_keys: Vec<Key> = unit
-            .deps
-            .iter()
-            .filter_map(|dep| outcomes.get(dep).map(|outcome| outcome.output_key))
-            .collect();
-        let dep_metadata: Vec<(PathBuf, Key)> = unit
-            .deps
-            .iter()
-            .filter_map(|dep| metadata.get(dep).cloned())
-            .collect();
-        let mut args = rustc_args(unit, &dep_pairs, pass.out_dir, &pass.request.root);
-        args.extend(pass.request.flags.iter().cloned());
-        let mut joined_args = Vec::new();
-        for arg in &args {
-            joined_args.extend_from_slice(arg.as_bytes());
-            joined_args.push(b'\n');
-        }
-        let flags_key = Key::domain("smelt flags 1", &[&joined_args]);
-        let link_key = Key::domain("smelt link 1", &[unit.name.as_bytes()]);
-
-        let mut current = ReadList::new();
-        for (_, key) in &pass.unit_sources[&index] {
-            current.push(Group::Source, *key);
-        }
-        for key in &dep_keys {
-            current.push(Group::Deps, *key);
-        }
-        // The metadata the bridge will serve this unit's session from the
-        // arena (§2.3.4): its content key joins the `deps` group, so a
-        // dependency whose metadata changed invalidates the dependent
-        // (§3.6 invariant 1) and `smelt why` names the group.
-        for (_, key) in &dep_metadata {
-            current.push(Group::Deps, *key);
-        }
-        current.push(Group::Link, link_key);
-        current.push(Group::Flags, flags_key);
-
-        let rlib = pass.out_dir.join(format!("lib{}.rlib", unit.name));
-        let reusable = pass.prior_by_unit.get(&unit.key).is_some_and(|record| {
-            explain(&record.read_list, &current).is_clean()
-                && record.outputs.iter().any(|(path, key)| {
-                    *path == rlib && fs::read(path).is_ok_and(|bytes| Key::of(&bytes) == *key)
-                })
-        });
-        if reusable {
-            let (outcome, record, unit_metadata) =
-                reused_outcome(pass.prior_by_unit[&unit.key], &rlib, unit, current)?;
-            outcomes.insert(index, outcome);
-            unit_records.push(record);
-            if let Some(pair) = unit_metadata {
-                metadata.insert(index, pair);
-            }
-        } else {
-            already_built = false;
-            let (outcome, record, unit_metadata) =
-                compile_unit(&mut pool, pass, index, &args, current, records, arena)?;
-            outcomes.insert(index, outcome);
-            unit_records.push(record);
-            metadata.insert(index, unit_metadata);
-        }
-    }
-    pool.shutdown()?;
-    Ok(BuildAnswer {
-        outcomes,
-        unit_records,
-        already_built,
-    })
+    crate::sched::drive_two_phase(pass, arena_path, records, arena)
 }
 
 /// Hash every lib unit's source into the shared arena and return the
@@ -748,7 +750,7 @@ fn ingest_sources(
 /// The record keeps the unit's full output list — the rlib it verified and
 /// the `.rmeta` whose record the arena still carries — so the dependents'
 /// `deps` group folds the metadata key across generations (W08).
-fn reused_outcome(
+pub(crate) fn reused_outcome(
     record: &UnitRecord,
     rlib: &Path,
     unit: &Unit,
@@ -787,109 +789,8 @@ fn reused_outcome(
 
 /// The standalone `.rmeta` output that rides beside an rlib: the same stem
 /// with the metadata extension (`--emit=link,metadata` writes both).
-fn rmeta_of(rlib: &Path) -> PathBuf {
+pub(crate) fn rmeta_of(rlib: &Path) -> PathBuf {
     rlib.with_extension("rmeta")
-}
-
-/// Submit one stale unit to the pool, harvest its output, key and store the
-/// bytes, and return the outcome and record the generation keeps. When a
-/// plugin is in play (§2.4.1) the first attempt loads the backend; a
-/// recorded fallback re-invokes the unit without it — the exact stock-LLVM
-/// command the no-plugin path runs (§2.4.5).
-///
-/// W08's ingest edge: the session compiles with `--emit=link,metadata`, so
-/// the harvest reads the `.rmeta` beside the rlib and commits it into the
-/// shared arena under [`metadata_key`] of the rlib's path — the fixed
-/// address the backend's bridge probes (§2.3.4) — before the dependents
-/// are scheduled. The commit flips a fresh generation (§2.2.1), so the
-/// dependent's worker sees it through its per-session reopen.
-fn compile_unit(
-    pool: &mut Pool,
-    pass: &BuildPass<'_>,
-    index: usize,
-    args: &[String],
-    current: ReadList,
-    records: &mut FileStore,
-    arena: &mut MappedStore,
-) -> Result<(UnitOutcome, UnitRecord, (PathBuf, Key)), DriverError> {
-    let unit = &pass.graph.units()[index];
-    let sources = &pass.unit_sources[&index];
-    let rlib = pass.out_dir.join(format!("lib{}.rlib", unit.name));
-    let rmeta = rmeta_of(&rlib);
-    let mut attempt = pass.plugin.as_ref().map(|path| path.display().to_string());
-    let report = loop {
-        let job = Job {
-            args: args.to_vec(),
-            sources: sources
-                .iter()
-                .map(|(path, key)| (path.clone(), *key))
-                .collect(),
-            outputs: vec![rlib.clone(), rmeta.clone()],
-            plugin: attempt.clone(),
-        };
-        match pool.submit(&job)? {
-            Outcome::Ok(report) => break report,
-            Outcome::Fallback(reason) => {
-                let Some(_) = attempt.take() else {
-                    return Err(DriverError::Worker(
-                        "a fallback fired without a plugin attempt".to_owned(),
-                    ));
-                };
-                eprintln!("smelt-driver: {reason}; re-invoking without the backend (§2.4.5)");
-            }
-            Outcome::Err(message) => return Err(DriverError::Worker(message)),
-        }
-    };
-    let output_path = report
-        .outputs
-        .iter()
-        .find(|path| path.as_path() == rlib)
-        .cloned()
-        .ok_or_else(|| DriverError::Worker("a worker reported no outputs".to_owned()))?;
-    let bytes = fs::read(&output_path)
-        .map_err(|error| io_error(&format!("reading {}", output_path.display()), &error))?;
-    let output_key = Key::of(&bytes);
-    records.insert(output_key, Tag::Rlib.pack(false), &bytes)?;
-
-    // The W08 ingest: the dependency's metadata joins the shared arena
-    // under the rlib's path, and the next session's bridge serves it at
-    // one memcpy (§2.3.4). Commit before returning: the dependent's job
-    // opens the mapping fresh and must see this record.
-    let rmeta_bytes = fs::read(&rmeta)
-        .map_err(|error| io_error(&format!("reading {}", rmeta.display()), &error))?;
-    let metadata_key_of_bytes = Key::of(&rmeta_bytes);
-    arena
-        .insert(metadata_key(&rlib), Tag::Metadata.pack(false), &rmeta_bytes)
-        .map_err(DriverError::from)?;
-    arena.commit().map_err(DriverError::from)?;
-    arena.flush().map_err(DriverError::from)?;
-
-    Ok((
-        UnitOutcome {
-            package: unit.package.clone(),
-            name: unit.name.clone(),
-            profile: unit.profile,
-            rlib: output_path.clone(),
-            output_key,
-            rebuilt: true,
-        },
-        UnitRecord {
-            package: unit.package.clone(),
-            name: unit.name.clone(),
-            unit_key: unit.key,
-            // The record's read-list is the full input set the next
-            // generation must match: the worker's served reads (source
-            // group) plus this unit's deps/link/flags — the deps group
-            // carries the metadata keys the bridge serves from the arena
-            // (§3.6 invariant 1) — so explain() can decide the no-op path.
-            read_list: current,
-            outputs: vec![
-                (output_path, output_key),
-                (rmeta.clone(), metadata_key_of_bytes),
-            ],
-        },
-        (rmeta, metadata_key_of_bytes),
-    ))
 }
 
 /// Commit the new generation (§1.4 build step 6): the record, then the
@@ -1059,23 +960,36 @@ fn visit(units: &[Unit], index: usize, done: &mut [bool], order: &mut Vec<usize>
 }
 
 /// A lib unit's default source root (slice 1: the cargo default layout).
-fn unit_source_path(root: &Path, package: &str) -> PathBuf {
+pub(crate) fn unit_source_path(root: &Path, package: &str) -> PathBuf {
     root.join(package).join("src/lib.rs")
 }
 
 /// The rustc argv one unit compiles with (without `argv[0]`): the stock
 /// LLVM fallback path, one rlib and one standalone `.rmeta` per unit
 /// (§2.4.5; the W08 metadata ingest reads the second output into the arena).
-fn rustc_args(unit: &Unit, deps: &[(String, PathBuf)], out_dir: &Path, root: &Path) -> Vec<String> {
+pub(crate) fn rustc_args(
+    unit: &Unit,
+    deps: &[(String, PathBuf)],
+    out_dir: &Path,
+    root: &Path,
+    emit: &str,
+) -> Vec<String> {
     let mut args = vec![
         "--edition=2021".to_owned(),
         "--crate-name".to_owned(),
         unit.name.clone(),
         "--crate-type".to_owned(),
         "lib".to_owned(),
-        "--emit=link,metadata".to_owned(),
+        format!("--emit={emit}"),
         "--out-dir".to_owned(),
         out_dir.display().to_string(),
+        // Transitive dependencies: `--extern` binds the direct edges only,
+        // and rustc resolves a dependency's own dependencies through the
+        // `-L` search path. CORPUS-50's layered DAG (the W14 acceptance
+        // corpus) is the first workspace whose depth reaches 2, so the
+        // slice's argv grows the flag here.
+        "-L".to_owned(),
+        format!("dependency={}", out_dir.display()),
         "-Cdebuginfo=0".to_owned(),
         "-Copt-level=0".to_owned(),
         unit_source_path(root, &unit.package).display().to_string(),
@@ -1153,7 +1067,7 @@ fn plugin_beside(driver: &Path) -> Option<PathBuf> {
 }
 
 /// Locate the `smelt-driver` binary: beside this process, then on `PATH`.
-fn driver_binary() -> PathBuf {
+pub(crate) fn driver_binary() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
