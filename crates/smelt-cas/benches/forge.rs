@@ -15,9 +15,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use smelt_cas::{
-    CompileId, ForgeViolation, Panic, Producer, Target, drive_forge, emit, forge_schedule,
+    CompileId, ForgeViolation, Panic, Producer, Target, Tier, drive_forge, emit, forge_schedule,
 };
-
 /// The instruction counts the bench sweeps: a leaf function, a typical
 /// monomorphization, and a fat one.
 const BODY_SIZES: [usize; 3] = [16, 256, 2_048];
@@ -49,6 +48,7 @@ fn main() {
         let first = emit(
             &body,
             &id,
+            Tier::Dev,
             0x5E18,
             Target::LinuxArm64,
             Panic::Unwind,
@@ -60,6 +60,7 @@ fn main() {
         let second = emit(
             &body,
             &id,
+            Tier::Dev,
             0x5E18,
             Target::LinuxArm64,
             Panic::Unwind,
