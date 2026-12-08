@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/smelt", "crates/smelt-cas", "crates/smelt-driver"]
+members = ["crates/smelt", "crates/smelt-cas", "crates/smelt-codegen", "crates/smelt-driver", "crates/xtask"]
 
 [workspace.package]
 version = "1.0.0"
@@ -20,6 +20,13 @@ zstd = "0.14"
 missing_docs = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
+# §2.4.1 fixes the plugin entry's signature to
+# `extern "C" fn __rustc_codegen_backend() -> Box<dyn CodegenBackend>` —
+# rustc's dlopen loader calls exactly this non-FFI type from Rust, and no
+# C ABI boundary is ever crossed. The lint cannot see the contract, so the
+# workspace carries the scoped allow with this rationale instead of an
+# inline attribute (the allow-scan gate forbids those).
+improper_ctypes_definitions = { level = "allow", reason = "the §2.4.1 plugin entry symbol's type is fixed by rustc's own dlopen loader; rustc calls it from Rust and no C ABI boundary exists" }
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
