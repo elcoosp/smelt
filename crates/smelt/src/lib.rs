@@ -27,6 +27,19 @@
 //! (`ingest`, `watch`, `jobserver`) until their rows wire them here; this
 //! crate does not re-mirror them.
 
+// The load-bearing `extern crate` block every target that links
+// `smelt_driver` must declare (see `src/main.rs`): this crate's own test
+// binary links the driver's rustc sysroot dylibs, and without the block the
+// link fails with "cannot satisfy dependencies so `std` only shows up once".
+#![feature(rustc_private)]
+
+extern crate rustc_data_structures;
+extern crate rustc_driver as rustc_driver_impl;
+extern crate rustc_interface;
+extern crate rustc_metadata;
+extern crate rustc_span;
+extern crate rustc_target;
+
 pub mod build;
 pub mod cli;
 pub mod du;
