@@ -137,6 +137,19 @@ pub fn fallback_key(generation: u64) -> Key {
     Key::domain(FALLBACK_LABEL, &[&generation.to_le_bytes()])
 }
 
+/// The CAS key of the *plugin-written* per-crate fallback record the W11
+/// backend leaves behind: `Key::domain("smelt fallback record",
+/// &[crate_name])`. §2.4.5: "A crate Forge cannot compile → the plugin
+/// records the reason" — and the driver honors a re-invocation only when
+/// this key verifies in the records store, so an unrecorded fallback is
+/// refused, never served (INV-01: a key missing an input is a bug).
+/// Domain-separated from [`fallback_key`]'s generation-scoped records so
+/// the two can never alias.
+#[must_use]
+pub fn plugin_fallback_key(crate_name: &str) -> Key {
+    Key::domain(FALLBACK_LABEL, &[crate_name.as_bytes()])
+}
+
 /// The oracle's findings and the core's decisions for one driven fallback.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FallbackReport {
