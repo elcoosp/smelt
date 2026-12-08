@@ -20,32 +20,27 @@ extern crate rustc_metadata;
 extern crate rustc_span;
 extern crate rustc_target;
 
-use std::io::{BufReader, stdin, stdout};
+use std::io::{stdin, stdout};
 
 fn main() {
     let mode = std::env::args().nth(1);
-    match mode.as_deref() {
-        Some("worker") => {
-            let env = match smelt_driver::worker::WorkerEnv::from_process_env() {
-                Ok(env) => env,
-                Err(message) => {
-                    eprintln!("{message}");
-                    std::process::exit(2);
-                }
-            };
-            let code =
-                smelt_driver::worker::run_worker(&mut BufReader::new(stdin()), &mut stdout(), &env);
-            std::process::exit(code);
-        }
-        _ => {
-            eprintln!(
-                "smelt-driver — SMELT-CORE's resident compile driver (docs/ARCHITECTURE.md §2.3)"
-            );
-            eprintln!(
-                "usage: smelt-driver worker    # run the persistent worker loop (spawned by the pool)"
-            );
-            eprintln!("the coordinator side lives in the `smelt` CLI: `smelt build`");
-            std::process::exit(2);
-        }
+    if let Some("worker") = mode.as_deref() {
+        let env = match smelt_driver::worker::WorkerEnv::from_process_env() {
+            Ok(env) => env,
+            Err(message) => {
+                eprintln!("{message}");
+                std::process::exit(2);
+            }
+        };
+        // `Stdin` is already buffered; its lock is the `BufRead` the loop
+        // drives.
+        let code = smelt_driver::worker::run_worker(&mut stdin().lock(), &mut stdout(), &env);
+        std::process::exit(code);
     }
+    eprintln!("smelt-driver — SMELT-CORE's resident compile driver (docs/ARCHITECTURE.md §2.3)");
+    eprintln!(
+        "usage: smelt-driver worker    # run the persistent worker loop (spawned by the pool)"
+    );
+    eprintln!("the coordinator side lives in the `smelt` CLI: `smelt build`");
+    std::process::exit(2);
 }
