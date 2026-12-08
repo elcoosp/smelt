@@ -96,6 +96,7 @@ fn request(dir: &Path, plugin: &Path) -> smelt_driver::BuildRequest {
         workers: 2,
         driver: Some(PathBuf::from(env!("CARGO_BIN_EXE_smelt-driver"))),
         plugin: Some(plugin.to_path_buf()),
+        flags: Vec::new(),
     }
 }
 
