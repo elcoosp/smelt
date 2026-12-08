@@ -1,0 +1,964 @@
+//! The W12 `-O0` emit: live `rustc_middle` MIR → Forge SSA → ingot
+//! records (§2.4.3, §2.4.4).
+//!
+//! §5 order W12 (`docs/ARCHITECTURE.md`, Phase P2):
+//!
+//! > "Deliverables: D-04 subset emitter wired to `codegen_crate`; Ingot
+//! >  records (§2.5.6) into CAS; GOT-trampoline spans reserved for
+//! >  cross-function calls."
+//!
+//! The cas core ([`smelt_cas::forge`]) owns everything from a Forge SSA
+//! body onward — the SSA verifier, the linear-scan allocator, and
+//! [`emit`], which writes machine encodings straight into an [`Ingot`]
+//! with the §2.5.3 GOT-trampoline span reserved at every cross-function
+//! call. This module is the nightly half the core's own doc defers:
+//! "Producing the normalized MIR body from live rustc is the nightly
+//! `rustc_middle` work of the backend." [`crate_ingots`] walks every body
+//! owner's `optimized_mir`, lowers the D-04 v1 subset into a Forge body,
+//! and emits one compile-keyed ingot per body.
+//!
+//! [`emit`]: smelt_cas::forge::emit
+//!
+//! **The D-04 v1 subset, exactly as this lowering accepts it** (everything
+//! else records the fallback reason and the crate falls back whole, §2.4.5
+//! — "the subset grows by explicit sub-orders, never silently"):
+//!
+//! * arriving arguments: at most two ([`MAX_ARGS`] — the mini-ABI's two
+//!   call-argument registers), each a 64-bit-class integer, bool, char, or
+//!   thin pointer to such a word;
+//! * `Operand::Constant` scalars (integers, bools, chars, and zero-sized
+//!   placeholders for unit values — by value, the width the type names,
+//!   sign- or zero-extended into the Forge word);
+//! * integer arithmetic `Add`/`Sub`/`Mul` and the `Lt` comparison — the
+//!   core's unchecked 64-bit word ops. Overflow-checked arithmetic
+//!   (`AddWithOverflow` and friends) and every other binop record a
+//!   fallback reason: the core's op set has no overflow or shift encodings
+//!   yet;
+//! * loads/stores through a pointer whose pointee is a word ([`Op::Load`]
+//!   / [`Op::Store`]); other pointee widths, and indexed places (arrays,
+//!   slices, fields — they need address arithmetic the core does not
+//!   encode), record fallback reasons;
+//! * control flow: `Return`, `Goto`, one-arm `SwitchInt` (the
+//!   zero-target branch, [`Op::Bz`], with the otherwise branch on the
+//!   physical fallthrough), bounds-check `Assert` (the core's
+//!   [`Op::Check`] guard, plan §2.4.3 "trap unless a < b"), direct `FnDef`
+//!   calls with zero to two word arguments and no cleanup unwind edge
+//!   (the call reserves the §2.5.3 GOT-trampoline span), and a trap for
+//!   `Unreachable`. Loops (a back edge makes the loop head a value join
+//!   and Forge SSA has no φ), multi-arm switches, drop glue, cleanup
+//!   unwind edges, inline asm, and tail calls record fallback reasons.
+//!
+//! Determinism (§3.6 invariant 3): the lowering reads no spans, no names
+//! for its *structure* (only the symbol id hashes the crate-qualified
+//! path, a link-time id, not a compile-identity input), and no item order
+//! — blocks and locals are structural indices — and the per-body compile
+//! key is the W10b normalization ([`body_identity`]), so two derivations
+//! of the same content emit byte-identical ingots under the same keys.
+//!
+//! [`Op::Bz`]: smelt_cas::forge::Op::Bz
+//! [`Op::Check`]: smelt_cas::forge::Op::Check
+//! [`Op::Load`]: smelt_cas::forge::Op::Load
+//! [`Op::Store`]: smelt_cas::forge::Op::Store
+//! [`MAX_ARGS`]: smelt_cas::forge::MAX_ARGS
+//! [`body_identity`]: crate::identity::body_identity
+
+use std::collections::BTreeMap;
+
+use rustc_middle::mir;
+use rustc_middle::ty::TyCtxt;
+use smelt_cas::{
+    Body, Ingot, Inst, Key, MAX_ARGS, Op, Tier, bce, cse, emit, inline, licm, mem2reg,
+};
+
+use crate::identity::{body_identity, panic_of, producer_id, target_of, tier_of};
+/// The label the cross-crate stable symbol id hashes under (§2.5.6
+/// `symbol: u64 // stable symbol id (ICF/dedup)`). The plan names no
+/// symbol-derivation rule; this seam documents its own: the first eight
+/// bytes of a domain-separated BLAKE3 over the callee's crate-qualified
+/// def path — stable across the crates that share a link (a callee's
+/// symbol is identical on both sides of a cross-crate call) and stable
+/// across rebuilds of the same source. Symbols are link ids, not compile
+/// identities: INV-04's name ban governs keys, not symbols.
+pub const SYMBOL_LABEL: &str = "smelt symbol 1";
+
+/// The ingots one crate's W12 emit produced: one [`Ingot`] per
+/// forge-covered body owner, each paired with the §2.4.2 compile key it is
+/// stored under — the ingot's own header key (INV-01: a key vouches for
+/// its bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrateIngots {
+    ingots: Vec<(Key, Ingot)>,
+}
+
+impl CrateIngots {
+    /// A record over `pairs`, sorted by key (INV-03 — the record is the
+    /// deterministic set). The demos and benches build fixture sets with
+    /// it; the emit path constructs it from the lowered bodies.
+    #[must_use]
+    pub fn new(mut ingots: Vec<(Key, Ingot)>) -> Self {
+        ingots.sort_by_key(|pair| pair.0);
+        Self { ingots }
+    }
+
+    /// The emitted pairs, in key order.
+    #[must_use]
+    pub fn ingots(&self) -> &[(Key, Ingot)] {
+        &self.ingots
+    }
+}
+
+/// Emit one [`Ingot`] per body owner of the crate (§2.4.4, W12): every
+/// body whose MIR is inside the D-04 v1 subset lowers to a Forge SSA body
+/// and emits through the cas `-O0` pipeline; the first body outside the
+/// subset fails the whole crate with its reason (§2.4.5 — per-crate
+/// granularity, never a mixed-backend crate).
+///
+/// # Errors
+///
+/// Returns the first unsupported construct's reason: the caller records
+/// the fallback and re-invokes stock rustc (§2.4.5), never a wrong key and
+/// never a partial crate.
+pub fn crate_ingots(tcx: TyCtxt<'_>) -> Result<CrateIngots, String> {
+    let tier = tier_of(tcx);
+    let target = target_of(tcx)?;
+    let panic = panic_of(tcx)?;
+    let producer = producer_id();
+
+    let mut bodies: Vec<_> = tcx.mir_keys(()).iter().copied().collect();
+    bodies.sort_by_key(|def| def.local_def_index);
+    // The lowering first: the `-O2` pipeline's inline pass splices
+    // same-crate callees that are on file, so every body lowers before
+    // any of them optimizes.
+    let mut lowered = Vec::with_capacity(bodies.len());
+    for def in bodies {
+        let body = tcx.optimized_mir(def);
+        let ssa = lower_body(tcx, def, body)?;
+        let compile_id = body_identity(tcx, body);
+        let symbol = symbol_of(tcx, def.to_def_id());
+        lowered.push((compile_id, ssa, symbol));
+    }
+    let callees: std::collections::BTreeMap<u64, Body> = lowered
+        .iter()
+        .map(|(_, ssa, symbol)| (*symbol, ssa.clone()))
+        .collect();
+    let mut ingots = Vec::with_capacity(lowered.len());
+    for (compile_id, mut ssa, symbol) in lowered {
+        // §2.4.3 (W13): the release tier runs the plan's pass pipeline
+        // over the same SSA, in the plan's order, before the emit; the
+        // dev tier emits as lowered. A pipeline pass that broke SSA is an
+        // honest error, never silent bytes.
+        if tier == Tier::Release {
+            run_pass_pipeline(&mut ssa, &callees)?;
+        }
+        let ingot = emit(&ssa, &compile_id, tier, symbol, target, panic, producer)
+            .map_err(|error| format!("the emit refused the body: {error}"))?;
+        ingots.push((Key::from_bytes(ingot.header().key), ingot));
+    }
+    Ok(CrateIngots::new(ingots))
+}
+
+/// The §2.4.3 `-O2` pipeline over one lowered body: the five plan-named
+/// passes in the plan's order ([`Pass::ORDER`]), then the SSA verifier's
+/// clean bill. The counts are not recorded here — the cas pipeline bench
+/// and the planted controls own the pass contracts; this is the wiring
+/// that runs them over real MIR.
+///
+/// # Errors
+///
+/// Returns the verifier's finding when a pass left the body unverifiable
+/// — the crate falls back (§2.4.5), never silently wrong bytes.
+fn run_pass_pipeline(
+    body: &mut Body,
+    callees: &std::collections::BTreeMap<u64, Body>,
+) -> Result<(), String> {
+    inline(body, callees);
+    mem2reg(body);
+    cse(body);
+    licm(body);
+    bce(body);
+    let violations = smelt_cas::verify(body);
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the -O2 pass pipeline left the body unverifiable: {violations:?}"
+        ))
+    }
+}
+
+/// The stable symbol id of one body owner (§2.5.6 `symbol: u64`): the
+/// first eight bytes of [`SYMBOL_LABEL`]-separated BLAKE3 over the
+/// crate-qualified def path, so a cross-crate call names the same symbol
+/// on both sides.
+///
+/// # Panics
+///
+/// Panics never in practice: the fold is a 32-byte key, and its first 8
+/// bytes always exist — the `expect` guards the slicing arithmetic, not a
+/// runtime condition.
+#[must_use]
+pub fn symbol_of(tcx: TyCtxt<'_>, def: rustc_span::def_id::DefId) -> u64 {
+    // The path is crate-qualified on both sides of a cross-crate call:
+    // `def_path_str` names a foreign def `liba::anchor` but a local one
+    // `anchor`, so the crate name is prefixed uniformly before hashing.
+    let qualified = if def.is_local() {
+        format!("{}::{}", tcx.crate_name(def.krate), tcx.def_path_str(def))
+    } else {
+        tcx.def_path_str(def)
+    };
+    let folded = Key::domain(SYMBOL_LABEL, &[qualified.as_bytes()]);
+    let raw: [u8; 8] = folded
+        .as_bytes()
+        .first_chunk::<8>()
+        .expect("a 32-byte key has an 8-byte prefix")
+        .to_owned();
+    u64::from_le_bytes(raw)
+}
+
+/// Lower one MIR body into Forge SSA (the D-04 v1 subset).
+///
+/// # Errors
+///
+/// Returns the first construct outside the subset, named so the §2.4.5
+/// fallback records it honestly.
+pub fn lower_body<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: rustc_span::def_id::LocalDefId,
+    body: &'tcx mir::Body<'tcx>,
+) -> Result<Body, String> {
+    let typing = rustc_middle::ty::TypingEnv::non_body_analysis(tcx, owner);
+    let mut lowering = Lowering::layout(tcx, typing, body)?;
+    lowering.emit_all()?;
+    Ok(lowering.out)
+}
+
+/// The one-line lowering state: which SSA handle currently holds each MIR
+/// local. Forge handles are write-once, so every MIR assignment mints a
+/// fresh handle and a read resolves through the latest one — the renaming
+/// that makes MIR's mutable locals fit SSA. A join block whose
+/// predecessors disagree on any handle records the φ-less gap as a
+/// fallback reason.
+struct Lowering<'tcx> {
+    /// The session's context, for place types and drop-glue questions.
+    tcx: TyCtxt<'tcx>,
+    /// The owner's typing environment for the needs-drop check.
+    typing: rustc_middle::ty::TypingEnv<'tcx>,
+    /// The body being lowered (for place types).
+    body: &'tcx mir::Body<'tcx>,
+    /// Current handle per local; `_0` (the return place) starts absent
+    /// until its first assignment.
+    current: BTreeMap<mir::Local, u32>,
+    /// The exit map of every emitted block, for the entry-map discipline.
+    exits: BTreeMap<mir::BasicBlock, BTreeMap<mir::Local, u32>>,
+    /// Predecessors per block, from every terminator's continuation.
+    preds: BTreeMap<mir::BasicBlock, Vec<mir::BasicBlock>>,
+    /// Emission order: the DFS that places continuation targets
+    /// immediately after their consumer and a `SwitchInt`'s otherwise
+    /// branch on the fallthrough.
+    order: Vec<mir::BasicBlock>,
+    /// Forge block id per emitted MIR block.
+    forge_of: BTreeMap<mir::BasicBlock, u32>,
+    /// The Forge block the next instruction joins (a continuation chain
+    /// shares one id).
+    at: u32,
+    /// The Forge body under construction.
+    out: Body,
+}
+
+/// The result of lowering one MIR block's terminator: whether control
+/// continues into a successor block or this Forge block ended.
+enum Step {
+    /// The terminator consumed itself and `successor` receives control
+    /// (a fallthrough, an explicit branch, or a consumed continuation).
+    Continue(mir::BasicBlock),
+    /// The block ended with a terminator that names no successor.
+    End,
+}
+
+impl<'tcx> Lowering<'tcx> {
+    /// Pre-pass: argument audit, predecessor table, and the emission
+    /// order (the DFS that makes continuations contiguous and a switch's
+    /// otherwise branch the physical fallthrough).
+    fn layout(
+        tcx: TyCtxt<'tcx>,
+        typing: rustc_middle::ty::TypingEnv<'tcx>,
+        body: &'tcx mir::Body<'tcx>,
+    ) -> Result<Self, String> {
+        if body.arg_count > MAX_ARGS {
+            return Err(format!(
+                "{} arriving arguments, the mini-ABI reserves two call-argument registers \
+                 (the subset grows by explicit sub-orders)",
+                body.arg_count
+            ));
+        }
+        for index in 1..=body.arg_count {
+            let local = mir::Local::from_usize(index);
+            let ty = body.local_decls[local].ty;
+            if !is_word_ty(ty) {
+                return Err(format!(
+                    "argument {index} has type `{ty}`, outside the 64-bit-class words the \
+                     mini-ABI arrives"
+                ));
+            }
+        }
+        // The audit passed, so the count fits two arguments — and the
+        // Forge body's arity field takes it verbatim; a conversion miss is
+        // an honest error, never a clamped arity.
+        let arity = u32::try_from(body.arg_count).map_err(|_| {
+            "the argument count does not fit the Forge body's arity field".to_owned()
+        })?;
+        let mut preds: BTreeMap<mir::BasicBlock, Vec<mir::BasicBlock>> = BTreeMap::new();
+        for (block, data) in body.basic_blocks.iter_enumerated() {
+            for successor in successors(&data.terminator.kind) {
+                preds.entry(successor).or_default().push(block);
+            }
+        }
+        let mut lowering = Self {
+            tcx,
+            typing,
+            body,
+            current: BTreeMap::new(),
+            exits: BTreeMap::new(),
+            preds,
+            order: Vec::new(),
+            forge_of: BTreeMap::new(),
+            at: 0,
+            out: Body::new(arity),
+        };
+        // Incoming arguments are the SSA handles 0..arity.
+        for index in 0..body.arg_count {
+            lowering.current.insert(
+                mir::Local::from_usize(index + 1),
+                u32::try_from(index).unwrap_or(0),
+            );
+        }
+        lowering.visit(mir::START_BLOCK);
+        // Totality: every remaining block (none after rustc's cleanup,
+        // but the walk stays total) emits in index order.
+        for index in 0..body.basic_blocks.len() {
+            lowering.visit(mir::BasicBlock::from_usize(index));
+        }
+        Ok(lowering)
+    }
+
+    /// Visit one block in the layout DFS: record the emission order and
+    /// assign Forge block ids — a consumed continuation shares its
+    /// consumer's id, every other block starts the next one.
+    fn visit(&mut self, block: mir::BasicBlock) {
+        if self.order.contains(&block) {
+            return;
+        }
+        let shared = self
+            .order
+            .last()
+            .is_some_and(|previous| self.continues(*previous, block));
+        if shared {
+            let at = self.at;
+            self.order.push(block);
+            self.forge_of.insert(block, at);
+        } else {
+            let fresh = u32::try_from(self.forge_of.len()).unwrap_or(u32::MAX);
+            self.order.push(block);
+            self.forge_of.insert(block, fresh);
+            self.at = fresh;
+        }
+        // The DFS branches: a continuation target is consumed in place
+        // (contiguity); a switch's otherwise branch is placed on the
+        // fallthrough, its targets anywhere after.
+        if let Some(successor) = self.continuation(block)
+            && !self.order.contains(&successor)
+        {
+            self.visit(successor);
+            return;
+        }
+        if let mir::TerminatorKind::SwitchInt { targets, .. } = &self.body[block].terminator.kind {
+            let otherwise = targets.otherwise();
+            if !self.order.contains(&otherwise) {
+                self.visit(otherwise);
+            }
+            for (_, target) in targets.iter() {
+                if !self.order.contains(&target) {
+                    self.visit(target);
+                }
+            }
+        }
+    }
+
+    /// Whether `block`'s terminator continues into `successor` as a
+    /// consumed continuation: `successor`'s only predecessor is `block`
+    /// and the terminator hands control straight over (a `Goto`, a
+    /// non-diverging `Call` target, an `Assert`'s success path).
+    fn continues(&self, block: mir::BasicBlock, successor: mir::BasicBlock) -> bool {
+        self.continuation(block)
+            .is_some_and(|target| target == successor)
+            && self
+                .preds
+                .get(&successor)
+                .is_some_and(|list| list.len() == 1 && list[0] == block)
+    }
+
+    /// The block `block`'s terminator hands control to without a Forge
+    /// terminator: `Goto`, a `Call`'s target, an `Assert`'s success
+    /// target.
+    fn continuation(&self, block: mir::BasicBlock) -> Option<mir::BasicBlock> {
+        match &self.body[block].terminator.kind {
+            mir::TerminatorKind::Goto { target, .. }
+            | mir::TerminatorKind::Call {
+                target: Some(target),
+                ..
+            }
+            | mir::TerminatorKind::Assert { target, .. } => Some(*target),
+            _ => None,
+        }
+    }
+
+    /// Emit every block in layout order.
+    fn emit_all(&mut self) -> Result<(), String> {
+        for index in 0..self.order.len() {
+            let block = self.order[index];
+            let merged = index > 0 && self.continues(self.order[index - 1], block);
+            if merged {
+                // The continuation chain flows: the entry map is the
+                // consumer's exit, already in `current`.
+            } else {
+                self.enter(block)?;
+            }
+            self.at = *self
+                .forge_of
+                .get(&block)
+                .ok_or_else(|| "the layout missed a block".to_owned())?;
+            // A switch's zero-target branch falls through into the
+            // otherwise branch: the layout DFS must have placed it next.
+            if let mir::TerminatorKind::SwitchInt { targets, .. } =
+                &self.body[block].terminator.kind
+                && self.order.get(index + 1) != Some(&targets.otherwise())
+            {
+                return Err(
+                    "a switch whose otherwise branch cannot sit on the physical fallthrough \
+                     is outside the v1 emitter (the subset grows by explicit sub-orders)"
+                        .to_owned(),
+                );
+            }
+            let step = self.emit_block(block)?;
+            self.exits.insert(block, self.current.clone());
+            if let Step::Continue(successor) = step {
+                // Fall through only into the consumed continuation that
+                // follows immediately; every other successor is named by
+                // an explicit branch (a Forge block must end at its
+                // terminator).
+                let flows = self.order.get(index + 1) == Some(&successor)
+                    && self.continues(block, successor);
+                if !flows {
+                    let target = *self
+                        .forge_of
+                        .get(&successor)
+                        .ok_or_else(|| "the layout missed a successor".to_owned())?;
+                    self.out.push(Inst::br(self.at, target));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The entry-map discipline at a fresh (non-continuation) block:
+    /// a single predecessor's exit flows in; a join requires every
+    /// predecessor's exit to be known and identical. Forge has no φ, so a
+    /// disagreement — or the back edge of a loop, whose exit is not yet
+    /// known — records the honest fallback reason: loops are outside the
+    /// v1 emitter.
+    fn enter(&mut self, block: mir::BasicBlock) -> Result<(), String> {
+        let Some(list) = self.preds.get(&block) else {
+            // No predecessor reaches this block (unreachable after the
+            // layout walk): the lowering never reads it through control
+            // flow, and its reads stay checked per instruction.
+            return Ok(());
+        };
+        match list.len() {
+            0 => Ok(()),
+            1 => {
+                let predecessor = list[0];
+                let exit = self.exits.get(&predecessor).ok_or_else(|| {
+                    "a loop back edge needs a φ node at the loop head, outside the v1 \
+                     emitter (the subset grows by explicit sub-orders)"
+                        .to_owned()
+                })?;
+                self.current = exit.clone();
+                Ok(())
+            }
+            _ => {
+                let mut maps: Vec<&BTreeMap<mir::Local, u32>> = Vec::with_capacity(list.len());
+                for predecessor in list {
+                    let Some(exit) = self.exits.get(predecessor) else {
+                        return Err(
+                            "a loop back edge needs a φ node at the join, outside the v1 \
+                             emitter (the subset grows by explicit sub-orders)"
+                                .to_owned(),
+                        );
+                    };
+                    maps.push(exit);
+                }
+                let first = maps[0];
+                if maps[1..].iter().any(|other| first != *other) {
+                    return Err(
+                        "a value join with divergent predecessors needs a φ node, outside \
+                         the v1 emitter (the subset grows by explicit sub-orders)"
+                            .to_owned(),
+                    );
+                }
+                self.current = first.clone();
+                Ok(())
+            }
+        }
+    }
+
+    /// Emit one MIR block: its statements, then its terminator.
+    fn emit_block(&mut self, block: mir::BasicBlock) -> Result<Step, String> {
+        let data = &self.body[block];
+        for statement in &data.statements {
+            self.emit_statement(statement)?;
+        }
+        self.emit_terminator(&data.terminator.kind)
+    }
+
+    /// Emit one MIR statement (§2.4.3's input subset; the bookkeeping
+    /// kinds are no-ops, everything else outside the subset errors).
+    fn emit_statement(&mut self, statement: &mir::Statement<'tcx>) -> Result<(), String> {
+        use rustc_middle::mir::StatementKind;
+        match &statement.kind {
+            StatementKind::Assign(assign) => {
+                let (place, rvalue) = (&assign.0, &assign.1);
+                let handle = self.emit_rvalue(rvalue)?;
+                self.define(place, handle)?;
+            }
+            StatementKind::StorageLive(_)
+            | StatementKind::StorageDead(_)
+            | StatementKind::Nop
+            | StatementKind::FakeRead(_)
+            | StatementKind::PlaceMention(_)
+            | StatementKind::AscribeUserType(_, _)
+            | StatementKind::Coverage(_)
+            | StatementKind::ConstEvalCounter
+            | StatementKind::BackwardIncompatibleDropHint { .. } => {}
+            StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
+                mir::NonDivergingIntrinsic::Assume(_) => {}
+                mir::NonDivergingIntrinsic::CopyNonOverlapping(_) => {
+                    return Err(
+                        "`copy_nonoverlapping` intrinsics are outside the D-04 v1 subset"
+                            .to_owned(),
+                    );
+                }
+            },
+            StatementKind::SetDiscriminant { .. } => {
+                return Err("enum discriminant writes are outside the D-04 v1 subset".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Mint the fresh handle a MIR assignment defines. Only bare locals
+    /// are assignable in the v1 subset; projections record a fallback
+    /// reason (the core has no address arithmetic for fields or indices).
+    fn define(&mut self, place: &mir::Place<'_>, handle: u32) -> Result<(), String> {
+        if !place.projection.is_empty() {
+            return Err(
+                "a projected assignment destination is outside the D-04 v1 subset: the core \
+                 encodes bare locals and one indirection"
+                    .to_owned(),
+            );
+        }
+        self.current.insert(place.local, handle);
+        Ok(())
+    }
+
+    /// Emit one rvalue, returning the handle that holds its value.
+    fn emit_rvalue(&mut self, rvalue: &mir::Rvalue<'tcx>) -> Result<u32, String> {
+        use rustc_middle::mir::{BinOp, Rvalue};
+        match rvalue {
+            Rvalue::Use(operand, _retag) => self.emit_operand(operand),
+            Rvalue::BinaryOp(BinOp::Add, pair) => self.emit_binary(pair, Op::Add),
+            Rvalue::BinaryOp(BinOp::Sub, pair) => self.emit_binary(pair, Op::Sub),
+            Rvalue::BinaryOp(BinOp::Mul, pair) => self.emit_binary(pair, Op::Mul),
+            Rvalue::BinaryOp(BinOp::Lt, pair) => self.emit_binary(pair, Op::CmpLt),
+            Rvalue::BinaryOp(op, _) => Err(format!(
+                "the binary op `{op:?}` is outside the D-04 v1 subset: the core encodes \
+                 Add/Sub/Mul/Lt (overflow-checked arithmetic grows by explicit sub-orders)"
+            )),
+            Rvalue::UnaryOp(op, _) => Err(format!(
+                "the unary op `{op:?}` is outside the D-04 v1 subset"
+            )),
+            Rvalue::Cast(_, _, _) => Err(
+                "casts are outside the D-04 v1 subset: the core encodes no width changes"
+                    .to_owned(),
+            ),
+            other => Err(format!(
+                "the rvalue `{other:?}` is outside the D-04 v1 subset"
+            )),
+        }
+    }
+
+    /// Emit a two-operand arithmetic op; both operands must be word
+    /// values (the core's ops are 64-bit).
+    fn emit_binary(
+        &mut self,
+        pair: &(mir::Operand<'tcx>, mir::Operand<'tcx>),
+        op: Op,
+    ) -> Result<u32, String> {
+        let left = self.emit_operand(&pair.0)?;
+        let right = self.emit_operand(&pair.1)?;
+        let inst = match op {
+            Op::Add => Inst::add(self.at, left, right),
+            Op::Sub => Inst::sub(self.at, left, right),
+            Op::Mul => Inst::mul(self.at, left, right),
+            Op::CmpLt => Inst::cmp_lt(self.at, left, right),
+            _ => return Err("the op is not a Forge binary op".to_owned()),
+        };
+        Ok(self.out.push(inst))
+    }
+
+    /// Emit one operand: a bare local reads its current handle; one
+    /// `Deref` projection is the core's [`Op::Load`] when the pointee is
+    /// a word; a scalar constant materializes as a [`Op::Const`] word.
+    fn emit_operand(&mut self, operand: &mir::Operand<'tcx>) -> Result<u32, String> {
+        use rustc_middle::mir::{Operand, ProjectionElem};
+        match operand {
+            Operand::Copy(place) | Operand::Move(place) => {
+                if place.projection.is_empty() {
+                    return self.read(place.local);
+                }
+                if place.projection.len() == 1
+                    && matches!(place.projection[0], ProjectionElem::Deref)
+                {
+                    let pointer = self.read(place.local)?;
+                    let ty = place.ty(self.body, self.tcx).ty;
+                    if !is_word_ty(ty) {
+                        return Err(format!(
+                            "a load of type `{ty}` is outside the D-04 v1 subset: the core \
+                             encodes one 64-bit LDR"
+                        ));
+                    }
+                    return Ok(self.out.push(Inst::load(self.at, pointer)));
+                }
+                Err(format!(
+                    "the place `{place:?}` is outside the D-04 v1 subset: the core encodes \
+                     bare locals and one indirection"
+                ))
+            }
+            Operand::Constant(constant) => self.emit_const(&constant.const_),
+            Operand::RuntimeChecks(_) => {
+                Err("runtime-check operands are outside the D-04 v1 subset".to_owned())
+            }
+        }
+    }
+
+    /// Materialize a scalar constant by value (§2.4.2 "consts-by-value"):
+    /// the type's width extends the bits into the Forge word. A
+    /// zero-sized value (unit, `FnDef` callee) carries no bits and
+    /// materializes as the zero word.
+    fn emit_const(&mut self, constant: &mir::Const<'tcx>) -> Result<u32, String> {
+        let mir::Const::Val(value, ty) = constant else {
+            return Err(
+                "the constant is not an evaluated value; the v1 emitter accepts evaluated \
+                 scalar constants only"
+                    .to_owned(),
+            );
+        };
+        let word = match value {
+            mir::ConstValue::ZeroSized => 0,
+            mir::ConstValue::Scalar(mir::interpret::Scalar::Int(int)) => {
+                let bits = int.to_bits_unchecked();
+                scalar_word(*ty, bits)?
+            }
+            other => {
+                return Err(format!(
+                    "the constant value `{other:?}` is not a scalar; the v1 emitter accepts \
+                     scalar constants only"
+                ));
+            }
+        };
+        Ok(self.out.push(Inst::const_(self.at, word)))
+    }
+
+    /// The handle a local currently holds.
+    fn read(&self, local: mir::Local) -> Result<u32, String> {
+        self.current.get(&local).copied().ok_or_else(|| {
+            format!(
+                "a read of local {local:?} before any assignment; the v1 emitter accepts \
+                 bodies whose locals are assigned before use"
+            )
+        })
+    }
+
+    /// Emit one terminator (§2.4.3: `Return`, one-arm `SwitchInt`,
+    /// non-diverging `Call`, bounds-check `Assert`; everything else
+    /// outside the subset errors).
+    fn emit_terminator(&mut self, kind: &mir::TerminatorKind<'tcx>) -> Result<Step, String> {
+        use rustc_middle::mir::TerminatorKind;
+        match kind {
+            TerminatorKind::Return => {
+                let handle = self.read(mir::RETURN_PLACE)?;
+                self.out.push(Inst::ret(self.at, handle));
+                Ok(Step::End)
+            }
+            TerminatorKind::Goto { target, .. } => Ok(Step::Continue(*target)),
+            TerminatorKind::SwitchInt { discr, targets } => self.emit_switch(discr, targets),
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target,
+                unwind,
+                ..
+            } => self.emit_call(func, args, destination, *target, *unwind),
+            TerminatorKind::Assert {
+                expected,
+                msg,
+                target,
+                ..
+            } => {
+                let mir::AssertKind::BoundsCheck { len, index } = &**msg else {
+                    return Err(format!(
+                        "the assert `{msg:?}` is outside the D-04 v1 subset (only bounds \
+                         checks encode, as the core's Check guard)"
+                    ));
+                };
+                if *expected {
+                    return Err(
+                        "an assert whose success continues is the only bounds shape the v1 \
+                         emitter encodes"
+                            .to_owned(),
+                    );
+                }
+                let value = self.emit_operand(index)?;
+                let limit = self.emit_operand(len)?;
+                self.out.push(Inst::check(self.at, value, limit));
+                Ok(Step::Continue(*target))
+            }
+            TerminatorKind::Drop { place, target, .. } => {
+                let ty = place.ty(self.body, self.tcx).ty;
+                if ty.needs_drop(self.tcx, self.typing) {
+                    return Err(format!(
+                        "drop glue for `{ty}` is outside the D-04 v1 subset"
+                    ));
+                }
+                Ok(Step::Continue(*target))
+            }
+            TerminatorKind::Unreachable => {
+                // A trap: the core's Check guard with an impossible
+                // comparison (1 < 0 is never true, so the BRK/UD2 fires).
+                // The self-branch after the trap satisfies the SSA
+                // verifier's terminator rule; the trap is unconditional,
+                // so the branch never executes.
+                let one = self.out.push(Inst::const_(self.at, 1));
+                let zero = self.out.push(Inst::const_(self.at, 0));
+                self.out.push(Inst::check(self.at, one, zero));
+                self.out.push(Inst::br(self.at, self.at));
+                Ok(Step::End)
+            }
+            TerminatorKind::UnwindResume | TerminatorKind::UnwindTerminate(_) => Err(
+                "cleanup unwind edges are outside the D-04 v1 subset (§2.5.6 registers the \
+                 unwind tables the image needs)"
+                    .to_owned(),
+            ),
+            TerminatorKind::InlineAsm { .. } => {
+                Err("inline asm is outside the D-04 v1 subset".to_owned())
+            }
+            TerminatorKind::TailCall { .. } => {
+                Err("tail calls are outside the D-04 v1 subset".to_owned())
+            }
+            other => Err(format!(
+                "the terminator `{other:?}` is outside the D-04 v1 subset"
+            )),
+        }
+    }
+
+    /// Emit a one-arm `SwitchInt`: the zero-target branch is the core's
+    /// [`Op::Bz`], and the otherwise branch must be this block's physical
+    /// fallthrough (checked by [`Self::emit_all`]).
+    fn emit_switch(
+        &mut self,
+        discr: &mir::Operand<'tcx>,
+        targets: &mir::SwitchTargets,
+    ) -> Result<Step, String> {
+        let arms = targets.iter().count();
+        if arms != 1 {
+            return Err(format!(
+                "a {arms}-arm switch is outside the D-04 v1 subset: the core encodes one \
+                 zero-branch (the subset grows by explicit sub-orders)"
+            ));
+        }
+        let (value, target) = targets
+            .iter()
+            .next()
+            .expect("the arm count was just checked");
+        if value != 0 {
+            return Err(format!(
+                "a switch on value {value} is outside the D-04 v1 subset: the core \
+                 branches on zero"
+            ));
+        }
+        let condition = self.emit_operand(discr)?;
+        let target_block = *self
+            .forge_of
+            .get(&target)
+            .ok_or_else(|| "the layout missed a branch target".to_owned())?;
+        self.out.push(Inst::bz(self.at, condition, target_block));
+        Ok(Step::End)
+    }
+
+    /// Emit a direct call (§2.4.3 "calls (direct + GOT-indirect)"): the
+    /// callee must be a `FnDef` constant, its arguments zero-to-two word
+    /// values, its destination a bare local, and its unwind plan must not
+    /// carry a cleanup edge (§2.5.6 registers unwind tables with the
+    /// image, W16/W21). The call reserves the §2.5.3 GOT-trampoline span
+    /// and carries the callee-symbol relocation.
+    fn emit_call(
+        &mut self,
+        func: &mir::Operand<'tcx>,
+        args: &[rustc_span::Spanned<mir::Operand<'tcx>>],
+        destination: &mir::Place<'tcx>,
+        target: Option<mir::BasicBlock>,
+        unwind: mir::UnwindAction,
+    ) -> Result<Step, String> {
+        use rustc_middle::mir::UnwindAction;
+        if args.len() > MAX_ARGS {
+            return Err(format!(
+                "a call passing {} arguments, the mini-ABI passes two call-argument \
+                 registers",
+                args.len()
+            ));
+        }
+        match unwind {
+            UnwindAction::Continue | UnwindAction::Unreachable | UnwindAction::Terminate(_) => {}
+            UnwindAction::Cleanup(_) => {
+                return Err(
+                    "a call with a cleanup unwind edge is outside the D-04 v1 subset".to_owned(),
+                );
+            }
+        }
+        let mir::Operand::Constant(constant) = func else {
+            return Err(
+                "an indirect call is outside the D-04 v1 subset: the core encodes direct \
+                 GOT-indirect calls to named callees"
+                    .to_owned(),
+            );
+        };
+        let ty = constant.const_.ty();
+        let rustc_middle::ty::TyKind::FnDef(def, _) = ty.kind() else {
+            return Err(format!(
+                "the callee type `{ty}` is not a direct function definition"
+            ));
+        };
+        let symbol = symbol_of(self.tcx, *def);
+        let mut handles = Vec::with_capacity(args.len().max(MAX_ARGS));
+        for arg in args {
+            handles.push(self.emit_operand(&arg.node)?);
+        }
+        // The core's call op always reads two operand slots; an
+        // under-argued call names a zero word in the spare slots (the
+        // mini-ABI's callee reads only what its signature carries).
+        while handles.len() < MAX_ARGS {
+            handles.push(self.out.push(Inst::const_(self.at, 0)));
+        }
+        let returned = self
+            .out
+            .push(Inst::call(self.at, symbol, handles[0], handles[1]));
+        self.define(destination, returned)?;
+        let Some(successor) = target else {
+            return Err("a diverging call is outside the D-04 v1 subset".to_owned());
+        };
+        Ok(Step::Continue(successor))
+    }
+}
+
+/// The Forge word one scalar constant's bits extend into, per its type:
+/// signed types sign-extend their width's bits, unsigned ones
+/// zero-extend, and the 128-bit widths are outside the v1 subset (the
+/// core's word is 64-bit). The extension reads the scalar's little-endian
+/// bytes at the type's width — no truncating casts, the bits land in the
+/// word exactly as the type stores them.
+fn scalar_word(ty: rustc_middle::ty::Ty<'_>, bits: u128) -> Result<u64, String> {
+    use rustc_middle::ty::TyKind;
+    /// The width's little-endian bytes of `bits`, sign- or zero-extended
+    /// into the 64-bit Forge word.
+    fn extend(bytes: &[u8], signed: bool) -> u64 {
+        let mut word = [0_u8; 8];
+        word[..bytes.len()].copy_from_slice(bytes);
+        if signed && bytes[bytes.len() - 1] & 0x80 != 0 {
+            for slot in word.iter_mut().skip(bytes.len()) {
+                *slot = 0xFF;
+            }
+        }
+        u64::from_le_bytes(word)
+    }
+    /// The low `width` bytes of the scalar's representation.
+    fn low_bytes(bits: u128, width: usize) -> Vec<u8> {
+        bits.to_le_bytes()[..width].to_vec()
+    }
+    match ty.kind() {
+        TyKind::Int(kind) => match kind {
+            rustc_middle::ty::IntTy::Isize | rustc_middle::ty::IntTy::I64 => {
+                Ok(extend(&low_bytes(bits, 8), true))
+            }
+            rustc_middle::ty::IntTy::I8 => Ok(extend(&low_bytes(bits, 1), true)),
+            rustc_middle::ty::IntTy::I16 => Ok(extend(&low_bytes(bits, 2), true)),
+            rustc_middle::ty::IntTy::I32 => Ok(extend(&low_bytes(bits, 4), true)),
+            rustc_middle::ty::IntTy::I128 => {
+                Err("i128 constants are outside the D-04 v1 subset".to_owned())
+            }
+        },
+        TyKind::Uint(kind) => match kind {
+            rustc_middle::ty::UintTy::Usize | rustc_middle::ty::UintTy::U64 => {
+                Ok(extend(&low_bytes(bits, 8), false))
+            }
+            rustc_middle::ty::UintTy::U8 => Ok(extend(&low_bytes(bits, 1), false)),
+            rustc_middle::ty::UintTy::U16 => Ok(extend(&low_bytes(bits, 2), false)),
+            rustc_middle::ty::UintTy::U32 => Ok(extend(&low_bytes(bits, 4), false)),
+            rustc_middle::ty::UintTy::U128 => {
+                Err("u128 constants are outside the D-04 v1 subset".to_owned())
+            }
+        },
+        TyKind::Bool => Ok(u64::from(bits.to_le_bytes()[0] != 0)),
+        TyKind::Char => Ok(extend(&low_bytes(bits, 4), false)),
+        other => Err(format!(
+            "a constant of type-kind `{other:?}` is outside the D-04 v1 subset"
+        )),
+    }
+}
+
+/// Whether `ty` is a 64-bit-class word: a pointer-sized integer, bool,
+/// char, or a thin pointer to such a word. These arrive in one register
+/// word and load/store as the core's 64-bit encodings.
+fn is_word_ty(ty: rustc_middle::ty::Ty<'_>) -> bool {
+    use rustc_middle::ty::TyKind;
+    match ty.kind() {
+        TyKind::Int(kind) => matches!(
+            kind,
+            rustc_middle::ty::IntTy::Isize | rustc_middle::ty::IntTy::I64
+        ),
+        TyKind::Uint(kind) => matches!(
+            kind,
+            rustc_middle::ty::UintTy::Usize | rustc_middle::ty::UintTy::U64
+        ),
+        TyKind::Bool | TyKind::Char => true,
+        TyKind::Ref(_, pointee, _) | TyKind::RawPtr(pointee, _) => is_word_ty(*pointee),
+        _ => false,
+    }
+}
+
+/// Every successor a terminator can hand control to (the predecessor
+/// table's edge source).
+fn successors(kind: &mir::TerminatorKind<'_>) -> Vec<mir::BasicBlock> {
+    use rustc_middle::mir::TerminatorKind;
+    match kind {
+        TerminatorKind::SwitchInt { targets, .. } => {
+            let mut list: Vec<_> = targets.iter().map(|(_, target)| target).collect();
+            list.push(targets.otherwise());
+            list
+        }
+        TerminatorKind::Call { target, .. } => target.iter().copied().collect(),
+        TerminatorKind::Goto { target, .. }
+        | TerminatorKind::Assert { target, .. }
+        | TerminatorKind::Drop { target, .. } => vec![*target],
+        _ => Vec::new(),
+    }
+}
