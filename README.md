@@ -48,8 +48,14 @@ processes and Chase-Lev deques, `kqueue`).
   FileLoader VFS, the `rustc_metadata::MetadataLoader` bridge (live through
   the plugin since W08: each unit's `.rmeta` is committed into the shared
   arena and served to dependent sessions at one memcpy, with the served
-  keys recorded under the `deps` group), and the RAM-resident incremental
-  store. Nightly + `rustc-dev` (pinned in `rust-toolchain.toml`).
+  keys recorded under the `deps` group), and the incremental store
+  enabled by default since W09 — one per-root store beside the outputs,
+  subdivided per config kind, so a warm session re-opens the loaded
+  dep-graph and answers green (measured constraint: a store on a
+  different filesystem than the outputs defeats rustc's work-product
+  reuse, which is why D-07's tmpfs preference is the W09 completion
+  notes' reported plan drift). Nightly + `rustc-dev` (pinned in
+  `rust-toolchain.toml`).
 - `crates/smelt/` — the CLI + coordinator (§2.1): `smelt du [dir]` (row M1)
   and `smelt build` / `smelt why [crate]` (row M2 slice 1) over the
   `smelt-cas` accounting cores; the pending commands name their roadmap row.
@@ -92,6 +98,7 @@ cargo run -p xtask -- bounds --check          # run the cas benches, record perf
 cargo run -p xtask --example corpus_demo      # the corpus generator demo
 
 cargo run -p smelt-driver --example metadata_bridge_demo  # the W08 live bridge demo
+cargo run -p smelt-driver --example incremental_demo      # the W09 warm dep-graph demo
 cargo run -p smelt-codegen --example identity_demo        # the W10b identity record demo
 ```
 
