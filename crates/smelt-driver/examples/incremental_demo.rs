@@ -131,6 +131,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         workers: 1, // one resident worker: every session rides the same loop (INV-08)
         driver: Some(target_dir().join("smelt-driver")),
         plugin: None, // located beside the driver binary when built
+        flags: Vec::new(),
     };
 
     println!("cold build {}", dir.display());
