@@ -34,14 +34,14 @@ use std::path::PathBuf;
 use rustc_driver_impl::catch_fatal_errors;
 use smelt_cas::{FileStore, Store};
 
-/// The QoS class the pool's spawn env pins this worker to (§2.3.6): the
+/// The `QoS` class the pool's spawn env pins this worker to (§2.3.6): the
 /// E-class slots run codegen, link, and IO, and their processes announce
 /// themselves with `SMELT_DRIVER_QOS=utility` so the worker loop drops its
 /// own priority before the first session. The P-class slots (FE) spawn
 /// without the variable and keep the default priority.
 const QOS_ENV: &str = "SMELT_DRIVER_QOS";
 
-/// Apply the announced QoS class to this process (§2.3.6: "QoS: macOS
+/// Apply the announced `QoS` class to this process (§2.3.6: "`QoS`: macOS
 /// `pthread_set_qos_class_self_np(USER_INTERACTIVE)` FE / `UTILITY` CG;
 /// Linux `nice`/`SCHED_BATCH`"). A failure is honest and silent-never: the
 /// class is an optimization, not a correctness edge, so an OS that refuses
@@ -64,16 +64,14 @@ fn apply_qos() {
                 eprintln!("smelt-driver worker: nice(10) refused; running at default priority");
             }
             let param = libc::sched_param { sched_priority: 0 };
-            if libc::sched_setscheduler(0, libc::SCHED_BATCH, &param) != 0 {
-                eprintln!(
-                    "smelt-driver worker: SCHED_BATCH refused; running at default priority"
-                );
+            if libc::sched_setscheduler(0, libc::SCHED_BATCH, &raw const param) != 0 {
+                eprintln!("smelt-driver worker: SCHED_BATCH refused; running at default priority");
             }
         }
     }
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: `pthread_set_qos_class_self_np` sets this thread's QoS;
+        // SAFETY: `pthread_set_qos_class_self_np` sets this thread's `QoS`;
         // the out-parameter receives the prior class, and no invariants
         // are involved.
         unsafe {
@@ -89,7 +87,9 @@ fn apply_qos() {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        eprintln!("smelt-driver worker: no QOS mapping for this platform; running at default priority");
+        eprintln!(
+            "smelt-driver worker: no QOS mapping for this platform; running at default priority"
+        );
     }
 }
 
