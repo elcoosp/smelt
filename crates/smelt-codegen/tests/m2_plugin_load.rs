@@ -109,6 +109,7 @@ fn build(root: &Path, driver: &Path, plugin: Option<&Path>) -> smelt_driver::Bui
         driver: Some(driver.to_path_buf()),
         plugin: plugin.map(Path::to_path_buf),
         flags: Vec::new(),
+        profile: smelt_cas::Profile::Dev,
     })
     .expect("the build succeeds")
 }
@@ -201,6 +202,7 @@ fn an_unrecorded_failure_is_never_honored() {
         driver: Some(driver),
         plugin: Some(not_a_plugin),
         flags: Vec::new(),
+        profile: smelt_cas::Profile::Dev,
     });
     let error = outcome.expect_err("an unrecorded plugin failure must fail the build");
     assert!(
