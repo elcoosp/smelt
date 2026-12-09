@@ -26,9 +26,17 @@ use smelt::du::DuReport;
 use smelt::gc;
 use smelt::release;
 use smelt::run;
+use smelt::test;
 use smelt::why;
 
 fn main() {
+    // The §1.4 fork-server mode (`smelt fork-server`): the resident
+    // server process the `test` command's pool spawns — the `smelt-driver
+    // worker` sibling. It is machinery, not one of §2.1's seven commands,
+    // so it dispatches on raw argv before the parser sees it.
+    if std::env::args().nth(1).as_deref() == Some("fork-server") {
+        std::process::exit(smelt::fork_server::serve_process());
+    }
     let argv: Vec<OsString> = std::env::args_os().collect();
     std::process::exit(dispatch(&argv));
 }
@@ -114,6 +122,22 @@ fn dispatch(argv: &[OsString]) -> i32 {
                 1
             }
         },
+        Command::Test => match test::run() {
+            Ok(report) => {
+                print!("{report}");
+                0
+            }
+            // The same exit contract: a store whose bytes cannot be
+            // served honestly is exit 3, any other failure is exit 1.
+            Err(error) if error.is_corruption() => {
+                eprintln!("error: {error}");
+                3
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                1
+            }
+        },
         pending => {
             let row = pending.roadmap_row().unwrap_or("a later roadmap row");
             eprintln!(
@@ -163,7 +187,7 @@ fn help() -> String {
     );
     let _ = writeln!(
         text,
-        "  test         select and run tests from CodeId postings (row M5)"
+        "  test         select and run tests from CodeId postings through the fork-server (real, M5 — §5 W27)"
     );
     let _ = writeln!(text, "  watch        watcher + speculate-on-save (row M6)");
     text
