@@ -78,11 +78,24 @@
 //! driven on every host by `crates/smelt-cas/tests/m3_macos_plan.rs`
 //! (§3.7); the lane fixture hot-patches a running fixture's function with
 //! no stall and signs a written dev image.
+//!
+//! W22 opens the release artifact's execution edge (`tests/` ride the
+//! `smelt` crate's W22 acceptance): [`link_release`] turns the §2.5.6
+//! release image the cold export wrote — the compact-layout artifact the
+//! `smelt build --release` lifecycle leaves behind — back into executing
+//! code. The artifact's bytes are the only code source: the body is
+//! parsed record by record, vouched for by the compile key each header
+//! carries (INV-01), and linked in the deterministic callee-first order
+//! the artifact's own call graph induces (Kahn's algorithm over the
+//! code-control relocation targets, ties by compile key — INV-03), every
+//! link ending in the §2.5.4 release store.
 
 pub mod link;
+pub mod release;
 pub mod reload;
 pub mod unwind;
 
 pub use link::{CrateLink, IngotBinding, LinkError, dev_image, dev_image_for, link_crate_ingots};
+pub use release::{ReleaseLink, link_release};
 pub use reload::{CrateReload, LinkedKeys, reload_crate_ingots};
 pub use smelt_cas::Isa;
