@@ -1,0 +1,843 @@
+//! The `smelt test` command: §1.4's test lifecycle, steps 2–4 (§5 W27).
+//!
+//! > "TEST SELECTION: rerun only tests whose entered-code-identity set
+//! >  intersects the changed set (blaze-style postings: code→tests reverse
+//! >  index). … selected tests: build test image (same peregrine path as
+//! >  run), execute via a fork-server (one process per test), parallel,
+//! >  with timeouts + retries. … write test-result records keyed by (test
+//! >  base key, entered `CodeId`s, outside-reads). Deterministic: same
+//! >  inputs → same stored verdict."
+//!
+//! The decision layer is the cas selection + executor cores
+//! ([`smelt_cas::select`], [`smelt_cas::drive_exec`]); this module is the
+//! command's real edge around them, per the plan's placement rule (§0:
+//! existing cas cores wrapped with the real I/O edge):
+//!
+//! * **build** — the same §1.4 build lifecycle the `run` command drives
+//!   (the real worker pool, the real plugin attempt: the lib sessions'
+//!   selection records land in the records store through W26's writer);
+//! * **changed set** — the lib records diff against the run's own
+//!   baseline records (written back at the end of every run under the
+//!   run's own domain label), so `smelt test` needs no prior test run in
+//!   the same session and a first run selects the whole suite;
+//! * **postings** — one real `rustc --test` harness session per crate
+//!   with the plugin loaded (the W26 acceptance's argv shape and handle
+//!   env): the `#[test]` markers' entered sets, cross-crate callees
+//!   resolved from the dependency's own record. The sessions exit nonzero
+//!   by design — the plugin's fallback abort *is* the recorded §2.4.5
+//!   verdict;
+//! * **the binaries** — the §2.4.5 stock re-invocation: one real
+//!   `rustc --test` session per crate *without* the plugin produces the
+//!   harness binary the fork-server's children exec (the stock artifact
+//!   of record rule);
+//! * **execution** — the fork-server ([`crate::fork_server`]): resident
+//!   server processes, one forked child per attempt, one attempt in
+//!   flight per server (`width` servers = parallel attempts), the
+//!   deadline kill, and the retry budget feeding
+//!   [`smelt_cas::drive_exec`];
+//! * **records** — the step-4 records land in the store under
+//!   [`Tag::TestResult`]; unchanged tests (and the run's report) read the
+//!   stored verdict back. The command never serves a verdict it has no
+//!   record for: a test whose result key is unanswered runs even when the
+//!   postings did not select it.
+//!
+//! The run's honest boundary: the stock harness child's own file reads
+//! are not instrumented at this slice, so the outside-reads set a spec
+//! carries is empty — the key still folds it (the planted control below
+//! proves the fold has teeth, and a later slice's instrumented reads
+//! plug into the same [`TestSpec`] without a key-format change).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use smelt_cas::{
+    Attempt, CodeId, ExecViolation, FileStore, Graph, Lockfile, Manifest, Outcome, Postings,
+    Record, SelectionRecord, Store, Tag, TargetKind, TestSpec, Verdict, drive_exec, result_key,
+    select, selection_key, test_key,
+};
+use smelt_driver::{BuildReport, DriverError};
+
+use crate::fork_server::{AttemptRequest, ForkServerPool};
+use crate::gc::LeaseGuard;
+
+/// The domain label the run's own baseline records live under: the lib
+/// selection records' diff partner for the next run's changed set. The
+/// plugin's live records (the same store, the crate-discriminated
+/// [`selection_key`]) are this run's *current* side — the baseline is the
+/// test command's own copy of what the previous run saw.
+pub const BASELINE_LABEL: &str = "smelt test baseline 1";
+
+/// The retry budget per test (§1.4 step 3: "timeouts + retries"): each
+/// hung attempt consumes one unit; a `Pass` or `Fail` decides
+/// immediately — the executor core's own semantics.
+pub const DEFAULT_ATTEMPT_BUDGET: u32 = 2;
+
+/// The per-attempt deadline a forked child may run before the server
+/// kills it (the fork-server's real `kill(SIGKILL)` edge).
+pub const DEFAULT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The run's knobs: the fork-server's deadline and retry budget, and how
+/// many resident servers (hence parallel attempts) the pool spawns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TestOptions {
+    /// One forked child's deadline before the server kills it.
+    pub attempt_timeout: Duration,
+    /// Hung attempts a test may spend before its verdict is
+    /// [`Verdict::Timeout`].
+    pub attempt_budget: u32,
+    /// Resident fork-server processes; this many tests run in parallel.
+    pub servers: usize,
+}
+
+impl Default for TestOptions {
+    fn default() -> Self {
+        Self {
+            attempt_timeout: DEFAULT_ATTEMPT_TIMEOUT,
+            attempt_budget: DEFAULT_ATTEMPT_BUDGET,
+            servers: std::thread::available_parallelism().map_or(2, std::num::NonZero::get),
+        }
+    }
+}
+
+/// The command's failure surface. Usage mistakes never reach here — the
+/// parser refuses them first (§2.1's exit contract: 1 for command
+/// failure, 3 for store corruption detected).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TestError {
+    /// A filesystem path the command owns failed.
+    Io(String),
+    /// The build lifecycle (ingest, worker, or storage) failed.
+    Driver(String),
+    /// The records store refused an operation that is not corruption.
+    Store(String),
+    /// The store's bytes are torn or inconsistent: reported, never served
+    /// (§3.6 invariant 5). The CLI maps this to exit 3.
+    Corruption(String),
+    /// The executor oracle caught the run violating its own contract
+    /// (process reuse, verdict drift, an unrecorded test) — the run's
+    /// answer is refused.
+    Exec(String),
+}
+
+impl TestError {
+    /// Whether the failure is store corruption: the §2.1 contract's exit-3
+    /// class ("store corruption detected (never serve wrong bytes, INV-05)").
+    #[must_use]
+    pub fn is_corruption(&self) -> bool {
+        matches!(self, Self::Corruption(_))
+    }
+}
+
+impl fmt::Display for TestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(message) => write!(formatter, "{message}"),
+            Self::Driver(message) => write!(formatter, "the build lifecycle failed: {message}"),
+            Self::Store(message) => write!(formatter, "the records store failed: {message}"),
+            Self::Corruption(message) => {
+                write!(formatter, "store corruption detected: {message}")
+            }
+            Self::Exec(message) => {
+                write!(
+                    formatter,
+                    "the executor oracle caught a violation: {message}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for TestError {}
+
+impl From<smelt_cas::Error> for TestError {
+    fn from(error: smelt_cas::Error) -> Self {
+        match error {
+            // INV-05's class: torn or inconsistent bytes are corruption.
+            smelt_cas::Error::Torn
+            | smelt_cas::Error::Integrity
+            | smelt_cas::Error::BadCrc
+            | smelt_cas::Error::BadMagic
+            | smelt_cas::Error::WrongBytes
+            | smelt_cas::Error::Truncated => Self::Corruption(error.to_string()),
+            other => Self::Store(other.to_string()),
+        }
+    }
+}
+
+impl From<DriverError> for TestError {
+    fn from(error: DriverError) -> Self {
+        Self::Driver(error.to_string())
+    }
+}
+
+impl From<crate::run::RunError> for TestError {
+    fn from(error: crate::run::RunError) -> Self {
+        match error {
+            // The shared build lifecycle's step names carry over.
+            crate::run::RunError::Io(message) => Self::Io(message),
+            crate::run::RunError::Schedule(message) => Self::Driver(message),
+            other => Self::Driver(other.to_string()),
+        }
+    }
+}
+
+fn io_failure(what: &str, error: &std::io::Error) -> TestError {
+    TestError::Io(format!("{what}: {error}"))
+}
+
+/// One runnable test: the crate whose harness binary serves it, the
+/// test's report spelling, and the entered-code set its harness session
+/// recorded.
+struct Runnable {
+    crate_name: String,
+    test_name: String,
+    spec: TestSpec,
+}
+
+/// The §5 W27 control's planted mutation: the same spec with the
+/// outside-reads dropped from its step-4 key tuple. Fed through
+/// [`drive_exec`], two generations that differ only in outside reads
+/// collapse onto one result key, and a verdict that flips under it is the
+/// stale-verdict exposure the plan's control names — the executor oracle
+/// must catch it ([`ExecViolation::VerdictDrift`]).
+#[must_use]
+pub fn planted_skip_outside_reads(spec: &TestSpec) -> TestSpec {
+    TestSpec {
+        test: spec.test,
+        entered: spec.entered.clone(),
+        outside: Vec::new(),
+    }
+}
+
+/// Run `smelt test` over the working directory and render its report.
+///
+/// # Errors
+///
+/// Returns the failing lifecycle step's [`TestError`].
+pub fn run() -> Result<String, TestError> {
+    let root = std::env::current_dir()
+        .map_err(|error| io_failure("the working directory is unreadable", &error))?;
+    run_at(&root)
+}
+
+/// Run `smelt test` over an explicit root (the tests' entry, and the
+/// example's). Same lifecycle, same report.
+///
+/// # Errors
+///
+/// Returns the failing lifecycle step's [`TestError`].
+pub fn run_at(root: &Path) -> Result<String, TestError> {
+    run_at_with(root, &TestOptions::default())
+}
+
+/// Run `smelt test` with explicit fork-server options (the acceptance's
+/// short-deadline entry).
+///
+/// # Errors
+///
+/// Returns the failing lifecycle step's [`TestError`].
+pub fn run_at_with(root: &Path, options: &TestOptions) -> Result<String, TestError> {
+    // §1.4 step 2's inputs start with the build lifecycle: the lib
+    // sessions' selection records are the changed set's current side.
+    let report = crate::run::drive_build(root)?;
+    let mut store = crate::run::open_records(root)?;
+    let crates = crate::run::crate_order(&report.units);
+
+    let current = current_selections(&store, &crates)?;
+    let changed = changed_identities(&store, &current)?;
+
+    // The harness sessions' entered sets (the postings' source) and the
+    // stock re-invocations' binaries, per the §2.4.5 contract.
+    let harness = harness_selections(root, &crates)?;
+    let binaries = fallback_binaries(root, &crates)?;
+
+    // Fold the postings and answer the §1.4 step-2 selection.
+    let mut postings = Postings::new();
+    for record in harness.values() {
+        for test in record.test_keys() {
+            let entered = record.entered_of(&test).unwrap_or_default();
+            postings.record(test, &entered);
+        }
+    }
+    let selected: std::collections::BTreeSet<smelt_cas::Key> =
+        select(&postings, &changed).into_iter().collect();
+
+    let runnable = runnable_tests(&harness, &binaries)?;
+    let total = runnable.len();
+
+    // The step-4 keys and the prior records: the stored verdicts the run
+    // may serve, and the drift audit's comparison side.
+    let mut prior: Vec<Record> = Vec::new();
+    let mut stored: BTreeMap<smelt_cas::Key, Record> = BTreeMap::new();
+    for test in &runnable {
+        let key = result_key(test.spec.test, &test.spec.entered, &test.spec.outside);
+        if let Some((_, bytes)) = store.get(&key)? {
+            let record = Record::decode(&bytes)?;
+            prior.push(record);
+            stored.insert(key, record);
+        }
+    }
+
+    // The rerun set: the postings' selection, plus every test whose
+    // current result key has no stored verdict — the command never serves
+    // a verdict it has no record for.
+    let mut rerun: Vec<&Runnable> = Vec::new();
+    for test in &runnable {
+        let key = result_key(test.spec.test, &test.spec.entered, &test.spec.outside);
+        if selected.contains(&test.spec.test) || !stored.contains_key(&key) {
+            rerun.push(test);
+        }
+    }
+
+    // §1.4 step 3: the fork-server. Attempts land per test until the
+    // verdict decides or the retry budget is spent.
+    let attempts = execute(root, options, &rerun)?;
+
+    // §1.4 step 4: the executor core decides the verdicts, audits the
+    // isolation and determinism contracts, and writes the records.
+    let specs: Vec<TestSpec> = rerun.iter().map(|test| test.spec.clone()).collect();
+    let exec = drive_exec(&specs, &attempts, options.attempt_budget, &prior);
+    if !exec.violations.is_empty() {
+        let lines: Vec<String> = exec
+            .violations
+            .iter()
+            .copied()
+            .map(violation_line)
+            .collect();
+        return Err(TestError::Exec(lines.join("; ")));
+    }
+
+    // The answer: every new record into the store, the run's baseline
+    // records beside them, one commit — then the answer lease (§2.2.6:
+    // gc's roots are the live leases and the checkout answers; a lease
+    // failure is reported, never silent).
+    let mut roots: Vec<smelt_cas::Key> = Vec::new();
+    for record in &exec.records {
+        record.write(&mut store)?;
+        roots.push(record.key);
+    }
+    for (crate_name, record) in &current {
+        let encoded = record.encode().map_err(|error| {
+            TestError::Store(format!("the baseline record failed to encode: {error}"))
+        })?;
+        let baseline = baseline_key(crate_name);
+        store.insert(baseline, Tag::Selection.pack(false), &encoded)?;
+        roots.push(baseline);
+    }
+    let generation = store.commit()?;
+    store.flush()?;
+    let _lease =
+        LeaseGuard::hold_answer(root).map_err(|error| TestError::Store(error.to_string()))?;
+
+    let context = RenderContext {
+        root,
+        report: &report,
+        changed: changed.len(),
+        total,
+        ran: rerun.len(),
+        runnable: &runnable,
+        fresh: &exec.records,
+        stored: &stored,
+        options,
+        generation,
+    };
+    Ok(render(&context))
+}
+
+/// The baseline key: the run's own copy of a crate's last-seen selection
+/// record, under the run's domain label.
+fn baseline_key(crate_name: &str) -> smelt_cas::Key {
+    smelt_cas::Key::domain(BASELINE_LABEL, &[crate_name.as_bytes()])
+}
+
+/// The crates' current (this build's) lib selection records.
+fn current_selections(
+    store: &FileStore,
+    crates: &[String],
+) -> Result<BTreeMap<String, SelectionRecord>, TestError> {
+    let mut records = BTreeMap::new();
+    for crate_name in crates {
+        if let Some((_, bytes)) = store.get(&selection_key(crate_name))? {
+            let record = SelectionRecord::decode(&bytes)?;
+            records.insert(crate_name.clone(), record);
+        }
+    }
+    Ok(records)
+}
+
+/// The changed code identities: each crate's current record diffed
+/// against the baseline the previous run wrote. A crate with no baseline
+/// (the first run) contributes its whole binding set — the suite runs
+/// once before there is anything to serve from the store.
+fn changed_identities(
+    store: &FileStore,
+    current: &BTreeMap<String, SelectionRecord>,
+) -> Result<Vec<CodeId>, TestError> {
+    let mut changed = Vec::new();
+    for (crate_name, record) in current {
+        let previous = match store.get(&baseline_key(crate_name))? {
+            Some((_, bytes)) => SelectionRecord::decode(&bytes)?,
+            None => SelectionRecord::new(Vec::new(), Vec::new(), Vec::new()),
+        };
+        changed.extend(record.changed(&previous));
+    }
+    changed.sort_unstable();
+    changed.dedup();
+    Ok(changed)
+}
+
+/// One real `rustc --test` harness session per crate, plugin loaded (the
+/// W26 acceptance's argv shape and handle env): the session aborts with
+/// the §2.4.5 fallback diagnostic — expected — and the record it wrote
+/// before the abort is the crate's entered sets. The returned map is the
+/// crates' *harness* records (the lib records the run read beforehand are
+/// already in memory).
+fn harness_selections(
+    root: &Path,
+    crates: &[String],
+) -> Result<BTreeMap<String, SelectionRecord>, TestError> {
+    let plugin = crate::run::plugin_dylib()?;
+    let arena = root.join("target/smelt/arena.cas");
+    let fallbacks = root.join("target/smelt/fallbacks.cas");
+    let out = out_dir(root);
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    for crate_name in crates {
+        let mut args = harness_args(root, crate_name, &out);
+        args.push(format!("-Zcodegen-backend={}", plugin.display()));
+        let status = Command::new(&rustc)
+            .args(&args)
+            .env("SMELT_CAS", &arena)
+            .env("SMELT_FALLBACKS", &fallbacks)
+            .current_dir(root)
+            .status()
+            .map_err(|error| {
+                io_failure(
+                    &format!("the {crate_name} harness session failed to start"),
+                    &error,
+                )
+            })?;
+        if status.success() {
+            return Err(TestError::Driver(format!(
+                "the {crate_name} harness session succeeded where the §2.4.5 \
+                 fallback abort is the recorded verdict: the plugin did not run"
+            )));
+        }
+    }
+    let store = crate::run::open_records(root)?;
+    let mut records = BTreeMap::new();
+    for crate_name in crates {
+        let Some((_, bytes)) = store.get(&selection_key(crate_name))? else {
+            return Err(TestError::Store(format!(
+                "the {crate_name} harness session wrote no selection record: \
+                 the postings have no source"
+            )));
+        };
+        records.insert(crate_name.clone(), SelectionRecord::decode(&bytes)?);
+    }
+    Ok(records)
+}
+
+/// The `rustc --test` argv a crate's sessions compile with — the W26
+/// acceptance's shape: edition, crate name, the out dir, the `-L`
+/// dependency path (transitive resolution), and the crate's direct
+/// dependencies as `--extern` bindings to the workers' rlibs.
+fn harness_args(root: &Path, crate_name: &str, out: &Path) -> Vec<String> {
+    let mut args = vec![
+        "--edition=2021".to_owned(),
+        "--test".to_owned(),
+        "--crate-name".to_owned(),
+        crate_name.to_owned(),
+        "-Cdebuginfo=0".to_owned(),
+        "-Copt-level=0".to_owned(),
+        format!("--out-dir={}", out.display()),
+        format!("-Ldependency={}", out.display()),
+        root.join(crate_name)
+            .join("src/lib.rs")
+            .display()
+            .to_string(),
+    ];
+    for name in direct_dependencies(root, crate_name) {
+        args.push("--extern".to_owned());
+        args.push(format!("{name}={}", rlib_path(root, &name).display()));
+    }
+    args
+}
+
+/// The §2.4.5 stock re-invocation: one real `rustc --test` session per
+/// crate *without* the plugin — the harness binary the fork-server's
+/// children exec. Returns the crate → binary map; a binary a previous
+/// session produced is reused only when it is still there (this run's
+/// session overwrote it).
+fn fallback_binaries(
+    root: &Path,
+    crates: &[String],
+) -> Result<BTreeMap<String, PathBuf>, TestError> {
+    let out = out_dir(root);
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    let mut binaries = BTreeMap::new();
+    for crate_name in crates {
+        let binary = out.join(crate_name);
+        if !binary.is_file() {
+            let status = Command::new(&rustc)
+                .args(harness_args(root, crate_name, &out))
+                .current_dir(root)
+                .status()
+                .map_err(|error| {
+                    io_failure(
+                        &format!("the {crate_name} stock session failed to start"),
+                        &error,
+                    )
+                })?;
+            if !status.success() {
+                return Err(TestError::Driver(format!(
+                    "the {crate_name} stock re-invocation failed: the §2.4.5 \
+                     fallback could not produce the harness binary"
+                )));
+            }
+        }
+        binaries.insert(crate_name.clone(), binary);
+    }
+    Ok(binaries)
+}
+
+/// The runnable tests: every test the harness binaries list (`--list` is
+/// the binary's own authority on its report spellings) whose entered set
+/// the harness record carries. Deterministic order: the harness records'
+/// crate order, then name order.
+fn runnable_tests(
+    harness: &BTreeMap<String, SelectionRecord>,
+    binaries: &BTreeMap<String, PathBuf>,
+) -> Result<Vec<Runnable>, TestError> {
+    let mut runnable = Vec::new();
+    for (crate_name, record) in harness {
+        let Some(binary) = binaries.get(crate_name) else {
+            return Err(TestError::Driver(format!(
+                "the {crate_name} harness binary is missing after the stock \
+                 re-invocation"
+            )));
+        };
+        for name in list_tests(binary)? {
+            let key = test_key(crate_name, &name);
+            let entered = record.entered_of(&key).ok_or_else(|| {
+                TestError::Store(format!(
+                    "the {crate_name} harness record does not know `{name}`: \
+                     the postings and the binary disagree"
+                ))
+            })?;
+            runnable.push(Runnable {
+                crate_name: crate_name.clone(),
+                test_name: name,
+                spec: TestSpec {
+                    test: key,
+                    entered,
+                    outside: Vec::new(),
+                },
+            });
+        }
+    }
+    Ok(runnable)
+}
+
+/// The harness binary's own test inventory: `--list`, one report spelling
+/// per line, each entry suffixed `: test` (the inventory's kind marker —
+/// the summary line does not carry it). A discovery invocation, not an
+/// attempt.
+fn list_tests(binary: &Path) -> Result<Vec<String>, TestError> {
+    let output = Command::new(binary)
+        .arg("--list")
+        .output()
+        .map_err(|error| io_failure(&format!("{} --list failed", binary.display()), &error))?;
+    if !output.status.success() {
+        return Err(TestError::Driver(format!(
+            "{} --list failed: the binary's own inventory is unreadable",
+            binary.display()
+        )));
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| TestError::Io("the test list is not UTF-8".to_owned()))?;
+    let mut names = text
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| line.strip_suffix(": test"))
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    names.sort();
+    Ok(names)
+}
+
+/// Execute the rerun set through the fork-server pool: dispatch one
+/// attempt per undecided test, collect them as they land, and re-dispatch
+/// the hung ones while their retry budget lasts. Returns the executor
+/// core's attempt list — one fresh forked child per attempt.
+fn execute(
+    root: &Path,
+    options: &TestOptions,
+    rerun: &[&Runnable],
+) -> Result<Vec<Attempt>, TestError> {
+    if rerun.is_empty() {
+        return Ok(Vec::new());
+    }
+    let binary = fork_server_binary()?;
+    let pool = ForkServerPool::spawn(&binary, options.servers)
+        .map_err(|error| io_failure("the fork-server pool failed to spawn", &error))?;
+    let mut pool = pool;
+
+    // Per test: the attempts so far, and whether a verdict decided it.
+    let mut observed: Vec<Vec<(u64, Outcome)>> = vec![Vec::new(); rerun.len()];
+    let mut pending: Vec<bool> = vec![true; rerun.len()];
+
+    loop {
+        let mut slots: Vec<Option<usize>> = vec![None; rerun.len()];
+        for (index, test) in rerun.iter().enumerate() {
+            if !pending[index] {
+                continue;
+            }
+            let request = AttemptRequest {
+                binary: out_dir(root).join(&test.crate_name),
+                test: test.test_name.clone(),
+                timeout: options.attempt_timeout,
+            };
+            let slot = pool
+                .dispatch(&request)
+                .map_err(|error| io_failure("the fork-server rejected the attempt", &error))?;
+            slots[index] = Some(slot);
+        }
+        if slots.iter().all(Option::is_none) {
+            break;
+        }
+        for (index, slot) in slots.iter().enumerate() {
+            let Some(slot) = slot else { continue };
+            let report = pool
+                .collect(*slot)
+                .map_err(|error| io_failure("the fork-server's report failed", &error))?;
+            observed[index].push((report.pid, report.outcome));
+            match report.outcome {
+                Outcome::Pass | Outcome::Fail => pending[index] = false,
+                Outcome::Hung => {
+                    if observed[index].len()
+                        >= usize::try_from(options.attempt_budget).unwrap_or(usize::MAX)
+                    {
+                        pending[index] = false;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut attempts = Vec::new();
+    for (index, test) in rerun.iter().enumerate() {
+        for (pid, outcome) in &observed[index] {
+            attempts.push(Attempt::of(test.spec.test, *pid, *outcome));
+        }
+    }
+    Ok(attempts)
+}
+
+/// The fork-server binary: this process in production (the `smelt`
+/// binary serves its own fork-server mode), the workspace's own binary
+/// built on demand in tests and other hosts — the same compile-time
+/// discovery rule the driver binary's resolver follows.
+fn fork_server_binary() -> Result<PathBuf, TestError> {
+    if let Ok(exe) = std::env::current_exe()
+        && exe.file_stem().is_some_and(|stem| stem == "smelt")
+    {
+        return Ok(exe);
+    }
+    crate::run::build_workspace_member(&["-p", "smelt"]).map_err(|error| {
+        TestError::Io(format!("the fork-server binary failed to build: {error}"))
+    })?;
+    let binary = crate::run::workspace_target().join("smelt");
+    if binary.is_file() {
+        Ok(binary)
+    } else {
+        Err(TestError::Io(format!(
+            "the fork-server binary is missing after the build: {}",
+            binary.display()
+        )))
+    }
+}
+
+/// The workspace's lib dependency edges for `crate_name`, read from the
+/// graph by content (§2.1: never run cargo): the direct dependencies'
+/// package names, for the harness sessions' `--extern` bindings.
+fn direct_dependencies(root: &Path, crate_name: &str) -> Vec<String> {
+    let Ok(graph) = ingest_graph(root) else {
+        return Vec::new();
+    };
+    let units = graph.units();
+    let mut names = Vec::new();
+    for &index in graph.workspace_units() {
+        let unit = &units[index];
+        if unit.package == crate_name && unit.kind == TargetKind::Lib {
+            for &dep in &unit.deps {
+                names.push(units[dep].package.clone());
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The content-based ingest the pool's engine runs (§1.4 step 2), for the
+/// dependency edges the harness sessions bind.
+fn ingest_graph(root: &Path) -> Result<Graph, TestError> {
+    let lock_bytes = std::fs::read(root.join("Cargo.lock"))
+        .map_err(|error| io_failure("Cargo.lock is missing", &error))?;
+    let lock = Lockfile::parse(&lock_bytes)
+        .map_err(|error| TestError::Driver(format!("Cargo.lock failed to ingest: {error}")))?;
+    let members = workspace_members(root)?;
+    let mut manifests = Vec::new();
+    for member in &members {
+        let bytes = std::fs::read(root.join(member).join("Cargo.toml"))
+            .map_err(|error| io_failure(&format!("{member}/Cargo.toml is missing"), &error))?;
+        let manifest = Manifest::parse(&bytes)
+            .map_err(|error| TestError::Driver(format!("{member} failed to ingest: {error}")))?;
+        manifests.push(manifest);
+    }
+    Graph::ingest(&lock, &manifests)
+        .map_err(|error| TestError::Driver(format!("the unit graph failed to ingest: {error}")))
+}
+
+/// The workspace member list, read from the root manifest by content —
+/// the pool engine's own discovery.
+fn workspace_members(root: &Path) -> Result<Vec<String>, TestError> {
+    let bytes = std::fs::read(root.join("Cargo.toml"))
+        .map_err(|error| io_failure("the workspace manifest is missing", &error))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| TestError::Io("the workspace manifest is not UTF-8".to_owned()))?;
+    let parsed: toml::Table = toml::from_str(&text).map_err(|error| {
+        TestError::Io(format!("the workspace manifest failed to parse: {error}"))
+    })?;
+    let members = parsed
+        .get("workspace")
+        .and_then(toml::Value::as_table)
+        .and_then(|table| table.get("members"))
+        .and_then(toml::Value::as_array)
+        .ok_or_else(|| TestError::Io("the workspace declares no members".to_owned()))?;
+    Ok(members
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .map(ToOwned::to_owned)
+        .collect())
+}
+
+/// The coordinator's out dir for the dev profile — the same derivation
+/// the pool applies, so the harness binaries bind the rlibs the workers
+/// produced.
+fn out_dir(root: &Path) -> PathBuf {
+    root.join("target/smelt/out")
+}
+
+/// The rlib path a dependency unit's stock session emitted.
+fn rlib_path(root: &Path, name: &str) -> PathBuf {
+    out_dir(root).join(format!("lib{name}.rlib"))
+}
+
+/// The executor oracle's violation, as the command's error line.
+fn violation_line(violation: ExecViolation) -> String {
+    match violation {
+        ExecViolation::ProcessReuse => {
+            "a fork-server process served more than one attempt".to_owned()
+        }
+        ExecViolation::VerdictDrift => {
+            "the same result key was answered with a different verdict".to_owned()
+        }
+        ExecViolation::Unrecorded => "a spec'd test ended with no verdict".to_owned(),
+    }
+}
+
+/// The report's inputs: the build lifecycle's answer, the selection's
+/// answer, the runnable suite, the fresh and stored verdicts, and the
+/// fork-server's own knobs.
+struct RenderContext<'a> {
+    root: &'a Path,
+    report: &'a BuildReport,
+    changed: usize,
+    total: usize,
+    ran: usize,
+    runnable: &'a [Runnable],
+    /// This run's step-4 records (keyed by test key in the map below).
+    fresh: &'a [Record],
+    /// The stored verdicts this run served (keyed by result key).
+    stored: &'a BTreeMap<smelt_cas::Key, Record>,
+    options: &'a TestOptions,
+    generation: u64,
+}
+
+/// The report the command prints: the build lifecycle's answer (the same
+/// unit rows the `build` command renders), the §1.4 step-2 selection's
+/// answer, one line per test — the rerun set with its fresh verdicts, the
+/// stored set with the verdicts its records carry — and the fork-server's
+/// own knobs.
+fn render(context: &RenderContext<'_>) -> String {
+    let verdicts: BTreeMap<smelt_cas::Key, (Verdict, u32)> = context
+        .fresh
+        .iter()
+        .map(|record| (record.test, (record.verdict, record.attempts)))
+        .collect();
+    let mut text = String::new();
+    let _ = writeln!(text, "smelt test {}", context.root.display());
+    let _ = writeln!(text, "units:  {}", context.report.units.len());
+    for unit in &context.report.units {
+        let _ = writeln!(text, "{}", crate::build::unit_line(unit));
+    }
+    let _ = writeln!(text, "changed code identities: {}", context.changed);
+    let _ = writeln!(
+        text,
+        "selection: {} of {} tests ({} stored)",
+        context.ran,
+        context.total,
+        context.total - context.ran,
+    );
+    for test in context.runnable {
+        if let Some((verdict, attempts)) = verdicts.get(&test.spec.test) {
+            let _ = writeln!(
+                text,
+                "  {}::{} ran: {} ({} {})",
+                test.crate_name,
+                test.test_name,
+                verdict_word(*verdict),
+                attempts,
+                if *attempts == 1 {
+                    "attempt"
+                } else {
+                    "attempts"
+                },
+            );
+        } else {
+            let key = result_key(test.spec.test, &test.spec.entered, &test.spec.outside);
+            let word = context
+                .stored
+                .get(&key)
+                .map_or("unanswered", |record| verdict_word(record.verdict));
+            let _ = writeln!(
+                text,
+                "  {}::{} stored: {}",
+                test.crate_name, test.test_name, word,
+            );
+        }
+    }
+    let _ = writeln!(
+        text,
+        "fork-servers: {} resident (one fork per attempt, budget {}, timeout {} ms)",
+        context.options.servers,
+        context.options.attempt_budget,
+        context.options.attempt_timeout.as_millis(),
+    );
+    let _ = writeln!(text, "generation {} committed", context.generation);
+    text
+}
+
+/// The verdict's report word.
+fn verdict_word(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Pass => "pass",
+        Verdict::Fail => "fail",
+        Verdict::Timeout => "timeout",
+    }
+}
