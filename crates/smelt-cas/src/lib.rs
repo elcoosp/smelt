@@ -92,6 +92,7 @@ mod index;
 mod ingest;
 mod ingot;
 mod jobserver;
+mod lease;
 mod macos;
 #[cfg(target_os = "linux")]
 mod mapped;
@@ -175,6 +176,7 @@ pub use jobserver::{
     Grant, JobOp, JobReport, JobViolation, Jobserver, drive_jobs, jobserver_schedule,
     planted_uncapped,
 };
+pub use lease::{Lease, LeaseScan, scan, unify};
 #[cfg(target_os = "macos")]
 pub use macos::run_signing;
 pub use macos::{
