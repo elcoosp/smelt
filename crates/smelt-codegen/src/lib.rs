@@ -50,9 +50,11 @@
 // private crates as dynamic libraries, and this dylib's link must resolve
 // them (see `crates/smelt-driver/src/main.rs` for the full note).
 extern crate rustc_abi;
+extern crate rustc_attr_ir;
 extern crate rustc_codegen_ssa;
 extern crate rustc_data_structures;
 extern crate rustc_driver as rustc_driver_impl;
+extern crate rustc_hir;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_session;
@@ -63,3 +65,4 @@ pub mod backend;
 pub mod forge;
 pub mod handle;
 pub mod identity;
+pub mod selection;
