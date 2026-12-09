@@ -36,7 +36,11 @@ use smelt_codegen::handle::{identity_record_at, record_identity_at};
 
 /// The per-record round-trip budget, recorded for a DEV-SANDBOX runner
 /// (INV-12): encode + insert + commit + verify through the §2.2.1 flip.
-const RECORD_BUDGET_US: u64 = 1_000;
+/// The commit's durability checkpoint (an fsync) dominates on this
+/// runner class — the frame's CPU cost is a few hundred nanoseconds —
+/// so the bound carries the checkpoint, and a REF-class runner would
+/// tighten it.
+const RECORD_BUDGET_US: u64 = 10_000;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("smelt-codegen-identity-{}", std::process::id()));
