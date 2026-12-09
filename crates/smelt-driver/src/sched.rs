@@ -713,15 +713,18 @@ fn advance_unit(
         .iter()
         .all(|&dep| slice[dep].stage == Stage::FeCommitted || slice[dep].stage == Stage::Done);
     let prior = pass.prior_by_unit.get(&slice[position].unit_key).copied();
-    // A reuse decision compares the dependency rlib keys the prior record
-    // carries, so a unit with a prior waits for its dependencies' CG;
-    // a first build has nothing to compare and queues on the FE gate.
-    let cg_open = prior.is_none_or(|_| {
-        slice[position]
-            .cg_deps
-            .iter()
-            .all(|&dep| slice[dep].rlib_key.is_some())
-    });
+    // Every unit's CG waits for its dependencies' CG harvests: the
+    // record's `deps` read-list folds each dependency's rlib key
+    // (`assemble_current` reads `slice[dep].rlib_key`), so a harvest that
+    // ran ahead of a dependency's would record a read-list the next
+    // generation can never explain — the spurious-rerun shape the reuse
+    // decision exists to prevent (§3.6 invariant 1: a key missing an
+    // input is a bug). The plan's overlap survives untouched: `A.CG`
+    // still overlaps `B.FE` (the FE gate is `fe_deps` alone).
+    let cg_open = slice[position]
+        .cg_deps
+        .iter()
+        .all(|&dep| slice[dep].rlib_key.is_some());
     match slice[position].stage {
         Stage::Waiting => {
             if !(fe_open && cg_open) || slice[position].fe_queued {
