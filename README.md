@@ -27,6 +27,7 @@ stable seams on stable Rust.
 | §3.7 | DST oracles with planted-bug controls | `planted_*` across modules |
 | §4.2 | Launch-gate bounds harness | `drive_bounds`, `BoundsReport` |
 | §2.4.2, §1.4 step 2 | Behaviour identity from live MIR + code→tests postings + selection: per-body compile-key→`CodeId` bindings, the `#[test]` items' entered sets (the harness's inert `rustc_test_marker`), cross-crate callees resolved from the dependency's record | `CodeId`, `Postings`, `SelectionRecord`, `select`, `selection_key`, `crate_selection` |
+| §1.4 steps 3–4 | Fork-server test execution: resident server processes, one forked child per attempt (`fork`/`execv`/`waitpid`/`kill`), parallel pool width, deadline kills + retries, step-4 verdict records under `Tag::TestResult` | `smelt test`, `drive_exec`, `exec_schedule`, `ForkServerPool`, `AttemptRequest`, `AttemptReport`, `result_key` |
 
 Every concurrent or durable component is a sans-IO decision core driven by a
 deterministic oracle (`drive_*`) with a planted-bug control (`planted_*`)
@@ -79,7 +80,13 @@ processes and Chase-Lev deques, `kqueue`).
   `smelt gc` (row M4, W24: collects the records store down to the live
   leases' and the checkout answer's roots, reaps the stale leases a dead
   pid left behind, and retires the replaced tip segment for the §7 D-05
-  grace period) over the
+  grace period), and `smelt test` (row M5, W27: diffs the lib sessions'
+  selection records against the run's baseline for the changed set, folds
+  the harness sessions' entered sets into the postings, selects, and
+  executes through the fork-server — resident server processes, one
+  forked child per attempt, deadline kills and retries — storing the
+  step-4 verdict records; unchanged tests serve their stored verdicts)
+  over the
   `smelt-cas` and `smelt-image` seams; the pending commands name their
   roadmap row.
 - `crates/smelt/fixtures/two_crate/` — the 2-crate fixture the M2 slice-1
@@ -166,6 +173,7 @@ cargo run -p smelt --example du_command_demo      # the du command surface demo
 cargo run -p smelt --example run_demo             # the W20 cold path + one hot-reload cycle
 cargo run -p smelt --example release_export_demo  # the W22 cold export + the W23 incremental cycle
 cargo run -p smelt --example gc_command_demo      # the W24 collection with live and stale leases
+cargo run -p smelt --example test_command_demo    # the W27 selection + fork-server execution cycle
 
 cargo run -p xtask -- corpus gen --crates 50 --loc 10000 --fanin 3  # §4.3 CORPUS-50 (W02)
 cargo run -p xtask -- bounds --check          # run the cas benches, record perf/bounds.json (W02)
