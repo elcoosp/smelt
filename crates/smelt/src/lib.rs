@@ -17,6 +17,7 @@
 //! | --- | --- | --- |
 //! | `smelt du [dir]` | real: walks the tree and reports §1.4 accounting | M1 |
 //! | `smelt build` | real: compiles the unit graph through the worker pool (§1.4 steps 1–6, slice 1: lib units, stock LLVM) | M2 |
+//! | `smelt build --release` | real: the same lifecycle at the release profile, exporting the emitted ingots as the §2.5.6 release image — compact layout, deterministic content UUID, one-`pwritev`-pass cold write (§5 W22); the artifact reopens and executes through the §2.5.4 GOT publish (`release::execute_artifact`) | M4 |
 //! | `smelt why [crate]` | real: diffs the two latest generations' recorded reads | M2 |
 //! | `smelt run` | real: cold path + hot-reload loop — builds, links the emitted ingots into the §2.5.1 dev image, executes through the §2.5.4 GOT publish; the loop rebuilds and hot-patches per watcher delta (§5 W20) | M3 |
 //! | `smelt gc` | refuses; needs release-path roots | M4 |
@@ -44,9 +45,11 @@ extern crate rustc_target;
 pub mod build;
 pub mod cli;
 pub mod du;
+pub mod release;
 pub mod run;
 pub mod why;
 
 pub use cli::{Command, ParseError, parse};
 pub use du::DuReport;
+pub use release::{ReleaseAnswer, ReleaseError, ReleaseExport};
 pub use run::{CycleReport, ExecutedAnswer, ReloadAudit, ReloadStep, RunError, RunSession};
