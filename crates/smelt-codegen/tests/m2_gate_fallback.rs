@@ -119,6 +119,7 @@ fn build(root: &Path, driver: &Path, plugin: &Path) -> smelt_driver::BuildReport
         // `MulWithOverflow` with checks on) stays out of the way — the
         // only refusal reason this stage must see is the plant.
         flags: vec!["-Coverflow-checks=off".to_owned()],
+        profile: smelt_cas::Profile::Dev,
     })
     .expect("the planted build succeeds through the fallback")
 }
