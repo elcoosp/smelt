@@ -152,6 +152,11 @@ pub enum Tag {
     /// the ingot records the backend emitted for the crate's forge-covered
     /// bodies. Domain-keyed by crate name, so it is not content-addressed.
     IngotIndex = 16,
+    /// A crate's behaviour-selection record (§2.4.2, W26): the sorted
+    /// compile-key→`CodeId` bindings and the per-`#[test]` entered-code
+    /// sets the codegen backend derived from live MIR. Domain-keyed by
+    /// crate name, so it is not content-addressed.
+    Selection = 17,
 }
 
 impl Tag {
@@ -175,6 +180,7 @@ impl Tag {
             Self::Sandbox => 14,
             Self::Identity => 15,
             Self::IngotIndex => 16,
+            Self::Selection => 17,
         }
     }
 
@@ -206,6 +212,7 @@ impl Tag {
             14 => Self::Sandbox,
             15 => Self::Identity,
             16 => Self::IngotIndex,
+            17 => Self::Selection,
             _ => return None,
         };
         Some((tag, executable))
