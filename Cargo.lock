@@ -234,6 +234,7 @@ version = "1.0.0"
 dependencies = [
  "smelt-cas",
  "smelt-driver",
+ "smelt-image",
 ]
 
 [[package]]
