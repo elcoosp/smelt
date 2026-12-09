@@ -116,6 +116,7 @@ fn build(root: &Path, driver: &Path, plugin: Option<&Path>) -> smelt_driver::Bui
         driver: Some(driver.to_path_buf()),
         plugin: plugin.map(Path::to_path_buf),
         flags: dev_tier_flags(),
+        profile: smelt_cas::Profile::Dev,
     })
     .expect("the build succeeds")
 }
