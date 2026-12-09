@@ -114,6 +114,13 @@ pub fn crate_identity(tcx: TyCtxt<'_>) -> Result<IdentityRecord, String> {
     bodies.sort_by_key(|def| def.local_def_index);
     let mut keys = Vec::with_capacity(bodies.len());
     for def in bodies {
+        // Const/static initializers have no code identity of their own —
+        // the record keys the bodies codegen executes (§2.4.2), and
+        // `optimized_mir` refuses the rest.
+        match tcx.hir_body_const_context(def) {
+            None | Some(rustc_hir::ConstContext::ConstFn) => {}
+            Some(_) => continue,
+        }
         let body = tcx.optimized_mir(def);
         let compile_id = body_identity(tcx, body);
         keys.push(compile_key(&compile_id, tier, target, panic, producer));
@@ -163,13 +170,13 @@ fn usize_field(out: &mut Vec<u8>, value: usize) {
 /// The recursion guard for type-shape hashing: a type that re-enters
 /// itself hashes a fixed marker, so recursive types are deterministic and
 /// the walk is bounded.
-struct Shapes {
+pub(crate) struct Shapes {
     visiting: Vec<rustc_span::def_id::DefId>,
     depth: usize,
 }
 
 impl Shapes {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             visiting: Vec::new(),
             depth: 0,
@@ -197,7 +204,7 @@ impl Shapes {
 /// type shape, then blocks in index order — statements and terminators,
 /// spans excluded (§2.4.2 "no path, no name spelling"). `VarDebugInfo` is
 /// not read at all: it carries local names, and names are spelling.
-fn hash_body<'tcx>(out: &mut Vec<u8>, tcx: TyCtxt<'tcx>, body: &'tcx mir::Body<'tcx>) {
+pub(crate) fn hash_body<'tcx>(out: &mut Vec<u8>, tcx: TyCtxt<'tcx>, body: &'tcx mir::Body<'tcx>) {
     let mut shapes = Shapes::new();
     tag(out, b'B');
     // A coroutine's spread argument is a binding index, not a name.
@@ -743,7 +750,7 @@ fn hash_aggregate_kind<'tcx>(
     }
 }
 
-fn hash_operand<'tcx>(
+pub(crate) fn hash_operand<'tcx>(
     out: &mut Vec<u8>,
     tcx: TyCtxt<'tcx>,
     operand: &mir::Operand<'tcx>,
@@ -1022,7 +1029,12 @@ fn hash_float_shape(out: &mut Vec<u8>, float: rustc_middle::ty::FloatTy) {
     );
 }
 
-fn hash_ty<'tcx>(out: &mut Vec<u8>, tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, shapes: &mut Shapes) {
+pub(crate) fn hash_ty<'tcx>(
+    out: &mut Vec<u8>,
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    shapes: &mut Shapes,
+) {
     use rustc_middle::ty::TyKind;
     // The pinned nightly's `Ty::kind()` hands out `&TyKind`; the shape
     // helpers take the primitive kinds by value, so the bindings deref.
@@ -1152,7 +1164,7 @@ fn hash_fndef_shape<'tcx>(
     }
 }
 
-fn hash_fn_signature<'tcx>(
+pub(crate) fn hash_fn_signature<'tcx>(
     out: &mut Vec<u8>,
     tcx: TyCtxt<'tcx>,
     signature: rustc_middle::ty::FnSig<'tcx>,
@@ -1170,7 +1182,7 @@ fn hash_fn_signature<'tcx>(
     hash_ty(out, tcx, signature.output(), shapes);
 }
 
-fn hash_generic_args<'tcx>(
+pub(crate) fn hash_generic_args<'tcx>(
     out: &mut Vec<u8>,
     tcx: TyCtxt<'tcx>,
     args: rustc_middle::ty::GenericArgs<'tcx>,
