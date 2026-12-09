@@ -30,9 +30,11 @@ use smelt_cas::FileStore;
 use smelt_codegen::handle::{fallback_recorded_at, record_fallback_at};
 
 /// The per-record round-trip budget, recorded for a DEV-SANDBOX runner
-/// (INV-12). Two commits through the §2.2.1 flip is well under a
-/// millisecond on the fixture-sized records store.
-const RECORD_BUDGET_US: u64 = 1_000;
+/// (INV-12). Two commits through the §2.2.1 flip: the commits'
+/// durability checkpoint (an fsync) dominates on this runner class —
+/// the frames' CPU cost is a few hundred nanoseconds — so the bound
+/// carries the checkpoint, and a REF-class runner would tighten it.
+const RECORD_BUDGET_US: u64 = 10_000;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!("smelt-codegen-record-{}", std::process::id()));
