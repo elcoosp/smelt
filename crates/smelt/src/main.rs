@@ -23,6 +23,7 @@ use std::fmt::Write as _;
 use smelt::build;
 use smelt::cli::{self, Command, ParseError};
 use smelt::du::DuReport;
+use smelt::run;
 use smelt::why;
 
 fn main() {
@@ -75,6 +76,16 @@ fn dispatch(argv: &[OsString]) -> i32 {
                 1
             }
         },
+        Command::Run => match run::run() {
+            Ok(report) => {
+                print!("{report}");
+                0
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                1
+            }
+        },
         pending => {
             let row = pending.roadmap_row().unwrap_or("a later roadmap row");
             eprintln!(
@@ -112,7 +123,7 @@ fn help() -> String {
     );
     let _ = writeln!(
         text,
-        "  run          load the in-memory image and execute (row M3)"
+        "  run          the §1.4 run lifecycle: build, link the image, execute; hot-reload per save (real, M3 — §5 W20)"
     );
     let _ = writeln!(
         text,
