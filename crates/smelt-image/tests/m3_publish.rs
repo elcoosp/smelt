@@ -98,8 +98,8 @@ fn version_store(dir: &Path, name: &str, versions: &[Ingot]) -> FileStore {
 /// §5 W17: "patch a running fixture's function, reader threads acquire the
 /// new code" — with the §2.5.4 ordering pinned by the publish journal, and
 /// the patch budget recorded (INV-12).
-// The §2.5.2 dual map is the Linux memfd two-mmap (macOS `mach_vm_remap`
-// is §5 W18): the fixture executes only where its machine code executes,
+// The §2.5.2 dual map is the Linux memfd two-mmap, and macOS with §5 W18's
+// `mach_vm_remap` alias: the fixture executes only where its machine code executes,
 // so the test is the §6 linux-x86-64 lane's (the repo's platform-gate
 // convention, as in `m2_forge_real.rs`).
 #[test]
@@ -243,8 +243,8 @@ fn readers_acquire_the_patched_version_through_the_got() {
 /// composition at the real pc and real GOT address. The x86-64 `RipRel`
 /// leg executes through the same link (`m3_link_real.rs`); executing these
 /// words is the `AArch64` lane's, not-run on this host.
-// The §2.5.2 dual map is the Linux memfd two-mmap (macOS `mach_vm_remap`
-// is §5 W18): the fixture executes only where its machine code executes,
+// The §2.5.2 dual map is the Linux memfd two-mmap, and macOS with §5 W18's
+// `mach_vm_remap` alias: the fixture executes only where its machine code executes,
 // so the test is the §6 linux-x86-64 lane's (the repo's platform-gate
 // convention, as in `m2_forge_real.rs`).
 #[test]
