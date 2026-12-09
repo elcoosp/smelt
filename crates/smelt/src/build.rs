@@ -17,7 +17,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use smelt_driver::{BuildReport, BuildRequest, DriverError};
+use smelt_driver::{BuildReport, BuildRequest, DriverError, UnitOutcome};
 
 /// Run `smelt build` over the working directory and render its report.
 ///
@@ -62,16 +62,7 @@ fn render(root: &std::path::Path, report: &BuildReport) -> String {
     let _ = writeln!(text, "smelt build {}", root.display());
     let _ = writeln!(text, "units:  {}", report.units.len());
     for unit in &report.units {
-        let _ = writeln!(
-            text,
-            "  {} {} ({}): {} [{}] {}",
-            unit.package,
-            unit.name,
-            profile_name(unit.profile),
-            unit.rlib.display(),
-            if unit.rebuilt { "rebuilt" } else { "reused" },
-            unit.output_key
-        );
+        let _ = writeln!(text, "{}", unit_line(unit));
     }
     let _ = writeln!(
         text,
@@ -84,6 +75,20 @@ fn render(root: &std::path::Path, report: &BuildReport) -> String {
         }
     );
     text
+}
+
+/// One unit's report line — the format the `build` command and the `run`
+/// command's build section share, so the two answers read the same.
+pub(crate) fn unit_line(unit: &UnitOutcome) -> String {
+    format!(
+        "  {} {} ({}): {} [{}] {}",
+        unit.package,
+        unit.name,
+        profile_name(unit.profile),
+        unit.rlib.display(),
+        if unit.rebuilt { "rebuilt" } else { "reused" },
+        unit.output_key
+    )
 }
 
 fn profile_name(profile: smelt_cas::Profile) -> &'static str {
