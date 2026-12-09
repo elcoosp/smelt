@@ -13,6 +13,7 @@ stable seams on stable Rust.
 | §2.2.1–2.2.2 | Two-slot head, segments, interpolation index, flip commit | [`Store`], [`MemoryStore`], [`FileStore`], [`lookup`], [`ReferenceModel`] |
 | §2.2.3 | FastCDC chunk tier (avg 8 KiB) | `cut`, `CHUNK_AVG` |
 | §2.2.4 | CoW restore ladder (FICLONE/clonefile → hardlink → copy) | `restore_record`, `Method` |
+| §2.2.6 | Leases + GC roots: `run/leases/<pid>.lease`, `kill(pid,0)` stale reaping, retired-segment grace | `Lease`, `scan`, `unify`, `collect`, `smelt gc` |
 | §2.2.5 | Remote CAS: signed statements, sampled recompute, machine-path scan | `drive_remote`, `Statement`, `SigningKey` |
 | §2.1 | Jobserver, watcher + generation certificate, Cargo graph ingestion | `Jobserver`, `Watcher`, `Certificate`, `Graph` |
 | §2.3.6 | Two-phase FE/CG DAG scheduler | `drive_sched`, `dag_schedule` |
@@ -65,7 +66,7 @@ processes and Chase-Lev deques, `kqueue`).
   (row M3, W20: the cold path loads the emitted ingots into the §2.5.1
   dev image and executes through the §2.5.4 GOT publish; the hot-reload
   loop rebuilds per watcher delta and hot-patches — running readers see
-  new code through unchanged GOT entries), and `smelt build --release`
+  new code through unchanged GOT entries), `smelt build --release`
   (row M4, W22: the same §1.4 lifecycle at the release profile — the
   release-tier `-Copt-level=2` flags and the release-profile unit slice —
   exporting the emitted ingots as the §2.5.6 compact-layout release image
@@ -73,7 +74,11 @@ processes and Chase-Lev deques, `kqueue`).
   incremental, the previous release cloned and only the changed pages
   written, staged and verified before the rename; `smelt::release::
   execute_artifact` reopens the exported file — its bytes are the only
-  code source — and executes through the §2.5.4 GOT publish) over the
+  code source — and executes through the §2.5.4 GOT publish), and
+  `smelt gc` (row M4, W24: collects the records store down to the live
+  leases' and the checkout answer's roots, reaps the stale leases a dead
+  pid left behind, and retires the replaced tip segment for the §7 D-05
+  grace period) over the
   `smelt-cas` and `smelt-image` seams; the pending commands name their
   roadmap row.
 - `crates/smelt/fixtures/two_crate/` — the 2-crate fixture the M2 slice-1
@@ -109,7 +114,12 @@ processes and Chase-Lev deques, `kqueue`).
   fallback, why-explains-every-rerun on CORPUS-50 edit fixtures), and
   the row-M3 gate harness (W20: `gate g3` runs the two §5 W20 acceptance
   edges — run==build on CORPUS-2, and the edit-while-running loop whose
-  target also drives the skipped-publish DST control).
+  target also drives the skipped-publish DST control), and the row-M4
+  gate harness (W25: `gate g4` runs the §5 W25 cross-host byte-identity
+  acceptance — the real two-build cross-checkout release export edge in
+  `smelt`, plus the target-normalization rules' decision core: byte
+  identity, path stripping, UUID derivation, emit coverage, with a
+  planted path-leak control).
 - `crates/smelt-image/` — the peregrine runtime crate (§2.5, W16–W20):
   the real store→image link (`link_crate_ingots` probes the `Tag::IngotIndex`
   the W12 emit published, vouches every record, casts the §2.5.6 layout in
@@ -150,15 +160,18 @@ cargo run -p smelt -- build             # compile the unit graph through the wor
 cargo run -p smelt -- build --release   # the release lifecycle: build, export the §2.5.6 release image (M4, W22/W23)
 cargo run -p smelt -- why [crate]       # explain a rerun from recorded reads (M2 slice 1)
 cargo run -p smelt -- run               # §1.4 run lifecycle: build → image → execute, hot-reload per save (M3, W20)
+cargo run -p smelt -- gc                # collect the records store from live leases + the answer of record (M4, W24)
 cargo run -p smelt --example du_command_demo      # the du command surface demo
 cargo run -p smelt --example run_demo             # the W20 cold path + one hot-reload cycle
 cargo run -p smelt --example release_export_demo  # the W22 cold export + the W23 incremental cycle
+cargo run -p smelt --example gc_command_demo      # the W24 collection with live and stale leases
 
 cargo run -p xtask -- corpus gen --crates 50 --loc 10000 --fanin 3  # §4.3 CORPUS-50 (W02)
 cargo run -p xtask -- bounds --check          # run the cas benches, record perf/bounds.json (W02)
 cargo run -p xtask --example corpus_demo      # the corpus generator demo
 cargo run -p xtask -- gate g2                 # the row-M2 gate harness: identity, fallback, why (W15)
 cargo run -p xtask -- gate g3                 # the row-M3 gate harness: run-build, hot-edit (W20)
+cargo run -p xtask -- gate g4                 # the row-M4 gate harness: cross-checkout byte identity (W25)
 cargo run -p smelt-image --example relayout_demo   # the W21 slot-overflow relayout + D-08 registration demo
 
 cargo run -p smelt-driver --example metadata_bridge_demo  # the W08 live bridge demo
