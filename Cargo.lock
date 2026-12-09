@@ -236,6 +236,7 @@ dependencies = [
  "smelt-cas",
  "smelt-driver",
  "smelt-image",
+ "toml",
 ]
 
 [[package]]
