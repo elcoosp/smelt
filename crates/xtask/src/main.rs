@@ -1,10 +1,10 @@
 //! The `xtask` binary: the argv edge of the §4.3 task runner (§5 W02,
-//! §5 W15, §5 W20). `corpus gen` writes a §4.3 corpus; `bounds [--check]`
-//! runs the cas benches and records `perf/bounds.json` with the INV-12
-//! tuple; `gate g2` and `gate g3` run the row-M2 (§5 W15) and row-M3
-//! (§5 W20) gate harnesses and answer the plan's acceptances. All logic
-//! lives in the `xtask` library so the acceptance tests drive the same
-//! surface both ways.
+//! §5 W15, §5 W20, §5 W25). `corpus gen` writes a §4.3 corpus; `bounds
+//! [--check]` runs the cas benches and records `perf/bounds.json` with
+//! the INV-12 tuple; `gate g2`, `gate g3`, and `gate g4` run the row-M2
+//! (§5 W15), row-M3 (§5 W20), and row-M4 (§5 W25) gate harnesses and
+//! answer the plan's acceptances. All logic lives in the `xtask` library
+//! so the acceptance tests drive the same surface both ways.
 //!
 //! Exit codes follow the CLI contract's shape (§2.1): `0` success, `1`
 //! command failure, `2` usage error.
@@ -19,8 +19,8 @@ use xtask::bounds::{
 };
 use xtask::corpus::{CorpusSpec, generate, tree_key, write};
 use xtask::gate::{
-    G3_STAGES, STAGES, StageAudit, audit_g3_stages, audit_stages, gate_verdict, render_stages,
-    run_stages,
+    G3_STAGES, G4_STAGES, STAGES, StageAudit, audit_g3_stages, audit_g4_stages, audit_stages,
+    gate_verdict, render_stages, run_stages,
 };
 
 /// The default seed: the plan's own name, `SMELT`, as its bytes.
@@ -203,14 +203,14 @@ fn bounds_command(args: &[&str]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// `xtask gate g2|g3`: run the named gate harness — audit the stage
+/// `xtask gate g2|g3|g4`: run the named gate harness — audit the stage
 /// registry against the plan's deliverables (§5 W15's three row-M2
-/// stages, §5 W20's two row-M3 stages), run each stage's real
-/// `cargo test` edge, and answer the plan's acceptance.
+/// stages, §5 W20's two row-M3 stages, §5 W25's two row-M4 stages), run
+/// each stage's real `cargo test` edge, and answer the plan's acceptance.
 fn gate_command(args: &[&str]) -> Result<(), Failure> {
     let Some(action) = args.first() else {
         return Err(Failure::Usage(
-            "`xtask gate` needs an action: g2 or g3".to_owned(),
+            "`xtask gate` needs an action: g2, g3, or g4".to_owned(),
         ));
     };
     if let Some(unexpected) = args[1..].first() {
@@ -228,6 +228,12 @@ fn gate_command(args: &[&str]) -> Result<(), Failure> {
             audit_g3_stages(&G3_STAGES),
             "audit: the registry is the plan's two G3 stages",
             "gate g3: green — the row-M3 acceptance holds (§5 W20)",
+        ),
+        "g4" => (
+            G4_STAGES.as_slice(),
+            audit_g4_stages(&G4_STAGES),
+            "audit: the registry is the plan's two G4 stages",
+            "gate g4: green — the row-M4 cross-host byte-identity acceptance holds (§5 W25)",
         ),
         other => return Err(Failure::Usage(format!("unknown gate action `{other}`"))),
     };
@@ -284,7 +290,10 @@ fn usage() -> String {
         text,
         "xtask — SMELT-CORE's workspace task runner (docs/ARCHITECTURE.md §4.3, §5 W02)"
     );
-    let _ = writeln!(text, "commands: corpus gen, bounds [--check], gate g2");
+    let _ = writeln!(
+        text,
+        "commands: corpus gen, bounds [--check], gate g2|g3|g4"
+    );
     let _ = writeln!(
         text,
         "  corpus gen --crates N --loc L --fanin F [--seed HEX] [--out DIR]"
@@ -301,12 +310,13 @@ fn usage() -> String {
         text,
         "      run the cas benches, record {PERF_JSON} with the INV-12 tuple, exit nonzero on a budget breach"
     );
-    let _ = writeln!(text, "  gate g2 | gate g3");
+    let _ = writeln!(text, "  gate g2 | gate g3 | gate g4");
     let _ = writeln!(
         text,
         "      run a row gate harness: g2 runs the §5 W15 row-M2 stages \
          (identity, fallback, why); g3 runs the §5 W20 row-M3 stages \
-         (run-build, hot-edit) — exit nonzero on any red stage"
+         (run-build, hot-edit); g4 runs the §5 W25 row-M4 stages \
+         (cross-checkout, normalization) — exit nonzero on any red stage"
     );
     text
 }
