@@ -20,7 +20,7 @@
 //! | `smelt build --release` | real: the same lifecycle at the release profile, exporting the emitted ingots as the §2.5.6 release image — compact layout, deterministic content UUID, one-`pwritev`-pass cold write (§5 W22); the artifact reopens and executes through the §2.5.4 GOT publish (`release::execute_artifact`) | M4 |
 //! | `smelt why [crate]` | real: diffs the two latest generations' recorded reads | M2 |
 //! | `smelt run` | real: cold path + hot-reload loop — builds, links the emitted ingots into the §2.5.1 dev image, executes through the §2.5.4 GOT publish; the loop rebuilds and hot-patches per watcher delta (§5 W20) | M3 |
-//! | `smelt gc` | refuses; needs release-path roots | M4 |
+//! | `smelt gc` | real: collects the records store down to the live leases' and the checkout answer's roots, reaps stale leases (`kill(pid,0)`), retires replaced segments for the §7 D-05 grace period (§5 W24) | M4 |
 //! | `smelt test` | refuses; needs `CodeId` postings | M5 |
 //! | `smelt watch` | refuses; needs the watcher + speculation | M6 |
 //!
@@ -45,11 +45,13 @@ extern crate rustc_target;
 pub mod build;
 pub mod cli;
 pub mod du;
+pub mod gc;
 pub mod release;
 pub mod run;
 pub mod why;
 
 pub use cli::{Command, ParseError, parse};
 pub use du::DuReport;
+pub use gc::{GcError, GcReport, LeaseGuard};
 pub use release::{ReleaseAnswer, ReleaseError, ReleaseExport};
 pub use run::{CycleReport, ExecutedAnswer, ReloadAudit, ReloadStep, RunError, RunSession};
