@@ -205,9 +205,10 @@ pub use release::{
     ingots_of, planted_incremental_page_skip,
 };
 pub use remote::{
-    Hit, MachineScan, Recompute, RemoteOp, RemoteReport, RemoteViolation, ShardBuilder, SigningKey,
-    Statement, VerifiedStatement, drive_remote, open_statement, planted_remote_recompute,
-    planted_remote_signature, remote_forge_schedule, remote_schedule,
+    EXPIRY_NONE, Hit, MachineScan, Recompute, RemoteOp, RemoteReport, RemoteViolation, ServerId,
+    ShardBuilder, SigningKey, Statement, VerifiedStatement, VerifyKey, drive_remote,
+    open_statement, open_statement_at, planted_remote_recompute, planted_remote_signature,
+    remote_forge_schedule, remote_schedule,
 };
 pub use rerun::{
     RerunOp, RerunReport, RerunViolation, drive_rerun, join_out_dir, planted_stale_reuse,
@@ -235,5 +236,9 @@ pub use speculate::{
 };
 pub use testsel::{CodeId, Postings, Select, select};
 pub use vfs::{CasFileLoader, FileLoader};
-pub use watch::{Certificate, Watcher, no_op};
+pub use watch::{
+    Certificate, EV_ADD, EV_CLEAR, EV_ENABLE, EV_ERROR, EVFILT_VNODE, KqueueDecision,
+    KqueueRegistration, NOTE_DELETE, NOTE_RENAME, NOTE_WRITE, O_EVTONLY, Watcher, decode_kevent,
+    no_op,
+};
 pub use why::{Group, GroupDiff, ReadList, Why, WhyReport, explain};
