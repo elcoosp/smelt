@@ -198,8 +198,8 @@ pub use passes::{
     planted_impure_hoist, planted_impure_merge, planted_skipped_pass, planted_wrong_order,
 };
 pub use release::{
-    IncrementalLink, Link, Release, ReleaseHeader, incremental_export,
-    planted_incremental_page_skip,
+    ColdExport, IncrementalLink, Link, Release, ReleaseHeader, export_cold, incremental_export,
+    ingots_of, planted_incremental_page_skip,
 };
 pub use remote::{
     Hit, MachineScan, Recompute, RemoteOp, RemoteReport, RemoteViolation, ShardBuilder, SigningKey,
