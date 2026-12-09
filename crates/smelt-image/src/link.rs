@@ -24,8 +24,8 @@
 //! read-only on the hot path (§1.3: "Workers open the mapping read-only").
 
 use smelt_cas::{
-    Binding, CrateIngotIndex, Error, FileStore, Image, ImagePlan, Ingot, Key, RelocKind, Store,
-    Tag, crate_ingot_index_key,
+    Binding, CrateIngotIndex, Error, FileStore, Image, ImagePlan, Ingot, Isa, Key, RelocKind,
+    Store, Tag, crate_ingot_index_key,
 };
 
 /// The §2.5.1 dev image: the plan's full 2 GiB reservation (1 GiB of
@@ -43,6 +43,21 @@ use smelt_cas::{
 /// or `mmap` fails.
 pub fn dev_image() -> Result<Image, Error> {
     Image::dual_mapped(ImagePlan::dev())
+}
+
+/// The [`dev_image`] reservation with the link's §2.5.3 patching dialect
+/// set to `isa` (§5 W19: "x86-64 RIP-relative patching + lane"): every
+/// relocation the link patches — direct calls as `CALL rel32`, rodata
+/// pointers as `MOV r64,[RIP+disp32]` — composes the chosen ISA's
+/// encodings, and the kinds the dialect has no §2.5.3 encoder for are
+/// refused at link time. The publish order and regions are ISA-neutral.
+///
+/// # Errors
+///
+/// Returns the cas core's [`Error::Io`] under the same conditions as
+/// [`dev_image`].
+pub fn dev_image_for(isa: Isa) -> Result<Image, Error> {
+    Ok(Image::dual_mapped(ImagePlan::dev())?.with_isa(isa))
 }
 
 /// One linked record's public facts: the compile key the record was stored
