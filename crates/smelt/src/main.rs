@@ -23,6 +23,7 @@ use std::fmt::Write as _;
 use smelt::build;
 use smelt::cli::{self, Command, ParseError};
 use smelt::du::DuReport;
+use smelt::gc;
 use smelt::release;
 use smelt::run;
 use smelt::why;
@@ -97,6 +98,22 @@ fn dispatch(argv: &[OsString]) -> i32 {
                 1
             }
         },
+        Command::Gc => match gc::run() {
+            Ok(report) => {
+                print!("{report}");
+                0
+            }
+            // §2.1's exit contract: store corruption is exit 3 — "store
+            // corruption detected (never serve wrong bytes, INV-05)".
+            Err(error) if error.is_corruption() => {
+                eprintln!("error: {error}");
+                3
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                1
+            }
+        },
         pending => {
             let row = pending.roadmap_row().unwrap_or("a later roadmap row");
             eprintln!(
@@ -142,7 +159,7 @@ fn help() -> String {
     );
     let _ = writeln!(
         text,
-        "  gc           collect the CAS from live roots (row M4)"
+        "  gc           collect the records store from live leases and the answer of record (real, M4 — §5 W24)"
     );
     let _ = writeln!(
         text,
