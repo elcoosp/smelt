@@ -16,7 +16,12 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     /// `smelt build` — build the crate graph through the driver pool (M2).
-    Build,
+    Build {
+        /// `--release` was given: the §1.4 lifecycle runs at the release
+        /// profile and the emitted ingots are exported as the §2.5.6
+        /// release image (M4, real since W22).
+        release: bool,
+    },
     /// `smelt run` — the §1.4 run lifecycle: cold path + hot-reload loop
     /// over the in-memory image (M3, real since W20).
     Run,
@@ -45,7 +50,7 @@ impl Command {
     #[must_use]
     pub fn name(&self) -> &'static str {
         match self {
-            Self::Build => "build",
+            Self::Build { .. } => "build",
             Self::Run => "run",
             Self::Test => "test",
             Self::Watch => "watch",
@@ -65,7 +70,9 @@ impl Command {
             Self::Gc => Some("M4"),
             Self::Test => Some("M5"),
             Self::Watch => Some("M6"),
-            Self::Build | Self::Run | Self::Why { .. } | Self::Du { .. } | Self::Help => None,
+            Self::Build { .. } | Self::Run | Self::Why { .. } | Self::Du { .. } | Self::Help => {
+                None
+            }
         }
     }
 }
@@ -133,7 +140,7 @@ pub fn parse(argv: &[OsString]) -> Result<Command, ParseError> {
 /// The first positional is the command name; anything else is unknown.
 fn head_command(arg: &str) -> Result<Command, ParseError> {
     match arg {
-        "build" => Ok(Command::Build),
+        "build" => Ok(Command::Build { release: false }),
         "run" => Ok(Command::Run),
         "test" => Ok(Command::Test),
         "watch" => Ok(Command::Watch),
@@ -148,13 +155,18 @@ fn head_command(arg: &str) -> Result<Command, ParseError> {
 
 /// Fold a trailing argument into the parsed command. Only the commands whose
 /// §1.4 signature ends in an optional positional accept one (`du [dir]`,
-/// `why [crate]`); everything else refuses the surplus argument.
+/// `why [crate]`); `build` takes exactly one flag, the release profile's
+/// `--release` (§5 W22's lifecycle owns the export); everything else refuses
+/// the surplus argument.
 fn attach(command: Command, arg: String) -> Result<Command, ParseError> {
     match command {
         Command::Du { dir } if dir.as_os_str() == "." => Ok(Command::Du {
             dir: PathBuf::from(arg),
         }),
         Command::Why { package: None } => Ok(Command::Why { package: Some(arg) }),
+        Command::Build { release: false } if arg == "--release" => {
+            Ok(Command::Build { release: true })
+        }
         other => Err(ParseError::TooManyArguments {
             command: other.name(),
             unexpected: arg,
@@ -224,6 +236,32 @@ mod tests {
     }
 
     #[test]
+    fn build_takes_exactly_the_release_flag() {
+        assert_eq!(
+            parse(&argv(&["build"])),
+            Ok(Command::Build { release: false })
+        );
+        assert_eq!(
+            parse(&argv(&["build", "--release"])),
+            Ok(Command::Build { release: true })
+        );
+        assert_eq!(
+            parse(&argv(&["build", "--release", "--release"])),
+            Err(ParseError::TooManyArguments {
+                command: "build",
+                unexpected: "--release".to_owned()
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["build", "--debug"])),
+            Err(ParseError::TooManyArguments {
+                command: "build",
+                unexpected: "--debug".to_owned()
+            })
+        );
+    }
+
+    #[test]
     fn help_wins_wherever_it_appears() {
         assert_eq!(parse(&argv(&["--help"])), Ok(Command::Help));
         assert_eq!(parse(&argv(&["du", "-h"])), Ok(Command::Help));
@@ -241,8 +279,10 @@ mod tests {
     #[test]
     fn roadmap_rows_match_the_4_2_table() {
         // §4.2: the M2 driver slice landed (`build`/`why` are real, like
-        // `du` on M1), and W20 landed the M3 run lifecycle (`run` is real
-        // too); gc/test/watch name the rows that still own them (M4–M6).
+        // `du` on M1), W20 landed the M3 run lifecycle (`run` is real
+        // too), and W22 landed the M4 release export (`build --release`
+        // is real — same command, release lifecycle); gc/test/watch name
+        // the rows that still own them (M4 gc-CLI, M5, M6).
         assert_eq!(
             Command::Du {
                 dir: PathBuf::new()
@@ -250,7 +290,7 @@ mod tests {
             .roadmap_row(),
             None
         );
-        assert_eq!(Command::Build.roadmap_row(), None);
+        assert_eq!(Command::Build { release: false }.roadmap_row(), None);
         assert_eq!(Command::Run.roadmap_row(), None);
         assert_eq!(Command::Gc.roadmap_row(), Some("M4"));
         assert_eq!(Command::Test.roadmap_row(), Some("M5"));
