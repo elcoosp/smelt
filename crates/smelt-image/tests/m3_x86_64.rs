@@ -154,8 +154,8 @@ fn write_crate_store(dir: &Path, name: &str, ingots: &[Ingot]) -> FileStore {
 /// arrives through the crate seam ([`link_crate_ingots`]), not in-hand
 /// records, so the whole §2.5.6 store→cast→patch→publish path runs under
 /// the dialect.
-// The §2.5.2 dual map is the Linux memfd two-mmap (macOS `mach_vm_remap`
-// is §5 W18): the fixture executes only where its machine code executes,
+// The §2.5.2 dual map is the Linux memfd two-mmap, and macOS with §5 W18's
+// `mach_vm_remap` alias: the fixture executes only where its machine code executes,
 // so the test is the §6 linux-x86-64 lane's (the repo's platform-gate
 // convention, as in `m2_forge_real.rs`).
 #[test]
@@ -347,8 +347,8 @@ fn the_dialect_refuses_the_kinds_the_plan_gives_no_x86_64_encoder_for() {
 /// caller re-linked with its relocation stripped — same compile key, same
 /// code bytes, no §2.5.3 patch — keeps the reserved nop span and executes
 /// the deterministic mismatch (21, not the clean link's 42).
-// The §2.5.2 dual map is the Linux memfd two-mmap (macOS `mach_vm_remap`
-// is §5 W18): the fixture executes only where its machine code executes,
+// The §2.5.2 dual map is the Linux memfd two-mmap, and macOS with §5 W18's
+// `mach_vm_remap` alias: the fixture executes only where its machine code executes,
 // so the test is the §6 linux-x86-64 lane's (the repo's platform-gate
 // convention, as in `m2_forge_real.rs`).
 #[test]
