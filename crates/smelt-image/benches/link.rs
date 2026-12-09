@@ -67,6 +67,18 @@ fn write_store(path: &Path) -> FileStore {
 }
 
 fn main() {
+    // §2.5.2's dual map is the Linux memfd two-mmap (macOS
+    // `mach_vm_remap` is §5 W18) and the bench asserts executed answers:
+    // on a host the dual map is deferred for, the honest report is the
+    // skip, never a simulated number (§0's environment honesty; the §6
+    // linux-x86-64 lane runs the measurement).
+    if !cfg!(target_os = "linux") {
+        println!(
+            "w16 real store→image link bench: skipped, the §2.5.2 dual map \
+             is deferred on this host (macOS `mach_vm_remap` is §5 W18)"
+        );
+        return;
+    }
     let mut dir = std::env::temp_dir();
     dir.push(format!("smelt-image-bench-link-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
