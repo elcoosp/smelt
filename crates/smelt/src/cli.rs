@@ -25,7 +25,8 @@ pub enum Command {
     /// `smelt run` — the §1.4 run lifecycle: cold path + hot-reload loop
     /// over the in-memory image (M3, real since W20).
     Run,
-    /// `smelt test` — select and run tests from `CodeId` postings (M5).
+    /// `smelt test` — select and run tests from `CodeId` postings through
+    /// the fork-server (M5, real since W27).
     Test,
     /// `smelt watch` — watcher + speculate-on-save (M6).
     Watch,
@@ -68,10 +69,10 @@ impl Command {
     #[must_use]
     pub fn roadmap_row(&self) -> Option<&'static str> {
         match self {
-            Self::Test => Some("M5"),
             Self::Watch => Some("M6"),
             Self::Build { .. }
             | Self::Run
+            | Self::Test
             | Self::Why { .. }
             | Self::Du { .. }
             | Self::Gc
@@ -284,8 +285,9 @@ mod tests {
         // §4.2: the M2 driver slice landed (`build`/`why` are real, like
         // `du` on M1), W20 landed the M3 run lifecycle (`run` is real
         // too), W22 landed the M4 release export (`build --release` is
-        // real — same command, release lifecycle), and W24 landed the gc
-        // command; test/watch still name the rows that own them (M5, M6).
+        // real — same command, release lifecycle), W24 landed the gc
+        // command, and W27 landed the test lifecycle; watch still names
+        // the row that owns it (M6).
         assert_eq!(
             Command::Du {
                 dir: PathBuf::new()
@@ -296,7 +298,7 @@ mod tests {
         assert_eq!(Command::Build { release: false }.roadmap_row(), None);
         assert_eq!(Command::Run.roadmap_row(), None);
         assert_eq!(Command::Gc.roadmap_row(), None);
-        assert_eq!(Command::Test.roadmap_row(), Some("M5"));
+        assert_eq!(Command::Test.roadmap_row(), None);
         assert_eq!(Command::Watch.roadmap_row(), Some("M6"));
     }
 }
