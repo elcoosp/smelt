@@ -17,7 +17,8 @@ use std::path::PathBuf;
 pub enum Command {
     /// `smelt build` — build the crate graph through the driver pool (M2).
     Build,
-    /// `smelt run` — load the in-memory image and execute (M3).
+    /// `smelt run` — the §1.4 run lifecycle: cold path + hot-reload loop
+    /// over the in-memory image (M3, real since W20).
     Run,
     /// `smelt test` — select and run tests from `CodeId` postings (M5).
     Test,
@@ -61,11 +62,10 @@ impl Command {
     #[must_use]
     pub fn roadmap_row(&self) -> Option<&'static str> {
         match self {
-            Self::Run => Some("M3"),
             Self::Gc => Some("M4"),
             Self::Test => Some("M5"),
             Self::Watch => Some("M6"),
-            Self::Build | Self::Why { .. } | Self::Du { .. } | Self::Help => None,
+            Self::Build | Self::Run | Self::Why { .. } | Self::Du { .. } | Self::Help => None,
         }
     }
 }
@@ -240,9 +240,9 @@ mod tests {
 
     #[test]
     fn roadmap_rows_match_the_4_2_table() {
-        // §4.2: the M2 driver slice landed (`build`/`why` are real), so both
-        // must report themselves real like `du` (row M1); run/gc/test/watch
-        // name the rows that still own them (M3–M6).
+        // §4.2: the M2 driver slice landed (`build`/`why` are real, like
+        // `du` on M1), and W20 landed the M3 run lifecycle (`run` is real
+        // too); gc/test/watch name the rows that still own them (M4–M6).
         assert_eq!(
             Command::Du {
                 dir: PathBuf::new()
@@ -251,7 +251,7 @@ mod tests {
             None
         );
         assert_eq!(Command::Build.roadmap_row(), None);
-        assert_eq!(Command::Run.roadmap_row(), Some("M3"));
+        assert_eq!(Command::Run.roadmap_row(), None);
         assert_eq!(Command::Gc.roadmap_row(), Some("M4"));
         assert_eq!(Command::Test.roadmap_row(), Some("M5"));
         assert_eq!(Command::Watch.roadmap_row(), Some("M6"));
