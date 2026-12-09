@@ -131,6 +131,13 @@ pub fn crate_ingots(tcx: TyCtxt<'_>) -> Result<CrateIngots, String> {
     // any of them optimizes.
     let mut lowered = Vec::with_capacity(bodies.len());
     for def in bodies {
+        // Const/static initializers lower to no ingot — the emitter
+        // covers the bodies codegen executes (§2.4.3), and `optimized_mir`
+        // refuses the rest.
+        match tcx.hir_body_const_context(def) {
+            None | Some(rustc_hir::ConstContext::ConstFn) => {}
+            Some(_) => continue,
+        }
         let body = tcx.optimized_mir(def);
         let ssa = lower_body(tcx, def, body)?;
         let compile_id = body_identity(tcx, body);
