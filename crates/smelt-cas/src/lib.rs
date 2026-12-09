@@ -151,7 +151,7 @@ pub use gc::{
 };
 pub use identity::{IDENTITY_LABEL, IdentityRecord, crate_identity_key};
 pub use image::{
-    Binding, EntryHandle, GOT_ENTRY_BYTES, Image, ImageLayout, ImageOp, ImagePlan,
+    Binding, EntryHandle, GOT_ENTRY_BYTES, Image, ImageLayout, ImageOp, ImagePlan, Isa,
     MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,
     MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, TEXT_BASE, drive_image, drive_image_in,
     drive_relayout, hot_patch_schedule, planted_publish_reorder, planted_relayout_stale_publish,
