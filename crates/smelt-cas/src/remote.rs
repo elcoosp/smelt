@@ -20,28 +20,43 @@
 //!
 //! Three checks guard a hit, in order: the record checksum
 //! (`CRC32C(key|tag|payload)`, unkeyed — catches transport corruption), the
-//! signature over the whole entry set (keyed — catches a lying intermediary),
-//! and the sampled recompute (the payload must hash to its key — catches a
-//! lying publisher whose own statement is valid). §3.7's planted-bug controls
-//! live in [`drive_remote`]: skipping the recompute must let a lying
-//! publisher serve wrong bytes, skipping the statement verification must
-//! accept a forged statement at open.
+//! ed25519 signature over the whole entry set and the D-06 header fields
+//! (asymmetric — catches a lying intermediary, and a client holding only the
+//! public key can never forge), and the sampled recompute (the payload must
+//! hash to its key — catches a lying publisher whose own statement is
+//! valid). §3.7's planted-bug controls live in [`drive_remote`]: skipping
+//! the recompute must let a lying publisher serve wrong bytes, skipping the
+//! statement verification must accept a forged statement at open.
 //!
-//! One honest boundary: the plan's statement is "signed"; this seam signs
-//! with keyed BLAKE3, a symmetric MAC, because the crate carries no
-//! public-key dependency. The ordering, the entry-set binding, and the
-//! recompute trust model are the architecture; swapping the MAC for a
-//! public-key signature changes the wire, not the seam.
+//! The statement format is D-06 (§2.2.5, W28): `Statement =
+//! ed25519_sig(server_key, BLAKE3(shard_digest ‖ index_range ‖ expiry_unix ‖
+//! server_id)) ‖ payload`, signed with `ed25519-dalek` (the plan's new
+//! workspace dependency; the baseline keyed-BLAKE3 MAC it replaces was a
+//! same-host integrity check, not a remote signature). The server signs with
+//! its private [`SigningKey`]; clients verify with the public
+//! [`VerifyKey`]. The signature binds the whole entry set (the baseline
+//! decision this seam canonized — any entry byte flips it) and the four
+//! D-06 header fields: the shard's BLAKE3 [`Statement::shard_digest`] (the
+//! whole-payload digest a client that buffers the shard checks with
+//! [`VerifiedStatement::check_shard`]), the [`Statement::index_range`] the
+//! entries address — `fetch` refuses any served range outside it — the
+//! signed [`Statement::expiry_unix`] validity window (`open_statement_at`
+//! refuses a statement past it with [`Error::Expired`], before any byte
+//! fetch), and the publisher's [`Statement::server_id`]. Signing
+//! deterministically (RFC 8032) keeps INV-03: the same entries and header
+//! fields encode to the same wire bytes twice.
 
 use std::path::Path;
 
 use bytemuck::pod_read_unaligned;
+use ed25519_dalek::{Signer, Verifier};
 
 use crate::error::Error;
 use crate::format::{IndexEntry, Key, Tag, align_up, pack_place, unpack_place};
 use crate::segment::entry_crc;
 
-/// Domain label prefixed to every statement signature.
+/// Domain label bound into every statement digest before the ed25519
+/// signature (D-06: the signed message is a domain-separated BLAKE3).
 const LABEL: &str = "smelt remote statement";
 
 /// On-media magic for a statement.
@@ -50,52 +65,131 @@ const STATEMENT_MAGIC: &[u8; 4] = b"SMRS";
 /// On-media magic for a payload shard.
 const SHARD_MAGIC: &[u8; 4] = b"SMRD";
 
-/// Wire version of both buffers.
-const WIRE_VERSION: u32 = 1;
+/// Wire version of both buffers. Version 2 is the D-06 statement: the
+/// ed25519 signature and the `shard_digest`/`index_range`/`expiry`/
+/// `server_id` header fields the baseline's version-1 keyed MAC did not
+/// carry.
+const WIRE_VERSION: u32 = 2;
 
-/// Fixed wire bytes before the first entry: magic, version, count.
-const WIRE_PREFIX: usize = 12;
+/// Fixed wire bytes before the first entry: magic (4), version (4), count
+/// (4), `shard_digest` (32), `index_base` (8), `index_len` (8),
+/// `expiry_unix` (8), `server_id` (16).
+const WIRE_PREFIX: usize = 84;
 
 /// Bytes in one index entry on the wire.
 const ENTRY_LEN: usize = 48;
 
-/// Bytes in one signature.
-const SIGNATURE_LEN: usize = 32;
+/// Bytes in one signature: the ed25519 form (D-06).
+const SIGNATURE_LEN: usize = 64;
 
-/// A symmetric signing key: 32 bytes of keyed-BLAKE3 key material.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SigningKey([u8; 32]);
+/// Bytes in the publisher identity the statement carries.
+const SERVER_ID_LEN: usize = 16;
+
+/// The expiry that never expires: the D-06 `expiry_unix` field when the
+/// publisher does not bound the statement's validity.
+pub const EXPIRY_NONE: u64 = u64::MAX;
+
+/// The publisher's private ed25519 key: 32 bytes of RFC 8032 seed material.
+///
+/// The server holds this; every client verifies statements with the
+/// [`VerifyKey`] it derives. Signing is deterministic (RFC 8032), so the
+/// same statement body signs to the same wire bytes twice (INV-03).
+#[derive(Clone, Debug)]
+pub struct SigningKey(ed25519_dalek::SigningKey);
 
 impl SigningKey {
-    /// Wrap raw key material.
+    /// Wrap raw 32-byte seed material.
     #[must_use]
-    pub const fn from_bytes(raw: [u8; 32]) -> Self {
+    pub fn from_bytes(raw: [u8; 32]) -> Self {
+        Self(ed25519_dalek::SigningKey::from_bytes(&raw))
+    }
+
+    /// Borrow the seed material the key wraps.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
+    /// The public key every client verifies this publisher's statements
+    /// with — the only key material a client ever needs.
+    #[must_use]
+    pub fn verifying_key(&self) -> VerifyKey {
+        VerifyKey(Some(self.0.verifying_key()))
+    }
+
+    /// Sign `digest` (the D-06 signed message: a domain-separated BLAKE3 of
+    /// the statement body) with the private key.
+    fn sign_digest(&self, digest: &[u8; 32]) -> [u8; 64] {
+        self.0.sign(digest).to_bytes()
+    }
+}
+
+/// The publisher's public ed25519 key: the client-side half of D-06.
+///
+/// Verification needs nothing else — a client holding only a `VerifyKey`
+/// can accept or refuse statements, never mint one. A 32-byte array that is
+/// not a valid curve point wraps to a verify key that refuses every
+/// statement (no decompression panic, no acceptance).
+#[derive(Clone, Debug)]
+pub struct VerifyKey(Option<ed25519_dalek::VerifyingKey>);
+
+impl VerifyKey {
+    /// Wrap a 32-byte ed25519 public key.
+    #[must_use]
+    pub fn from_bytes(raw: [u8; 32]) -> Self {
+        Self(ed25519_dalek::VerifyingKey::from_bytes(&raw).ok())
+    }
+
+    /// Borrow the public key bytes; an unusable key reports zeros.
+    #[must_use]
+    pub fn as_bytes(&self) -> [u8; 32] {
+        self.0
+            .as_ref()
+            .map_or([0; 32], ed25519_dalek::VerifyingKey::to_bytes)
+    }
+
+    /// Verify `signature` over `digest`, the D-06 signed message.
+    fn verify_digest(&self, digest: &[u8; 32], signature: &[u8; 64]) -> Result<(), Error> {
+        let key = self.0.as_ref().ok_or(Error::Signature)?;
+        let sig = ed25519_dalek::Signature::from_bytes(signature);
+        key.verify(digest, &sig).map_err(|_| Error::Signature)
+    }
+}
+
+/// The publisher identity the statement carries: 16 bytes naming the
+/// machine or service that signed the shard (D-06's `server_id`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServerId([u8; SERVER_ID_LEN]);
+
+impl ServerId {
+    /// The identity for a publisher that does not carry one.
+    pub const NONE: Self = Self([0; SERVER_ID_LEN]);
+
+    /// Wrap 16 identity bytes.
+    #[must_use]
+    pub const fn from_bytes(raw: [u8; SERVER_ID_LEN]) -> Self {
         Self(raw)
     }
 
-    /// Borrow the raw key material.
+    /// Borrow the identity bytes.
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 32] {
+    pub const fn as_bytes(&self) -> &[u8; SERVER_ID_LEN] {
         &self.0
     }
 }
 
-/// The keyed digest of a statement body: label, length, bytes.
-fn keyed_digest(key: &SigningKey, body: &[u8]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new_keyed(key.as_bytes());
+/// The D-06 signed message: a domain-separated BLAKE3 over the whole
+/// statement body — entries, `shard_digest`, `index_range`, `expiry_unix`,
+/// `server_id`. The plan's `BLAKE3(shard_digest ‖ index_range ‖ expiry_unix
+/// ‖ server_id)` form, extended with the entry set this seam canonized so
+/// any entry byte flips the signature too.
+fn statement_digest(body: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
     hasher.update(LABEL.as_bytes());
     hasher.update(&[0]);
     hasher.update(&u64::try_from(body.len()).unwrap_or(u64::MAX).to_le_bytes());
     hasher.update(body);
     *hasher.finalize().as_bytes()
-}
-
-/// Signature comparison in a single fold, so no byte exits early.
-fn signatures_agree(left: &[u8; 32], right: &[u8; 32]) -> bool {
-    left.iter()
-        .zip(right.iter())
-        .fold(0_u8, |diff, (a, b)| diff | (a ^ b))
-        == 0
 }
 
 /// The paths a publish must not leak: the machine-local roots.
@@ -144,19 +238,31 @@ impl MachineScan {
 }
 
 /// A publisher's signed claim about one shard: the sorted index entries the
-/// remote claims to serve, and the signature over all of them.
+/// remote claims to serve, the D-06 header fields those entries address, and
+/// the ed25519 signature over all of them.
 ///
 /// The statement is the "index served by range" of §2.2.5, handed over once
-/// and verified before the client addresses any payload.
+/// and verified before the client addresses any payload. The signed body
+/// binds the entry set and the D-06 fields — `shard_digest ‖ index_range ‖
+/// expiry_unix ‖ server_id` — so any entry byte or re-stamped header field
+/// flips the signature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Statement {
     entries: Vec<IndexEntry>,
-    signature: [u8; 32],
+    shard_digest: [u8; 32],
+    index_base: u64,
+    index_len: u64,
+    expiry_unix: u64,
+    server_id: ServerId,
+    signature: [u8; 64],
 }
 
 impl Statement {
     /// Build a statement from `entries`. They are sorted by key; duplicate
-    /// keys are a layout error.
+    /// keys are a layout error. The D-06 header fields start unset — no
+    /// shard digest, an empty index range, no expiry, no server id — and
+    /// [`ShardBuilder::finish_for`] stamps them before signing; a
+    /// hand-built statement signs exactly the fields it carries.
     ///
     /// # Errors
     ///
@@ -170,7 +276,12 @@ impl Statement {
         }
         Ok(Self {
             entries,
-            signature: [0_u8; 32],
+            shard_digest: [0; 32],
+            index_base: 0,
+            index_len: 0,
+            expiry_unix: EXPIRY_NONE,
+            server_id: ServerId::NONE,
+            signature: [0; 64],
         })
     }
 
@@ -198,7 +309,63 @@ impl Statement {
         crate::index::lookup(&self.entries, key).is_some()
     }
 
-    /// The canonical signed body: magic, version, count, entries.
+    /// The BLAKE3 digest of the shard the entries address (D-06's
+    /// `shard_digest`). A client that buffers the whole shard pins it with
+    /// [`VerifiedStatement::check_shard`].
+    #[must_use]
+    pub fn shard_digest(&self) -> [u8; 32] {
+        self.shard_digest
+    }
+
+    /// The byte span of the shard the entries address (D-06's
+    /// `index_range`): `(base, len)`. A served range outside it never
+    /// reaches the client.
+    #[must_use]
+    pub fn index_range(&self) -> (u64, u64) {
+        (self.index_base, self.index_len)
+    }
+
+    /// The signed validity window (D-06's `expiry_unix`): unix seconds, or
+    /// [`EXPIRY_NONE`] when the publisher set no bound.
+    #[must_use]
+    pub fn expiry_unix(&self) -> u64 {
+        self.expiry_unix
+    }
+
+    /// The publisher identity (D-06's `server_id`).
+    #[must_use]
+    pub fn server_id(&self) -> ServerId {
+        self.server_id
+    }
+
+    /// The wire length of the signature: the ed25519 form (D-06).
+    #[must_use]
+    pub const fn signature_len(&self) -> usize {
+        SIGNATURE_LEN
+    }
+
+    /// Stamp the D-06 header fields: the shard digest, the index range the
+    /// entries address, the publisher identity, and the expiry. Must run
+    /// before [`sign`](Statement::sign) — the signature binds them. A
+    /// publisher assembling its statement directly (rather than through
+    /// [`ShardBuilder::finish_for`]) stamps the fields it signed.
+    pub fn stamp(
+        &mut self,
+        shard_digest: [u8; 32],
+        index_base: u64,
+        index_len: u64,
+        server_id: ServerId,
+        expiry_unix: u64,
+    ) {
+        self.shard_digest = shard_digest;
+        self.index_base = index_base;
+        self.index_len = index_len;
+        self.server_id = server_id;
+        self.expiry_unix = expiry_unix;
+    }
+
+    /// The canonical signed body: magic, version, count, the D-06 header
+    /// fields, then the entries.
     fn body(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(WIRE_PREFIX + self.entries.len() * ENTRY_LEN);
         out.extend_from_slice(STATEMENT_MAGIC);
@@ -208,31 +375,34 @@ impl Statement {
                 .unwrap_or(u32::MAX)
                 .to_le_bytes(),
         );
+        out.extend_from_slice(&self.shard_digest);
+        out.extend_from_slice(&self.index_base.to_le_bytes());
+        out.extend_from_slice(&self.index_len.to_le_bytes());
+        out.extend_from_slice(&self.expiry_unix.to_le_bytes());
+        out.extend_from_slice(self.server_id.as_bytes());
         for entry in &self.entries {
             out.extend_from_slice(bytemuck::bytes_of(entry));
         }
         out
     }
 
-    /// Sign the statement. The signature binds the whole entry set: any byte
-    /// of any entry flips it.
+    /// Sign the statement with the server's private key. The signature
+    /// binds the whole entry set and every D-06 header field: any byte of
+    /// any of them flips it.
     pub fn sign(&mut self, key: &SigningKey) {
-        self.signature = keyed_digest(key, &self.body());
+        let digest = statement_digest(&self.body());
+        self.signature = key.sign_digest(&digest);
     }
 
-    /// Verify the statement against `key`.
+    /// Verify the statement against the publisher's public key.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Signature`] when the signature does not match the
-    /// body — the plan's "verified **before** a byte is fetched".
-    pub fn verify(&self, key: &SigningKey) -> Result<(), Error> {
-        let expected = keyed_digest(key, &self.body());
-        if signatures_agree(&expected, &self.signature) {
-            Ok(())
-        } else {
-            Err(Error::Signature)
-        }
+    /// Returns [`Error::Signature`] when the signature does not verify —
+    /// the plan's "verified **before** a byte is fetched".
+    pub fn verify(&self, key: &VerifyKey) -> Result<(), Error> {
+        let digest = statement_digest(&self.body());
+        key.verify_digest(&digest, &self.signature)
     }
 
     /// The wire form: body, then signature.
@@ -272,6 +442,16 @@ impl Statement {
         if signature_at != entries_at {
             return Err(Error::Truncated);
         }
+        let mut shard_digest = [0_u8; 32];
+        shard_digest.copy_from_slice(&prefix[12..44]);
+        let mut index_base = [0_u8; 8];
+        index_base.copy_from_slice(&prefix[44..52]);
+        let mut index_len = [0_u8; 8];
+        index_len.copy_from_slice(&prefix[52..60]);
+        let mut expiry_unix = [0_u8; 8];
+        expiry_unix.copy_from_slice(&prefix[60..68]);
+        let mut server_id = [0_u8; SERVER_ID_LEN];
+        server_id.copy_from_slice(&prefix[68..68 + SERVER_ID_LEN]);
         let mut entries = Vec::with_capacity(count);
         for i in 0..count {
             let at = WIRE_PREFIX + i * ENTRY_LEN;
@@ -279,9 +459,17 @@ impl Statement {
                 bytes.get(at..at + ENTRY_LEN).ok_or(Error::Truncated)?,
             ));
         }
-        let mut signature = [0_u8; 32];
+        let mut signature = [0_u8; 64];
         signature.copy_from_slice(bytes.get(signature_at..).ok_or(Error::Truncated)?);
-        Ok(Self { entries, signature })
+        Ok(Self {
+            entries,
+            shard_digest,
+            index_base: u64::from_le_bytes(index_base),
+            index_len: u64::from_le_bytes(index_len),
+            expiry_unix: u64::from_le_bytes(expiry_unix),
+            server_id: ServerId(server_id),
+            signature,
+        })
     }
 }
 
@@ -405,13 +593,33 @@ impl ShardBuilder {
         });
     }
 
-    /// Publish: the payload shard, and the signed statement claiming it.
+    /// Publish: the payload shard, and the signed statement claiming it,
+    /// with the D-06 header fields unset — no server id, no expiry.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Overflow`] when an offset or length does not fit the
     /// wire fields, and the statement build's errors otherwise.
     pub fn finish(self, key: &SigningKey) -> Result<(Statement, Vec<u8>), Error> {
+        self.finish_for(key, ServerId::NONE, EXPIRY_NONE)
+    }
+
+    /// Publish with the D-06 header fields stamped: the publisher identity
+    /// and the expiry (`unix` seconds, or [`EXPIRY_NONE`]). The statement's
+    /// signature binds them, so a client at `now > expiry_unix` refuses the
+    /// statement at open ([`open_statement_at`]) and any re-stamped field
+    /// flips the signature.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Overflow`] when an offset or length does not fit the
+    /// wire fields, and the statement build's errors otherwise.
+    pub fn finish_for(
+        self,
+        key: &SigningKey,
+        server_id: ServerId,
+        expiry_unix: u64,
+    ) -> Result<(Statement, Vec<u8>), Error> {
         let mut records = self.records;
         records.sort_by_key(|staged| staged.key);
         let mut entries = Vec::with_capacity(records.len());
@@ -436,6 +644,13 @@ impl ShardBuilder {
             });
         }
         let mut statement = Statement::build(entries)?;
+        statement.stamp(
+            blake3::hash(&shard).into(),
+            0,
+            u64::try_from(shard.len()).map_err(|_| Error::Overflow)?,
+            server_id,
+            expiry_unix,
+        );
         statement.sign(key);
         Ok((statement, shard))
     }
@@ -515,18 +730,41 @@ impl std::ops::Deref for VerifiedStatement {
     }
 }
 
-/// Parse and verify a statement off the wire. This is the only door to
-/// [`VerifiedStatement`]: §2.2.5, "Signed statement verified **before** a
-/// byte is fetched".
+/// Parse and verify a statement off the wire against the publisher's public
+/// key. This is the only door to [`VerifiedStatement`] that ignores the
+/// clock: §2.2.5, "Signed statement verified **before** a byte is fetched".
+/// A caller that owns a freshness policy pins the signed expiry with
+/// [`open_statement_at`].
 ///
 /// # Errors
 ///
 /// Returns the statement decode's errors, and [`Error::Signature`] when the
 /// signature does not verify under `key`.
-pub fn open_statement(wire: &[u8], key: &SigningKey) -> Result<VerifiedStatement, Error> {
+pub fn open_statement(wire: &[u8], key: &VerifyKey) -> Result<VerifiedStatement, Error> {
     let statement = Statement::decode(wire)?;
     statement.verify(key)?;
     Ok(VerifiedStatement { statement })
+}
+
+/// [`open_statement`], plus the D-06 expiry: a statement whose signed
+/// `expiry_unix` is before `now_unix` is refused at open — before any byte
+/// fetch — with [`Error::Expired`]. `now_unix == expiry_unix` still serves:
+/// the window is "valid until".
+///
+/// # Errors
+///
+/// Returns [`open_statement`]'s errors, and [`Error::Expired`] when the
+/// statement's signed validity window has closed at `now_unix`.
+pub fn open_statement_at(
+    wire: &[u8],
+    key: &VerifyKey,
+    now_unix: u64,
+) -> Result<VerifiedStatement, Error> {
+    let verified = open_statement(wire, key)?;
+    if now_unix > verified.statement.expiry_unix() {
+        return Err(Error::Expired);
+    }
+    Ok(verified)
 }
 
 /// The planted-bug lever: decode a statement without verifying it. The
@@ -539,20 +777,39 @@ pub(crate) fn open_statement_unverified(wire: &[u8]) -> Result<VerifiedStatement
 }
 
 impl VerifiedStatement {
+    /// Pin the whole shard against the D-06 signed `shard_digest`: a client
+    /// that buffers the shard checks the publisher's claim about every byte
+    /// it will range-read. Range reads alone stay the plan's hot path; this
+    /// is the whole-payload audit a client may run once per shard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Integrity`] when the shard's BLAKE3 does not match
+    /// the signed digest.
+    pub fn check_shard(&self, shard: &[u8]) -> Result<(), Error> {
+        if blake3::hash(shard).as_bytes() == &self.statement.shard_digest {
+            Ok(())
+        } else {
+            Err(Error::Integrity)
+        }
+    }
+
     /// Fetch `key` from `shard`: one range read for the payload, checks in
-    /// the plan's order — record checksum over the wire bytes, then (for a
-    /// cold-tier record, marked by [`crate::COLD_BIT`] in the entry's place)
-    /// the decompression, then the sampled recompute over the decompressed
-    /// payload.
+    /// the plan's order — the served range must lie inside the signed
+    /// index range, then the record checksum over the wire bytes, then
+    /// (for a cold-tier record, marked by [`crate::COLD_BIT`] in the
+    /// entry's place) the decompression, then the sampled recompute over
+    /// the decompressed payload.
     ///
     /// # Errors
     ///
     /// Returns [`Error::BadMagic`] when the shard header is wrong,
     /// [`Error::Integrity`] when the shard's record count disagrees with the
-    /// statement or the record checksum fails, [`Error::Truncated`] when the
-    /// payload range is short, [`Error::Cold`] when a cold frame does not
-    /// decompress, and [`Error::Recompute`] when a sampled hit's payload
-    /// does not hash to its key.
+    /// statement, the record checksum fails, or the served range escapes
+    /// the signed index range, [`Error::Truncated`] when the payload range
+    /// is short, [`Error::Cold`] when a cold frame does not decompress, and
+    /// [`Error::Recompute`] when a sampled hit's payload does not hash to
+    /// its key.
     pub fn fetch(
         &self,
         shard: &[u8],
@@ -578,8 +835,16 @@ impl VerifiedStatement {
         };
         let entry = &self.statement.entries[index];
         let (offset, tag) = unpack_place(entry.place);
+        let offset_u64 = offset;
         let offset = usize::try_from(offset).map_err(|_| Error::Overflow)?;
         let len = usize::try_from(entry.len).map_err(|_| Error::Overflow)?;
+        // The signed index range bounds every served range: the client
+        // never reads past the span the publisher signed (D-06).
+        let (base, span) = self.statement.index_range();
+        let end = u128::from(offset_u64) + u128::from(entry.len);
+        if offset_u64 < base || end > u128::from(base) + u128::from(span) {
+            return Err(Error::Integrity);
+        }
         // The plan's range read: one bounded slice, never a shard scan.
         let payload = shard.get(offset..offset + len).ok_or(Error::Truncated)?;
         let record_key = Key::from_bytes(entry.key);
@@ -691,6 +956,7 @@ pub fn drive_remote(ops: &[RemoteOp], verify: bool, recompute: bool) -> RemoteRe
         Recompute::Never
     };
     let signing = SigningKey::from_bytes(*ORACLE_SIGNING);
+    let verifying = signing.verifying_key();
     let mut builder = Some(ShardBuilder::new(MachineScan::with_denied(vec![
         ORACLE_MACHINE_ROOT.to_vec(),
     ])));
@@ -747,7 +1013,7 @@ pub fn drive_remote(ops: &[RemoteOp], verify: bool, recompute: bool) -> RemoteRe
                     continue;
                 };
                 let opened = if verify {
-                    open_statement(built_wire, &signing)
+                    open_statement(built_wire, &verifying)
                 } else {
                     open_statement_unverified(built_wire)
                 };
@@ -756,7 +1022,7 @@ pub fn drive_remote(ops: &[RemoteOp], verify: bool, recompute: bool) -> RemoteRe
                 };
                 if !verify
                     && let Ok(statement) = Statement::decode(built_wire)
-                    && statement.verify(&signing).is_err()
+                    && statement.verify(&verifying).is_err()
                 {
                     // The lever skipped the check; a statement that would not
                     // have verified counts as accepted unverified.
@@ -884,15 +1150,21 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        MachineScan, Recompute, RemoteViolation, ShardBuilder, SigningKey, drive_remote,
-        open_statement, planted_remote_recompute, planted_remote_signature, remote_forge_schedule,
-        remote_schedule,
+        EXPIRY_NONE, MachineScan, Recompute, RemoteViolation, ServerId, ShardBuilder, SigningKey,
+        Statement, VerifiedStatement, VerifyKey, drive_remote, open_statement,
+        planted_remote_recompute, planted_remote_signature, remote_forge_schedule, remote_schedule,
+        shard_header,
     };
     use crate::error::Error;
-    use crate::format::{Key, Tag};
+    use crate::format::{Key, Tag, pack_place};
 
     fn key() -> SigningKey {
         SigningKey::from_bytes(*b"unit test signing key material 3")
+    }
+
+    /// The client half of `key()`: the D-06 verify key the tests open with.
+    fn verify() -> VerifyKey {
+        key().verifying_key()
     }
 
     #[test]
@@ -945,20 +1217,94 @@ mod tests {
         // refused before the signature is even considered. Bytes inside the
         // signed body or the signature flip the signature itself.
         assert_eq!(
-            open_statement(&flip(&wire, 0), &key()).unwrap_err(),
+            open_statement(&flip(&wire, 0), &verify()).unwrap_err(),
             Error::BadMagic
         );
         assert_eq!(
-            open_statement(&flip(&wire, 8), &key()).unwrap_err(),
+            open_statement(&flip(&wire, 8), &verify()).unwrap_err(),
             Error::Truncated
         );
         for at in [super::WIRE_PREFIX + 4, wire.len() - 1] {
             assert_eq!(
-                open_statement(&flip(&wire, at), &key()).unwrap_err(),
+                open_statement(&flip(&wire, at), &verify()).unwrap_err(),
                 Error::Signature,
                 "byte {at}"
             );
         }
+    }
+
+    #[test]
+    fn fetch_refuses_a_range_outside_the_signed_index_span() {
+        // D-06 signs the index range: a client never serves a payload range
+        // the publisher's signed span does not cover, even when the entry
+        // checksum is honest. The lever stamps a span that stops short of
+        // the entry's range and signs it — the publisher's own mistake, not
+        // an interceptor's rewrite (that path is the forge control's).
+        let alpha = Key::of(b"alpha");
+        let tag = Tag::Blob.pack(false);
+        let entry = crate::format::IndexEntry {
+            key: *alpha.as_bytes(),
+            place: pack_place(16, tag).unwrap(),
+            len: 5,
+            crc: crate::segment::entry_crc(&alpha, tag, b"alpha"),
+        };
+        let mut statement = Statement::build(vec![entry]).unwrap();
+        // The shard is header (16) + payload; the signed span claims only
+        // the first 8 bytes of it.
+        let shard_len: u64 = 16 + 5;
+        statement.stamp(
+            *b"digest-placeholder-does-not-bind",
+            0,
+            8,
+            ServerId::NONE,
+            EXPIRY_NONE,
+        );
+        statement.sign(&key());
+        let verified = VerifiedStatement { statement };
+        let mut shard = shard_header(1).unwrap();
+        shard.extend_from_slice(b"alpha");
+
+        assert_eq!(
+            verified
+                .fetch(&shard, &alpha, &Recompute::Never)
+                .unwrap_err(),
+            Error::Integrity
+        );
+        // The same span covering the range serves (the digest is not the
+        // fetch-time check; `check_shard` is).
+        let mut ok = Statement::build(vec![entry]).unwrap();
+        ok.stamp(
+            *b"digest-placeholder-does-not-bind",
+            0,
+            shard_len,
+            ServerId::NONE,
+            EXPIRY_NONE,
+        );
+        ok.sign(&key());
+        let ok = VerifiedStatement { statement: ok };
+        let hit = ok
+            .fetch(&shard, &alpha, &Recompute::Never)
+            .unwrap()
+            .expect("the covered range serves");
+        assert_eq!(hit.bytes, b"alpha");
+    }
+
+    #[test]
+    fn check_shard_pins_the_whole_payload_against_the_signed_digest() {
+        // D-06's shard_digest: a client that buffers the shard audits every
+        // byte of it against the signed digest, once, without paying it per
+        // range read.
+        let mut builder = ShardBuilder::new(MachineScan::default());
+        builder
+            .push(Key::of(b"alpha"), Tag::Blob.pack(false), b"alpha")
+            .unwrap();
+        let (statement, shard) = builder.finish(&key()).unwrap();
+        let verified = open_statement(&statement.encode(), &verify()).unwrap();
+        assert_eq!(verified.check_shard(&shard), Ok(()));
+        let mut corrupted = shard.clone();
+        let at = corrupted.len() - 1;
+        corrupted[at] ^= 0xFF;
+        assert_eq!(verified.check_shard(&corrupted), Err(Error::Integrity));
     }
 
     fn flip(wire: &[u8], at: usize) -> Vec<u8> {
