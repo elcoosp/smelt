@@ -66,6 +66,16 @@
 //!   issued — the journal records the degradation, and
 //!   [`planted_sync_core_skip`] proves the oracle catches a publish that
 //!   skips the step while the kernel supports it ([`sync_core_pipelines`]).
+//! * **The patch dialect is a property of the link** (§2.5.3, §5 W19):
+//!   every image composes its relocation bytes for one ISA
+//!   ([`Isa::Aarch64`] by default, the plan's primary target; the
+//!   `with_isa` builder selects [`Isa::X86_64`]). The x86-64 dialect
+//!   patches the §2.5.3 `CALL rel32` form for direct calls and the
+//!   `MOV r64,[RIP+disp32]` form for rodata pointers, and refuses the
+//!   kinds §2.5.3 gives no x86-64 encoder for with [`Error::Layout`] —
+//!   `m3_x86_64.rs` (the W19 acceptance, the Linux x86-64 lane) holds the
+//!   base words and the executed answers. The §2.5.4 publish order and
+//!   the §2.5.1 regions are ISA-neutral.
 //! * **macOS `mach_vm_remap` is deferred**: the dual map here is the Linux
 //!   `memfd` form; non-Linux hosts get the RAM core ([`Image::in_memory`]),
 //!   which drives the same patch/publish logic the soundness oracle checks.
@@ -109,6 +119,29 @@ const CACHE_LINE: usize = 64;
 
 /// Length of the soundness-oracle fixture: `mov eax, imm32; ret`.
 const FIXTURE_LEN: usize = 6;
+
+/// Bytes of the x86-64 `MOV r64,[RIP+disp32]`. §2.5.3.
+const MOV_RIP_BYTES: usize = 7;
+
+/// The §2.5.3 patching dialect a link composes its relocations for.
+///
+/// §2.5.3 states the `AArch64` encodings ("assert these base words in
+/// tests") and the x86-64 RIP-relative pair ("`CALL rel32` =
+/// `0xE8 || le32(target-(pc+5))`; `MOV r64,[RIP+disp32]` = `REX.W + 0x8B +
+/// ModRM(00,reg,101) || le32(target-(pc+7))`"); §5 W19 owns the x86-64
+/// seam ("x86-64 RIP-relative patching + lane"). The dialect only changes
+/// the bytes a relocation patches: the §2.5.4 publish order and the
+/// §2.5.1 regions are ISA-neutral, and a kind the chosen dialect has no
+/// encoder for is refused with [`Error::Layout`] — the same honest
+/// refusal the `LdrLit` rejection established.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Isa {
+    /// `AArch64` (§2.5.3's primary target; the default dialect).
+    #[default]
+    Aarch64,
+    /// x86-64 (§2.5.3's RIP-relative pair; §5 W19's lane).
+    X86_64,
+}
 
 /// The region capacities of an image. §2.5.1's dev table is [`ImagePlan::dev`];
 /// any capacities keep the same region ordering.
@@ -351,6 +384,10 @@ pub struct Image {
     plan: ImagePlan,
     layout: ImageLayout,
     backing: Backing,
+    /// The §2.5.3 dialect the relocation patches compose for (W19). The
+    /// default is the plan's primary target (`AArch64`); the dialect only
+    /// changes the bytes a patch writes, never the publish order.
+    isa: Isa,
     /// Next free offset inside the slots region (byte cursor).
     slot_cursor: usize,
     /// Next free offset inside the rodata region.
@@ -390,6 +427,7 @@ impl Image {
             },
             plan,
             layout,
+            isa: Isa::default(),
             slot_cursor: 0,
             rodata_cursor: 0,
             got_cursor: 0,
@@ -425,6 +463,7 @@ impl Image {
                 },
                 plan,
                 layout,
+                isa: Isa::default(),
                 slot_cursor: 0,
                 rodata_cursor: 0,
                 got_cursor: 0,
@@ -457,6 +496,26 @@ impl Image {
         self.layout
     }
 
+    /// The image's §2.5.3 patching dialect — the ISA the relocation bytes
+    /// compose for (§5 W19: "x86-64 RIP-relative patching + lane"). Set at
+    /// construction through [`Image::with_isa`]; the default is the plan's
+    /// primary target ([`Isa::Aarch64`]).
+    #[must_use]
+    pub fn isa(&self) -> Isa {
+        self.isa
+    }
+
+    /// Select the §2.5.3 patching dialect: every relocation this image
+    /// patches — at link, hot-patch, and relayout time — composes the
+    /// chosen ISA's encodings, and a kind the dialect has no encoder for
+    /// is refused with [`Error::Layout`]. The §2.5.4 publish order and the
+    /// §2.5.1 regions are ISA-neutral.
+    #[must_use]
+    pub fn with_isa(mut self, isa: Isa) -> Self {
+        self.isa = isa;
+        self
+    }
+
     /// Link an ingot: allocate a fresh slot and GOT entry, copy the code into
     /// the slot through the RW view, append the rodata, patch the relocations
     /// with the §2.5.3 encoders, clean the icache over the slot, and publish
@@ -469,7 +528,8 @@ impl Image {
     /// [`Error::Full`] when the slots, rodata, or GOT region is exhausted,
     /// [`Error::NotFound`] when a relocation names a symbol this image has not
     /// bound, [`Error::Layout`] when a relocation claims an encoding this seam
-    /// does not implement ([`RelocKind::LdrLit`]) or does not fit its site,
+    /// does not implement ([`RelocKind::LdrLit`], and every kind the image's
+    /// [`Isa`] dialect has no §2.5.3 encoder for) or does not fit its site,
     /// and [`Error::Overflow`] when an offset does not fit.
     pub fn link(&mut self, ingot: &Ingot) -> Result<Binding, Error> {
         let symbol = ingot.header().symbol;
@@ -983,9 +1043,43 @@ impl Image {
             .slot_addr
             .checked_add(u64::try_from(code_off).map_err(|_| Error::Overflow)?)
             .ok_or(Error::Overflow)?;
-        match kind {
+        match (self.isa, kind) {
+            // x86-64 dialect (§2.5.3's RIP-relative pair, §5 W19): both
+            // direct-call kinds patch the plan's "CALL rel32 =
+            // `0xE8 || le32(target-(pc+5))`" — the x86-64 form is a direct
+            // call, so the record's GOT-indirect `AdrpLdrGot` trampoline
+            // has no x86-64 encoder (refused below).
+            (Isa::Aarch64, RelocKind::RipRel)
+            | (Isa::X86_64, RelocKind::Bl | RelocKind::RipRel) => {
+                let target = self.resolve(reloc.target)?;
+                let bytes = x86_64::call(site, target.slot_addr);
+                self.write_bytes(binding, site, CALL_BYTES, &bytes)
+            }
+            // §2.5.3: "rodata address: `adrp` + `add(rd, rd, target & 0xFFF)`"
+            // (AArch64); the x86-64 dialect patches the same §2.5.6
+            // `RodataPtr` record as the plan's "MOV r64,[RIP+disp32] =
+            // `REX.W + 0x8B + ModRM(00,reg,101) || le32(target-(pc+7))`" —
+            // the pointer lands in register 0 (RAX), the encoding's reg
+            // index.
+            (Isa::X86_64, RelocKind::RodataPtr) => {
+                let bound = self.bound.get(&binding.symbol).ok_or(Error::NotFound)?;
+                let addr = bound
+                    .rod_addr
+                    .checked_add(reloc.target)
+                    .ok_or(Error::Overflow)?;
+                let bytes = x86_64::load_rip(0, site, addr);
+                self.write_bytes(binding, site, MOV_RIP_BYTES, &bytes)
+            }
+            // §2.5.3 gives the x86-64 dialect only the two RIP-relative
+            // forms above; the GOT-indirect trampoline, the direct branch,
+            // and the ADRP+ADD pair are `AArch64` encodings, and `LdrLit`
+            // has no encoder at all (either dialect). Refusing with
+            // [`Error::Layout`] keeps the plan's "never invent a second
+            // format" honesty on the new dialect.
+            (Isa::X86_64, RelocKind::AdrpLdrGot | RelocKind::B | RelocKind::AdrpAdd)
+            | (_, RelocKind::LdrLit) => Err(Error::Layout),
             // §2.5.1 invariant 1: calls reach their target through the GOT.
-            RelocKind::Bl | RelocKind::AdrpLdrGot => {
+            (Isa::Aarch64, RelocKind::Bl | RelocKind::AdrpLdrGot) => {
                 let target = self.resolve(reloc.target)?;
                 let got_addr = self.got_addr(target.got_entry)?;
                 self.write_words(
@@ -1000,7 +1094,7 @@ impl Image {
                 )
             }
             // Direct branch to the bound slot (intra-image control flow).
-            RelocKind::B => {
+            (Isa::Aarch64, RelocKind::B) => {
                 let target = self.resolve(reloc.target)?;
                 self.write_words(
                     binding,
@@ -1010,7 +1104,7 @@ impl Image {
                 )
             }
             // §2.5.3: "rodata address: `adrp` + `add(rd, rd, target & 0xFFF)`".
-            RelocKind::AdrpAdd | RelocKind::RodataPtr => {
+            (Isa::Aarch64, RelocKind::AdrpAdd | RelocKind::RodataPtr) => {
                 let bound = self.bound.get(&binding.symbol).ok_or(Error::NotFound)?;
                 let addr = bound
                     .rod_addr
@@ -1025,15 +1119,6 @@ impl Image {
                         aarch64::add(8, 8, u32::try_from(addr & 0xFFF).unwrap_or(0)),
                     ],
                 )
-            }
-            // §2.5.3 defines no LdrLit encoder; the record claims a layout
-            // this seam does not accept.
-            RelocKind::LdrLit => Err(Error::Layout),
-            // §2.5.3: "CALL rel32: 0xE8 || le32(target-(pc+5))".
-            RelocKind::RipRel => {
-                let target = self.resolve(reloc.target)?;
-                let bytes = x86_64::call(site, target.slot_addr);
-                self.write_bytes(binding, site, CALL_BYTES, &bytes)
             }
         }
     }
