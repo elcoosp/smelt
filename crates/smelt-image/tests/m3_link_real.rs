@@ -145,6 +145,7 @@ fn corpus_two_evidence(dir: &Path) -> FileStore {
         // The D-04 v1 subset's arithmetic is unchecked word ops (see the
         // W12 acceptance): overflow-checked MIR records a fallback reason.
         flags: vec!["-Cdebug-assertions=no".to_owned()],
+        profile: smelt_cas::Profile::Dev,
     })
     .expect("the CORPUS-2 build succeeds");
     assert!(
