@@ -103,6 +103,7 @@ fn build(root: &Path, driver: &Path, plugin: &Path) -> smelt_driver::BuildReport
         driver: Some(driver.to_path_buf()),
         plugin: Some(plugin.to_path_buf()),
         flags: Vec::new(),
+        profile: smelt_cas::Profile::Dev,
     })
     .expect("the checkout builds through the pool")
 }
