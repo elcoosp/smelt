@@ -26,6 +26,7 @@ stable seams on stable Rust.
 | §3.1–3.3 | Proc-macro sandbox, build-script rerun, native `cc` keying contracts | `drive_sandbox`, `drive_rerun`, `drive_native` |
 | §3.7 | DST oracles with planted-bug controls | `planted_*` across modules |
 | §4.2 | Launch-gate bounds harness | `drive_bounds`, `BoundsReport` |
+| §2.4.2, §1.4 step 2 | Behaviour identity from live MIR + code→tests postings + selection: per-body compile-key→`CodeId` bindings, the `#[test]` items' entered sets (the harness's inert `rustc_test_marker`), cross-crate callees resolved from the dependency's record | `CodeId`, `Postings`, `SelectionRecord`, `select`, `selection_key`, `crate_selection` |
 
 Every concurrent or durable component is a sans-IO decision core driven by a
 deterministic oracle (`drive_*`) with a planted-bug control (`planted_*`)
@@ -177,6 +178,7 @@ cargo run -p smelt-image --example relayout_demo   # the W21 slot-overflow relay
 cargo run -p smelt-driver --example metadata_bridge_demo  # the W08 live bridge demo
 cargo run -p smelt-driver --example incremental_demo      # the W09 warm dep-graph demo
 cargo run -p smelt-codegen --example identity_demo        # the W10b identity record demo
+cargo run -p smelt-codegen --example selection_demo       # the W26 selection record + postings demo
 cargo run -p smelt-codegen --example forge_ingots_demo    # the W12/W13 ingot-record + tier demo
 ```
 
