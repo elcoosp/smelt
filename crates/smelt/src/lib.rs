@@ -8,16 +8,17 @@
 //!
 //! §2.1 assigns this crate the command surface and the coordinator role.
 //! This module tree is that surface: it parses argv into the plan's seven
-//! commands and executes them against the `smelt-cas` seams. Per §4.2 the
-//! rows land in order, so exactly one command is real today and the others
-//! refuse by naming the roadmap row that owns them:
+//! commands and executes them against the `smelt-cas` and `smelt-image`
+//! seams. Per §4.2 the rows land in order, so the commands whose rows have
+//! landed are real and the others refuse by naming the roadmap row that
+//! owns them:
 //!
 //! | command | status | row |
 //! | --- | --- | --- |
 //! | `smelt du [dir]` | real: walks the tree and reports §1.4 accounting | M1 |
 //! | `smelt build` | real: compiles the unit graph through the worker pool (§1.4 steps 1–6, slice 1: lib units, stock LLVM) | M2 |
 //! | `smelt why [crate]` | real: diffs the two latest generations' recorded reads | M2 |
-//! | `smelt run` | refuses; needs the in-memory image | M3 |
+//! | `smelt run` | real: cold path + hot-reload loop — builds, links the emitted ingots into the §2.5.1 dev image, executes through the §2.5.4 GOT publish; the loop rebuilds and hot-patches per watcher delta (§5 W20) | M3 |
 //! | `smelt gc` | refuses; needs release-path roots | M4 |
 //! | `smelt test` | refuses; needs `CodeId` postings | M5 |
 //! | `smelt watch` | refuses; needs the watcher + speculation | M6 |
@@ -43,7 +44,9 @@ extern crate rustc_target;
 pub mod build;
 pub mod cli;
 pub mod du;
+pub mod run;
 pub mod why;
 
 pub use cli::{Command, ParseError, parse};
 pub use du::DuReport;
+pub use run::{CycleReport, ExecutedAnswer, ReloadAudit, ReloadStep, RunError, RunSession};
