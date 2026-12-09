@@ -205,7 +205,12 @@ fn write_crate_store(dir: &Path, name: &str, ingots: &[Ingot]) -> FileStore {
 /// with the "link ≤1.2 ms serial / 10k fns" budget recorded (INV-12: the
 /// tuple is printed; the sandbox is development class, so the hard gate
 /// holds the plan's order of magnitude, not the REF-class p99).
+// The §2.5.2 dual map is the Linux memfd two-mmap (macOS `mach_vm_remap`
+// is §5 W18): the fixture executes only where its machine code executes,
+// so the test is the §6 linux-x86-64 lane's (the repo's platform-gate
+// convention, as in `m2_forge_real.rs`).
 #[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn ten_thousand_synthetic_ingots_link_and_execute() {
     let dir = scratch("link-10k");
     let ingots: Vec<Ingot> = (1..=10_000u64).map(leaf_ingot).collect();
@@ -271,7 +276,12 @@ fn ten_thousand_synthetic_ingots_link_and_execute() {
 /// §5 W16: "CORPUS-2's liba entry runs via GOT trampoline" — the real
 /// compile path's ingots load through the crate seam and execute through
 /// the §2.5.4 publish, including libb's cross-crate call.
+// The §2.5.2 dual map is the Linux memfd two-mmap (macOS `mach_vm_remap`
+// is §5 W18): the fixture executes only where its machine code executes,
+// so the test is the §6 linux-x86-64 lane's (the repo's platform-gate
+// convention, as in `m2_forge_real.rs`).
 #[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn corpus_two_liba_entry_runs_through_the_got_trampolines() {
     let dir = scratch("corpus-2");
     let store = corpus_two_evidence(&dir);
@@ -340,7 +350,12 @@ fn stripped_of_relocs(ingot: &Ingot, key: Key) -> Ingot {
 /// link (the compile identity is untouched — the bug is the link step's),
 /// so the reserved nop span survives unpatched and the executed answer
 /// differs from the clean link's 34.
+// The §2.5.2 dual map is the Linux memfd two-mmap (macOS `mach_vm_remap`
+// is §5 W18): the fixture executes only where its machine code executes,
+// so the test is the §6 linux-x86-64 lane's (the repo's platform-gate
+// convention, as in `m2_forge_real.rs`).
 #[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn a_skipped_reloc_executes_a_mismatch() {
     let dir = scratch("control");
     let store = corpus_two_evidence(&dir);
