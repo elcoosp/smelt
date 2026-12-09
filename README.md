@@ -21,7 +21,7 @@ stable seams on stable Rust.
 | §2.4.5 | Per-crate LLVM fallback record | `drive_fallback` |
 | §2.5 | Image runtime: layout, dual-map W^X, encoders, publish ordering, §2.5.5 slot-overflow relayout, unwind/stackmap registration | `Image`, `ImagePlan`, `drive_image`, `drive_relayout`, `relayout_schedule` |
 | §2.5.4 | Sync-core membarrier publish step (Linux) | `sync_core_pipelines`, `Image::publish_journal` |
-| §2.5.6 | Ingot record (code, relocs, rodata, unwind, stackmap) + release export + incremental `clonefile(prev)` + changed pages | `Ingot`, `IngotBuilder`, `Reloc`, `Release`, `Link`, `incremental_export` |
+| §2.5.6 | Ingot record (code, relocs, rodata, unwind, stackmap) + release export + incremental `clonefile(prev)` + changed pages | `Ingot`, `IngotBuilder`, `Reloc`, `Release`, `Link`, `export_cold`, `ingots_of`, `incremental_export` |
 | §3.1–3.3 | Proc-macro sandbox, build-script rerun, native `cc` keying contracts | `drive_sandbox`, `drive_rerun`, `drive_native` |
 | §3.7 | DST oracles with planted-bug controls | `planted_*` across modules |
 | §4.2 | Launch-gate bounds harness | `drive_bounds`, `BoundsReport` |
@@ -61,12 +61,21 @@ processes and Chase-Lev deques, `kqueue`).
   the unit's `Flags` read-list group. Nightly + `rustc-dev` (pinned in
   `rust-toolchain.toml`).
 - `crates/smelt/` — the CLI + coordinator (§2.1): `smelt du [dir]` (row M1),
-  `smelt build` / `smelt why [crate]` (row M2 slice 1), and `smelt run`
+  `smelt build` / `smelt why [crate]` (row M2 slice 1), `smelt run`
   (row M3, W20: the cold path loads the emitted ingots into the §2.5.1
   dev image and executes through the §2.5.4 GOT publish; the hot-reload
   loop rebuilds per watcher delta and hot-patches — running readers see
-  new code through unchanged GOT entries) over the `smelt-cas` and
-  `smelt-image` seams; the pending commands name their roadmap row.
+  new code through unchanged GOT entries), and `smelt build --release`
+  (row M4, W22: the same §1.4 lifecycle at the release profile — the
+  release-tier `-Copt-level=2` flags and the release-profile unit slice —
+  exporting the emitted ingots as the §2.5.6 compact-layout release image
+  through the one-`pwritev`-pass cold write; since W23 the next export is
+  incremental, the previous release cloned and only the changed pages
+  written, staged and verified before the rename; `smelt::release::
+  execute_artifact` reopens the exported file — its bytes are the only
+  code source — and executes through the §2.5.4 GOT publish) over the
+  `smelt-cas` and `smelt-image` seams; the pending commands name their
+  roadmap row.
 - `crates/smelt/fixtures/two_crate/` — the 2-crate fixture the M2 slice-1
   acceptance compiles through real workers.
 - `crates/smelt-codegen/` — the one backend (§2.4, orders W11/W08/W10b/
@@ -117,7 +126,13 @@ processes and Chase-Lev deques, `kqueue`).
   since W21 the §2.5.5 relayout follow-through and the D-08 host edge
   (`unwind` registers the image's `.eh_frame` FDE chains with the host
   unwinder — `__register_frame` on Linux — so a backtrace through a
-  patched frame resolves; `relayout_demo` walks the whole loop).
+  patched frame resolves; `relayout_demo` walks the whole loop). Since
+  W22 the crate owns the release artifact's execution edge
+  (`link_release`): the §2.5.6 release image the cold export wrote is
+  parsed record by record, vouched for by the compile key each header
+  carries, and linked in the deterministic callee-first order the
+  artifact's own call graph induces — the exported bytes are the only
+  code source.
 
 ## Commands
 
@@ -132,10 +147,12 @@ cargo run -p smelt-image --example macos_alias_demo        # the W18 macOS alias
 
 cargo run -p smelt -- du <dir>          # §1.4 filesystem accounting (M1)
 cargo run -p smelt -- build             # compile the unit graph through the worker pool (M2 slice 1)
+cargo run -p smelt -- build --release   # the release lifecycle: build, export the §2.5.6 release image (M4, W22/W23)
 cargo run -p smelt -- why [crate]       # explain a rerun from recorded reads (M2 slice 1)
 cargo run -p smelt -- run               # §1.4 run lifecycle: build → image → execute, hot-reload per save (M3, W20)
 cargo run -p smelt --example du_command_demo      # the du command surface demo
 cargo run -p smelt --example run_demo             # the W20 cold path + one hot-reload cycle
+cargo run -p smelt --example release_export_demo  # the W22 cold export + the W23 incremental cycle
 
 cargo run -p xtask -- corpus gen --crates 50 --loc 10000 --fanin 3  # §4.3 CORPUS-50 (W02)
 cargo run -p xtask -- bounds --check          # run the cas benches, record perf/bounds.json (W02)
