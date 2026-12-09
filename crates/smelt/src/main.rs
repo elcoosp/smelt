@@ -23,6 +23,7 @@ use std::fmt::Write as _;
 use smelt::build;
 use smelt::cli::{self, Command, ParseError};
 use smelt::du::DuReport;
+use smelt::release;
 use smelt::run;
 use smelt::why;
 
@@ -56,7 +57,17 @@ fn dispatch(argv: &[OsString]) -> i32 {
                 1
             }
         },
-        Command::Build => match build::run() {
+        Command::Build { release: false } => match build::run() {
+            Ok(report) => {
+                print!("{report}");
+                0
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                1
+            }
+        },
+        Command::Build { release: true } => match release::run() {
             Ok(report) => {
                 print!("{report}");
                 0
@@ -116,6 +127,10 @@ fn help() -> String {
     let _ = writeln!(
         text,
         "  build        build the crate graph through the driver pool (real, M2 slice 1)"
+    );
+    let _ = writeln!(
+        text,
+        "  build --release  the release lifecycle: build, export the §2.5.6 release image (real, M4 — §5 W22)"
     );
     let _ = writeln!(
         text,
