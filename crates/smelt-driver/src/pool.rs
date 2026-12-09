@@ -610,6 +610,11 @@ pub struct BuildRequest {
     /// unchecked word ops), and W13's release tier passes
     /// `-Copt-level=2`. Empty by default: the stock argv is unchanged.
     pub flags: Vec<String>,
+    /// The profile axis the build compiles (§1.4: the unit DAG is
+    /// `package × profile × target`; the ingest produces a lib unit per
+    /// profile). The scheduler slices the graph to this profile's units.
+    /// Dev by default — the W06 slice-1 behavior every prior caller gets.
+    pub profile: Profile,
 }
 
 /// The build engine (§1.4 steps 1–6, slice 1): ingest, decide, schedule,
@@ -622,11 +627,17 @@ pub struct BuildRequest {
 /// for storage failures.
 pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     let graph = ingest_fixture(&request.root)?;
-    let lib_units = schedule(&graph);
+    let lib_units = schedule(&graph, request.profile);
 
     let smelt_dir = request.root.join("target/smelt");
     fs::create_dir_all(&smelt_dir).map_err(|error| io_error("the build dir failed", &error))?;
-    let out_dir = smelt_dir.join("out");
+    // One out dir per profile: the rlib file name carries no profile
+    // (`lib<name>.rlib`), so dev and release builds of one root must not
+    // overwrite each other's artifact of record (§1.4's profile axis).
+    let out_dir = smelt_dir.join(match request.profile {
+        Profile::Dev => "out",
+        Profile::Release => "out-release",
+    });
     fs::create_dir_all(&out_dir).map_err(|error| io_error("the out dir failed", &error))?;
     let arena_path = smelt_dir.join("arena.cas");
     let records_path = smelt_dir.join("records.cas");
@@ -937,18 +948,18 @@ fn workspace_members(root: &Path) -> Result<Vec<String>, DriverError> {
         .collect())
 }
 
-/// The workspace lib units in dependency order (a DFS post-order over the
-/// unit graph's edges).
-fn schedule(graph: &Graph) -> Vec<usize> {
+/// The workspace lib units of `profile` in dependency order (a DFS
+/// post-order over the unit graph's edges; §1.4: the unit DAG is
+/// `package × profile × target`, and the ingest produces a lib unit per
+/// profile — the request's profile picks the slice).
+fn schedule(graph: &Graph, profile: Profile) -> Vec<usize> {
     let units = graph.units();
     let mut order = Vec::new();
     let mut done = vec![false; units.len()];
     for &index in graph.workspace_units() {
         visit(units, index, &mut done, &mut order);
     }
-    order.retain(|index| {
-        units[*index].kind == TargetKind::Lib && units[*index].profile == Profile::Dev
-    });
+    order.retain(|index| units[*index].kind == TargetKind::Lib && units[*index].profile == profile);
     order
 }
 
