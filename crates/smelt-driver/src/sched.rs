@@ -612,6 +612,17 @@ fn dispatch_ready(
             let position = pending.position;
             let phase = pending.phase;
             let class = state.slots[slot].class;
+            // §2.3.1: the backend registry is a process-global hazard (the
+            // "single `dlopen`'d backend" of the plan's §2.3.1 list) — a
+            // session that answered without the plugin caches the default
+            // backend for the whole process, and a later
+            // `-Zcodegen-backend` attempt in that process would silently
+            // compile stock. Every plugin attempt therefore lands on a
+            // fresh process, the same fresh-process rule the fallback path
+            // already applies to its re-invocation.
+            if pending.job.plugin.is_some() {
+                pool.retire(slot);
+            }
             // §2.3.2: a slot that cannot take the job fails the pass —
             // the respawn already ran twice inside `send`.
             pool.send(slot, &pending.job)?;
