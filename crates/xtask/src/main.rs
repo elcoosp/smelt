@@ -1,9 +1,10 @@
 //! The `xtask` binary: the argv edge of the §4.3 task runner (§5 W02,
-//! §5 W15). `corpus gen` writes a §4.3 corpus; `bounds [--check]` runs
-//! the cas benches and records `perf/bounds.json` with the INV-12 tuple;
-//! `gate g2` runs the row-M2 gate harness's three stages and answers the
-//! plan's acceptance. All logic lives in the `xtask` library so the
-//! acceptance tests drive the same surface both ways.
+//! §5 W15, §5 W20). `corpus gen` writes a §4.3 corpus; `bounds [--check]`
+//! runs the cas benches and records `perf/bounds.json` with the INV-12
+//! tuple; `gate g2` and `gate g3` run the row-M2 (§5 W15) and row-M3
+//! (§5 W20) gate harnesses and answer the plan's acceptances. All logic
+//! lives in the `xtask` library so the acceptance tests drive the same
+//! surface both ways.
 //!
 //! Exit codes follow the CLI contract's shape (§2.1): `0` success, `1`
 //! command failure, `2` usage error.
@@ -17,7 +18,10 @@ use xtask::bounds::{
     write_report,
 };
 use xtask::corpus::{CorpusSpec, generate, tree_key, write};
-use xtask::gate::{STAGES, StageAudit, audit_stages, gate_verdict, render_stages, run_stages};
+use xtask::gate::{
+    G3_STAGES, STAGES, StageAudit, audit_g3_stages, audit_stages, gate_verdict, render_stages,
+    run_stages,
+};
 
 /// The default seed: the plan's own name, `SMELT`, as its bytes.
 const DEFAULT_SEED: u64 = 0x0053_4D45_4C54;
@@ -199,33 +203,45 @@ fn bounds_command(args: &[&str]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// `xtask gate g2`: run the row-M2 gate harness (§5 W15) — audit the
-/// stage registry against the plan's three deliverables, run each
-/// stage's real `cargo test` edge, and answer the plan's acceptance.
+/// `xtask gate g2|g3`: run the named gate harness — audit the stage
+/// registry against the plan's deliverables (§5 W15's three row-M2
+/// stages, §5 W20's two row-M3 stages), run each stage's real
+/// `cargo test` edge, and answer the plan's acceptance.
 fn gate_command(args: &[&str]) -> Result<(), Failure> {
     let Some(action) = args.first() else {
         return Err(Failure::Usage(
-            "`xtask gate` needs an action: g2".to_owned(),
+            "`xtask gate` needs an action: g2 or g3".to_owned(),
         ));
     };
-    if *action != "g2" {
-        return Err(Failure::Usage(format!("unknown gate action `{action}`")));
-    }
     if let Some(unexpected) = args[1..].first() {
         return Err(Failure::Usage(format!("unknown gate flag `{unexpected}`")));
     }
-    let audit = audit_stages(&STAGES);
+    let (table, audit, audit_line, citation) = match *action {
+        "g2" => (
+            STAGES.as_slice(),
+            audit_stages(&STAGES),
+            "audit: the registry is the plan's three G2 stages",
+            "gate g2: green — the row-M2 acceptance holds (§5 W15)",
+        ),
+        "g3" => (
+            G3_STAGES.as_slice(),
+            audit_g3_stages(&G3_STAGES),
+            "audit: the registry is the plan's two G3 stages",
+            "gate g3: green — the row-M3 acceptance holds (§5 W20)",
+        ),
+        other => return Err(Failure::Usage(format!("unknown gate action `{other}`"))),
+    };
     match &audit {
-        StageAudit::Clean => println!("audit: the registry is the plan's three G2 stages"),
+        StageAudit::Clean => println!("{audit_line}"),
         StageAudit::Findings(findings) => {
             for finding in findings {
                 println!("audit finding: {finding}");
             }
         }
     }
-    println!("stages (§5 W15 deliverables, in plan order):");
-    print!("{}", render_stages(&STAGES));
-    let rows = run_stages(&workspace_root(), &STAGES)
+    println!("stages (the plan's deliverables, in plan order):");
+    print!("{}", render_stages(table));
+    let rows = run_stages(&workspace_root(), table)
         .map_err(|(command, error)| Failure::Run(format!("{command}: {error}")))?;
     for row in &rows {
         println!(
@@ -238,11 +254,11 @@ fn gate_command(args: &[&str]) -> Result<(), Failure> {
     }
     if let Err(failures) = gate_verdict(&audit, &rows) {
         for failure in &failures {
-            eprintln!("gate g2: {failure}");
+            eprintln!("gate {action}: {failure}");
         }
-        return Err(Failure::Run("the G2 gate is red".to_owned()));
+        return Err(Failure::Run("the gate is red".to_owned()));
     }
-    println!("gate g2: green — the row-M2 acceptance holds (§5 W15)");
+    println!("{citation}");
     Ok(())
 }
 
@@ -285,10 +301,12 @@ fn usage() -> String {
         text,
         "      run the cas benches, record {PERF_JSON} with the INV-12 tuple, exit nonzero on a budget breach"
     );
-    let _ = writeln!(text, "  gate g2");
+    let _ = writeln!(text, "  gate g2 | gate g3");
     let _ = writeln!(
         text,
-        "      run the §5 W15 row-M2 gate harness: identity, fallback, why — exit nonzero on any red stage"
+        "      run a row gate harness: g2 runs the §5 W15 row-M2 stages \
+         (identity, fallback, why); g3 runs the §5 W20 row-M3 stages \
+         (run-build, hot-edit) — exit nonzero on any red stage"
     );
     text
 }
