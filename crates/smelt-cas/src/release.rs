@@ -228,12 +228,162 @@ impl Release {
 }
 
 /// Byte length of one serialized ingot record, from its header's offset/length
-/// fields. The record is `IngotHeader + code + relocs + rodata`, so its length
-/// is `rodata_off + rodata_len`.
+/// fields. The record is `IngotHeader + code + relocs + rodata + unwind +
+/// stackmap`, tiled in that order (§2.5.6), so its length is
+/// `stackmap_off + stackmap_len` — the last section's end. The D-08 unwind
+/// registration (§5 W21) fills the unwind section on real emitted records,
+/// so the pre-W21 `rodata_off + rodata_len` spelling cut real records short;
+/// this is the section the record actually ends at.
 fn record_len(header: &IngotHeader) -> Result<usize, Error> {
-    let rodata_off = usize::try_from(header.rodata_off).map_err(|_| Error::Overflow)?;
-    let rodata_len = usize::try_from(header.rodata_len).map_err(|_| Error::Overflow)?;
-    rodata_off.checked_add(rodata_len).ok_or(Error::Overflow)
+    let stackmap_off = usize::try_from(header.stackmap_off).map_err(|_| Error::Overflow)?;
+    let stackmap_len = usize::try_from(header.stackmap_len).map_err(|_| Error::Overflow)?;
+    stackmap_off
+        .checked_add(stackmap_len)
+        .ok_or(Error::Overflow)
+}
+
+/// The ingots the release body carries, each paired with the compile key it
+/// is stored under. The same §2.5.6 record walk [`Release::ingot_keys`] makes,
+/// parsing each record into an [`Ingot`] — the reader the artifact's
+/// execution edge loads the image's code from. The keys the pairs carry are
+/// the compile keys the body was built under: [`Release::build`] vouched each
+/// ingot against its key at build time, and [`Release::from_bytes`]'s UUID
+/// check vouches the reopened body against the image that was built.
+///
+/// # Errors
+///
+/// Returns [`Error::Truncated`] when the body is not a sequence of complete
+/// ingot records, [`Error::Align`] when a record header cannot be cast, and
+/// the record parse's own error otherwise.
+pub fn ingots_of(release: &Release) -> Result<Vec<(Key, Ingot)>, Error> {
+    let body = release.body();
+    let mut ingots = Vec::with_capacity(usize::try_from(release.ingot_count()).unwrap_or(0));
+    let mut at = 0;
+    while at < body.len() {
+        let header_end = at.checked_add(128).ok_or(Error::Overflow)?;
+        let header_bytes = body.get(at..header_end).ok_or(Error::Truncated)?;
+        let header: IngotHeader = try_pod_read_unaligned(header_bytes).map_err(|_| Error::Align)?;
+        // The header's offsets are record-relative (§2.5.6: `code_off` is
+        // 128 for the first section), so `record_len` is the whole record
+        // including its header — the next record starts at `at + len`.
+        let len = record_len(&header)?;
+        let end = at.checked_add(len).ok_or(Error::Overflow)?;
+        let record = body.get(at..end).ok_or(Error::Truncated)?;
+        let ingot = Ingot::from_bytes(record)?;
+        ingots.push((Key::from_bytes(ingot.header().key), ingot));
+        at = end;
+    }
+    Ok(ingots)
+}
+
+/// The one-kernel-pass cold export report: the file the image was written
+/// to, the bytes on disk, and how many `pwritev` syscalls the batch took —
+/// one on every filesystem that takes the whole iovec chain in a single
+/// call (§2.5.6: "`pwritev` cold (one kernel pass)").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColdExport {
+    /// The file the cold export wrote.
+    pub path: PathBuf,
+    /// Bytes on disk: header + body.
+    pub bytes: usize,
+    /// `pwritev` syscalls the batch took (1 on a filesystem that accepts
+    /// the whole chain; a short write continues the same batch and counts).
+    pub kernel_passes: u32,
+}
+
+/// The §2.5.6 cold release export: write [`Release::to_bytes`] to `path` in
+/// **one kernel pass** — a single `pwritev` of the two-section iovec chain
+/// (header, body), no per-section syscalls. Before the caller ever sees
+/// `Ok`, the file is read back and compared to the image: a torn export is
+/// an integrity failure, never a served release (§3.6 invariant 5, the
+/// same discipline [`incremental_export`] closes with). The bytes are
+/// [`Release::to_bytes`]'s, so two exports of one image are byte-identical
+/// (§3.6 invariant 3).
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] when the file cannot be created, the write fails,
+/// or the host has no `pwritev` (non-unix: the export is deferred, the
+/// same honesty [`incremental_export`] reports), and [`Error::Integrity`]
+/// when the read-back disagrees with the image.
+pub fn export_cold(release: &Release, path: &Path) -> Result<ColdExport, Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd as _;
+
+        let image = release.to_bytes();
+        let body = release.body();
+        let header_len = image.len() - body.len();
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        let mut written = 0_usize;
+        let mut passes = 0_u32;
+        while written < image.len() {
+            // The remaining chain, cut down to what the batch has not moved
+            // yet: a short write resumes the same batch at its own offset
+            // rather than re-issuing from scratch.
+            let in_header = written < header_len;
+            let (first_base, first_len) = if in_header {
+                (image.as_ptr().wrapping_add(written), header_len - written)
+            } else {
+                (
+                    body.as_ptr().wrapping_add(written - header_len),
+                    body.len() - (written - header_len),
+                )
+            };
+            let (second_base, second_len) = if in_header && !body.is_empty() {
+                (body.as_ptr(), body.len())
+            } else {
+                (image.as_ptr(), 0)
+            };
+            let mut chain = [
+                libc::iovec {
+                    iov_base: first_base.cast::<core::ffi::c_void>().cast_mut(),
+                    iov_len: first_len,
+                },
+                libc::iovec {
+                    iov_base: second_base.cast::<core::ffi::c_void>().cast_mut(),
+                    iov_len: second_len,
+                },
+            ];
+            let iovcnt = if in_header && !body.is_empty() { 2 } else { 1 };
+            let moved = unsafe {
+                libc::pwritev(
+                    file.as_raw_fd(),
+                    chain.as_mut_ptr(),
+                    iovcnt,
+                    libc::off_t::try_from(written).unwrap_or(libc::off_t::MAX),
+                )
+            };
+            if moved < 0 {
+                return Err(Error::Io("the cold pwritev failed".to_owned()));
+            }
+            passes += 1;
+            written = written.saturating_add(usize::try_from(moved).unwrap_or(usize::MAX));
+        }
+        // The verify-before-serve discipline: read the file back; a torn or
+        // reordered export is an integrity failure, never a release.
+        drop(file);
+        let read_back = fs::read(path)?;
+        if read_back != image {
+            return Err(Error::Integrity);
+        }
+        Ok(ColdExport {
+            path: path.to_path_buf(),
+            bytes: image.len(),
+            kernel_passes: passes,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (release, path);
+        Err(Error::Io(
+            "the cold release export needs a unix filesystem; other hosts are deferred".to_string(),
+        ))
+    }
 }
 
 /// The release link: fetch every ingot from the CAS by its compile key and build
