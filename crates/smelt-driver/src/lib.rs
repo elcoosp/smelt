@@ -51,7 +51,7 @@ pub mod worker;
 
 pub use pool::{
     BuildReport, BuildRequest, Certificate, DriverError, GenerationRecord, Pool, UnitOutcome,
-    UnitRecord, UnitWhy, WhySummary, generation_certificate_key, incremental_root, run_build,
-    run_why,
+    UnitRecord, UnitWhy, WhySummary, generation_certificate, generation_certificate_key,
+    incremental_root, run_build, run_why,
 };
 pub use sched::{SchedAudit, SchedRun, SchedTrace, SchedViolation};
