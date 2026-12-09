@@ -47,7 +47,7 @@ use smelt_image::{LinkError, LinkedKeys, dev_image_for, link_crate_ingots, reloa
 /// acceptance's own flag: the D-04 v1 subset's arithmetic is the Forge
 /// core's unchecked word ops, so overflow-checked MIR would record a
 /// fallback reason and the fixture would emit no ingots to run.
-const FORGE_FLAG: &str = "-Cdebug-assertions=no";
+pub(crate) const FORGE_FLAG: &str = "-Cdebug-assertions=no";
 
 /// One step of the §1.4 hot-reload cycle, in plan order: the watcher
 /// reports the save, the driver re-runs the edited units, the image
@@ -536,13 +536,14 @@ fn drive_build(root: &Path) -> Result<BuildReport, RunError> {
         driver: Some(driver_binary()?),
         plugin: Some(plugin_dylib()?),
         flags: vec![FORGE_FLAG.to_owned()],
+        profile: smelt_cas::Profile::Dev,
     };
     run_build(&request).map_err(RunError::from)
 }
 
 /// The records store the emit published into (§2.4.4, §2.4.5): beside the
 /// arena, named by the coordinator — the same store the W16 link probes.
-fn open_records(root: &Path) -> Result<FileStore, RunError> {
+pub(crate) fn open_records(root: &Path) -> Result<FileStore, RunError> {
     let path = root.join("target/smelt/fallbacks.cas");
     FileStore::open(&path).map_err(|error| RunError::Store(format!("{}: {error}", path.display())))
 }
@@ -550,7 +551,7 @@ fn open_records(root: &Path) -> Result<FileStore, RunError> {
 /// The crate link order: the build report's unit order (the scheduler's
 /// dependency order), deduplicated by package — callees first, so a
 /// caller's relocation patches against an already-published GOT entry.
-fn crate_order(units: &[UnitOutcome]) -> Vec<String> {
+pub(crate) fn crate_order(units: &[UnitOutcome]) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     for unit in units {
         if !seen.contains(&unit.package) {
@@ -607,7 +608,7 @@ fn source_files(root: &Path) -> impl Iterator<Item = PathBuf> {
 
 /// The pool size: the machine's parallelism (the engine clamps to the
 /// units it schedules, exactly as the build command's does).
-fn worker_count() -> usize {
+pub(crate) fn worker_count() -> usize {
     std::thread::available_parallelism().map_or(2, std::num::NonZero::get)
 }
 
@@ -632,7 +633,7 @@ fn host_isa_name() -> &'static str {
 
 /// Execute one bound body where this host runs its dialect; `None` where
 /// it does not (the §6 lane honesty, carried into the answers).
-fn host_answer(handle: &EntryHandle) -> Option<u32> {
+pub(crate) fn host_answer(handle: &EntryHandle) -> Option<u32> {
     if cfg!(target_arch = "x86_64") {
         Some(handle.call_x86_64())
     } else if cfg!(target_arch = "aarch64") {
@@ -646,7 +647,7 @@ fn host_answer(handle: &EntryHandle) -> Option<u32> {
 /// dir this binary was built from, rebuilt on demand (cargo is a no-op
 /// when fresh, and a stale binary would handshake with an old protocol
 /// version — the W16 acceptance's own rule).
-fn driver_binary() -> Result<PathBuf, RunError> {
+pub(crate) fn driver_binary() -> Result<PathBuf, RunError> {
     let target = workspace_target();
     let driver = target.join("smelt-driver");
     build_workspace_member(&["-p", "smelt-driver", "--bin", "smelt-driver"])?;
@@ -662,7 +663,7 @@ fn driver_binary() -> Result<PathBuf, RunError> {
 
 /// The plugin dylib the forge emit needs (§2.4.1): beside the driver
 /// binary, rebuilt on demand.
-fn plugin_dylib() -> Result<PathBuf, RunError> {
+pub(crate) fn plugin_dylib() -> Result<PathBuf, RunError> {
     let target = workspace_target();
     let plugin = target.join(format!(
         "{}smelt_codegen{}",
@@ -682,7 +683,7 @@ fn plugin_dylib() -> Result<PathBuf, RunError> {
 
 /// Build a workspace member: `cargo build` at the workspace root this
 /// binary was compiled from (the same discovery the xtask binary uses).
-fn build_workspace_member(args: &[&str]) -> Result<(), RunError> {
+pub(crate) fn build_workspace_member(args: &[&str]) -> Result<(), RunError> {
     let root = workspace_target()
         .parent()
         .and_then(Path::parent)
@@ -708,7 +709,7 @@ fn build_workspace_member(args: &[&str]) -> Result<(), RunError> {
 /// The workspace's `target/debug` dir, from the crate this binary was
 /// built from (compile-time discovery: the CLI is a workspace artifact,
 /// the same rule the xtask binary's `workspace_root` follows).
-fn workspace_target() -> PathBuf {
+pub(crate) fn workspace_target() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
