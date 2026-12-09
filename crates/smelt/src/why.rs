@@ -36,6 +36,11 @@ pub fn run(package: Option<&str>) -> Result<String, DriverError> {
 /// Returns the driver's failure.
 pub fn run_at(root: &Path, package: Option<&str>) -> Result<String, DriverError> {
     let summary = run_why(root)?;
+    // §2.2.6: the command leases the answer it read (the latest
+    // generation's record) until exit, so a concurrent gc cannot collect
+    // the bytes the answer cites.
+    let _lease = crate::gc::LeaseGuard::hold_answer(root)
+        .map_err(|error| DriverError::Io(error.to_string()))?;
     Ok(render(root, &summary, package))
 }
 
