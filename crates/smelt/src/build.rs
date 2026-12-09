@@ -48,6 +48,11 @@ pub fn run_at(root: &Path) -> Result<String, DriverError> {
         profile: smelt_cas::Profile::Dev,
     };
     let report = smelt_driver::run_build(&request)?;
+    // §2.2.6: the command leases its answer at answer time; the guard's
+    // drop at exit removes the file. A lease failure is reported — gc
+    // trusts the scan, so the protocol may not fail silently.
+    let _lease = crate::gc::LeaseGuard::hold_answer(root)
+        .map_err(|error| DriverError::Io(error.to_string()))?;
     Ok(render(root, &report))
 }
 
