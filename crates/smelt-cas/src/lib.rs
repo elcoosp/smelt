@@ -92,6 +92,7 @@ mod index;
 mod ingest;
 mod ingot;
 mod jobserver;
+mod macos;
 #[cfg(target_os = "linux")]
 mod mapped;
 mod memory;
@@ -173,6 +174,14 @@ pub use ingot::{
 pub use jobserver::{
     Grant, JobOp, JobReport, JobViolation, Jobserver, drive_jobs, jobserver_schedule,
     planted_uncapped,
+};
+#[cfg(target_os = "macos")]
+pub use macos::run_signing;
+pub use macos::{
+    AliasFault, AliasPlan, DEV_ENTITLEMENTS_PLIST, LaunchFault, SignState, SignVerdict,
+    SigningPlan, SpawnOutcome, VM_FLAGS_ANYWHERE, VM_INHERIT_SHARE, VM_PROT_EXECUTE, VM_PROT_READ,
+    VM_PROT_WRITE, audit_alias, drive_launch, planted_copy_alias, planted_skipped_codesign,
+    round_page,
 };
 #[cfg(target_os = "linux")]
 pub use mapped::MappedStore;
