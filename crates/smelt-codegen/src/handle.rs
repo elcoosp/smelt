@@ -30,8 +30,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use smelt_cas::{
-    CrateIngotIndex, Error, FallbackRecord, FileStore, IdentityRecord, Ingot, Key, Store, Tag,
-    crate_identity_key, crate_ingot_index_key, metadata_serve_key, plugin_fallback_key,
+    CrateIngotIndex, Error, FallbackRecord, FileStore, IdentityRecord, Ingot, Key, SelectionRecord,
+    Store, Tag, crate_identity_key, crate_ingot_index_key, metadata_serve_key, plugin_fallback_key,
+    selection_key,
 };
 
 use crate::forge::CrateIngots;
@@ -153,6 +154,101 @@ pub fn record_identity(crate_name: &str, record: &IdentityRecord) -> Result<(), 
     })?;
     let mut store = open_or_create(path)?;
     record_identity_at(&mut store, crate_name, record)
+}
+
+/// Write the crate's behaviour-selection record into `store` (§2.4.2,
+/// W26): the per-body compile-key→`CodeId` bindings and the per-`#[test]`
+/// entered-code sets under [`selection_key`], no item names in the
+/// identities and no item order (INV-04) — a rename or a reorder must
+/// read as unchanged, and a behaviour edit shows as exactly the changed
+/// bindings. A new derivation replaces the old one: the address is
+/// per-crate, not content-addressed.
+///
+/// # Errors
+///
+/// Returns the store's failure, rendered with its context.
+pub fn record_selection_at(
+    store: &mut FileStore,
+    crate_name: &str,
+    record: &SelectionRecord,
+) -> Result<(), String> {
+    let encoded = record
+        .encode()
+        .map_err(|error| format!("the selection record failed to encode: {error}"))?;
+    store
+        .insert(
+            selection_key(crate_name),
+            Tag::Selection.pack(false),
+            &encoded,
+        )
+        .map_err(|error| format!("the selection record failed to insert: {error}"))?;
+    store
+        .commit()
+        .map_err(|error| format!("the selection record failed to commit: {error}"))?;
+    store
+        .flush()
+        .map_err(|error| format!("the selection record failed to flush: {error}"))
+}
+
+/// The env-edge wrapper the backend's `codegen_crate` calls: resolve
+/// `SMELT_FALLBACKS`, open or recreate the store (the same torn-file
+/// recovery `record_fallback` applies, §3.6 invariant 5), and write the
+/// crate's selection record.
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the missing variable or the store's
+/// failure.
+pub fn record_selection(crate_name: &str, record: &SelectionRecord) -> Result<(), String> {
+    let path = fallbacks_path().ok_or_else(|| {
+        "smelt-codegen: SMELT_FALLBACKS is not set; the coordinator names the records store"
+            .to_owned()
+    })?;
+    let mut store = open_or_create(path)?;
+    record_selection_at(&mut store, crate_name, record)
+}
+
+/// The selection record the plugin last derived for `crate_name` from
+/// `store`, or `None` when the crate carries none.
+///
+/// # Errors
+///
+/// Returns the store's read failure; a missing store reads as `Ok(None)`.
+pub fn selection_record_at(
+    store: &FileStore,
+    crate_name: &str,
+) -> Result<Option<SelectionRecord>, String> {
+    let Some((_, bytes)) = store
+        .get(&selection_key(crate_name))
+        .map_err(|error| format!("the selection record failed to read: {error}"))?
+    else {
+        return Ok(None);
+    };
+    SelectionRecord::decode(&bytes)
+        .map(Some)
+        .map_err(|error| format!("the selection record failed to decode: {error}"))
+}
+
+/// The selection record another crate's session committed for
+/// `crate_name`, read from the store the coordinator named — the edge a
+/// dependent crate's entered-closure walk resolves its cross-crate
+/// callees through (§2.4.2/W26: the identities are computed from CAS,
+/// never guessed). A missing store or an absent record reads as `None`.
+///
+/// # Errors
+///
+/// Returns the read's failure, rendered with its context.
+pub fn read_selection(crate_name: &str) -> Result<Option<SelectionRecord>, String> {
+    let Some(path) = fallbacks_path() else {
+        return Ok(None);
+    };
+    if !path.exists() {
+        return Ok(None);
+    }
+    let Ok(store) = FileStore::open(path) else {
+        return Ok(None);
+    };
+    selection_record_at(&store, crate_name)
 }
 
 /// Write the crate's W12 ingot set into `store` (§2.4.4): one `Tag::Ingot`
