@@ -29,9 +29,11 @@ stable seams on stable Rust.
 Every concurrent or durable component is a sans-IO decision core driven by a
 deterministic oracle (`drive_*`) with a planted-bug control (`planted_*`)
 proving the checks have teeth (§3.7). Real syscall seams (`memfd`, `inotify`,
-`FICLONERANGE`, `membarrier`, dual-map W^X) live beside their cores and
+`FICLONERANGE`, `membarrier`, dual-map W^X — the Linux memfd two-mmap and,
+since W18, the macOS `mach_vm_remap` RW alias with its `sys_icache_invalidate`
+clean and ad-hoc signing steps) live beside their cores and
 degrade honestly where the kernel or platform refuses them; each module's
-doc names the deferrals (macOS `mach_vm_remap`, the nightly engine's worker
+doc names the deferrals (the nightly engine's worker
 processes and Chase-Lev deques, `kqueue`).
 
 ## Layout
@@ -92,6 +94,16 @@ processes and Chase-Lev deques, `kqueue`).
   harness (W15: `gate g2` audits the stage registry, then runs the three
   §5 W15 acceptance edges — cross-checkout identity, planted-item
   fallback, why-explains-every-rerun on CORPUS-50 edit fixtures).
+- `crates/smelt-image/` — the peregrine runtime crate (§2.5, W16–W19):
+  the real store→image link (`link_crate_ingots` probes the `Tag::IngotIndex`
+  the W12 emit published, vouches every record, casts the §2.5.6 layout in
+  place), execution and hot-patching through the §2.5.4 GOT release store
+  under both §2.5.3 dialects (`Isa::Aarch64` default, `Isa::X86_64` for the
+  W19 lane), and since W18 the §2.5.2 macOS leg — the `mach_vm_remap` RW
+  alias, the `sys_icache_invalidate` clean, the ad-hoc signing steps
+  (`macos_alias_demo`), with the alias/signing decisions test-driven on
+  every host (`m3_macos_plan.rs`) and the real path on the macos-14 lane
+  (`m3_macos.rs`).
 
 ## Commands
 
@@ -100,6 +112,9 @@ cargo test --workspace --all-features   # acceptance tests (also: --benches)
 cargo bench                             # per-seam benches with budget assertions
 cargo run -p smelt-cas --example sync_core_demo   # §2.5.4 publish step demo
 cargo run -p smelt-cas --example release_incremental_demo  # §2.5.6 export demo
+cargo run -p smelt-image --example real_link_demo          # the W16 link demo
+cargo run -p smelt-image --example x86_64_link_demo        # the W19 dialect demo
+cargo run -p smelt-image --example macos_alias_demo        # the W18 macOS alias demo
 
 cargo run -p smelt -- du <dir>          # §1.4 filesystem accounting (M1)
 cargo run -p smelt -- build             # compile the unit graph through the worker pool (M2 slice 1)
