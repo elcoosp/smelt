@@ -1,15 +1,16 @@
 //! Remote CAS throughput bench: publish, open, and fetch a signed shard.
 //!
 //! Run with `cargo bench` or `cargo test --benches`. It prints timings and
-//! asserts the plan's ordering — the statement verifies, every honest hit is
-//! served, a sampled share is recomputed — so `cargo test --benches` is
-//! green. The fetch cost is one range read per lookup, never a shard scan,
-//! which is the §2.2.5 property this bench keeps visible.
+//! asserts the plan's ordering — the statement verifies under the D-06
+//! ed25519 public key, every honest hit is served, a sampled share is
+//! recomputed — so `cargo test --benches` is green. The fetch cost is one
+//! range read per lookup, never a shard scan, which is the §2.2.5 property
+//! this bench keeps visible.
 
 use std::hint::black_box;
 use std::time::Instant;
 
-use smelt_cas::{Key, MachineScan, Recompute, ShardBuilder, SigningKey, open_statement};
+use smelt_cas::{Key, MachineScan, Recompute, ShardBuilder, SigningKey, open_statement_at};
 
 const N: u64 = 2_000;
 const PAYLOAD: usize = 256;
@@ -30,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut raw = [0_u8; 32];
     raw[..20].copy_from_slice(b"remote-bench-signing");
     let signing = SigningKey::from_bytes(raw);
+    let client = signing.verifying_key();
     let mut builder = ShardBuilder::new(MachineScan::new(std::path::Path::new("/machine/bench")));
     let mut keys = Vec::new();
     for i in 0..N {
@@ -40,11 +42,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let start = Instant::now();
-    let (statement, shard) = builder.finish(&signing)?;
+    let (statement, shard) = builder.finish_for(
+        &signing,
+        smelt_cas::ServerId::from_bytes(*b"cas-server-00001"),
+        smelt_cas::EXPIRY_NONE,
+    )?;
     let publish = start.elapsed();
 
     let start = Instant::now();
-    let verified = open_statement(&statement.encode(), &signing)?;
+    // The client opens with the public key and a clock: the D-06 expiry
+    // window is checked at open, before any range read.
+    let verified = open_statement_at(&statement.encode(), &client, 0)?;
     let open = start.elapsed();
 
     let start = Instant::now();
