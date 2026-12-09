@@ -274,6 +274,9 @@ pub struct RunSession {
     handles: Vec<(String, u64, EntryHandle)>,
     known: LinkedKeys,
     answers: Vec<ExecutedAnswer>,
+    /// The session's answer lease (§2.2.6): held for the whole loop's
+    /// lifetime, removed when the session drops.
+    lease: Option<crate::gc::LeaseGuard>,
 }
 
 impl RunSession {
@@ -312,8 +315,13 @@ impl RunSession {
             handles,
             known,
             answers: Vec::new(),
+            lease: None,
         };
         session.answers = session.execute();
+        // §2.2.6: the session leases its answer for the loop's whole
+        // lifetime; the guard's drop (the session's end) removes the file.
+        session.lease = crate::gc::LeaseGuard::hold_answer(root)
+            .map_err(|error| RunError::Store(error.to_string()))?;
         Ok(session)
     }
 
