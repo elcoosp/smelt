@@ -30,6 +30,10 @@ pub enum Error {
     Machine,
     /// A signed statement failed verification before its body was fetched.
     Signature,
+    /// A remote statement's signed validity window (`expiry_unix`, D-06)
+    /// had closed when the client opened it — refused before any byte was
+    /// fetched.
+    Expired,
     /// The statement body did not match the signed digest.
     Recompute,
     /// A cold-tier record failed to decompress, or its frame did not match
@@ -71,6 +75,7 @@ impl fmt::Display for Error {
             Self::Full => formatter.write_str("CAS mapping is full"),
             Self::Machine => formatter.write_str("remote publish contains a machine path"),
             Self::Signature => formatter.write_str("signed CAS statement failed verification"),
+            Self::Expired => formatter.write_str("CAS statement is past its signed expiry"),
             Self::Recompute => {
                 formatter.write_str("sampled recompute disagreed with the statement")
             }
