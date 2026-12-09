@@ -43,6 +43,27 @@
 //! link time — with the linked fixtures executing through the §2.5.4 GOT
 //! release store on the Linux x86-64 lane (§6).
 //!
+//! W20 opens the reload edge of the coordinator's §1.4 hot-reload loop
+//! (`tests/m3_reload.rs`, the decision core; the loop's acceptance rides
+//! the `smelt` crate's `tests/m3_run_hot.rs`): [`reload_crate_ingots`]
+//! re-probes a crate's replaced `Tag::IngotIndex` derivation after the
+//! driver re-ran the edited units and partitions the re-emitted set —
+//! unbound symbols link (§2.5.6), changed compile keys hot-patch through
+//! their symbol's existing GOT entry (§2.5.4's one release store), and
+//! unchanged records whose bodies call a moved callee re-publish against
+//! the new slots (the §2.5.3 x86-64 dialect's direct `CALL rel32` sites
+//! resolve at patch time) — every record fetched and vouched before any
+//! mutation (INV-01).
+//!
+//! W21 opens the image's §2.5.5 relayout follow-through and the D-08
+//! host edge (`tests/m3_relayout.rs`): a hot patch that outgrows the
+//! slots region relocates the live set — the reload detects the moved
+//! slots and re-publishes their direct-call callers in the same cycle —
+//! and [`unwind`] registers the image's `.eh_frame` FDE chains with the
+//! host unwinder (`__register_frame`, the plan's Linux registration;
+//! `_Unwind_Find_FDE` is the observable control), so a backtrace through
+//! a patched frame resolves.
+//!
 //! W18 opens the §2.5.2 macOS leg (`tests/m3_macos.rs`, the macos-14
 //! lane): the same `Image::dual_mapped`-backed reservation now backs
 //! macOS with the real `mach_vm_remap` RW alias of the RX view — the cas
@@ -59,6 +80,9 @@
 //! no stall and signs a written dev image.
 
 pub mod link;
+pub mod reload;
+pub mod unwind;
 
 pub use link::{CrateLink, IngotBinding, LinkError, dev_image, dev_image_for, link_crate_ingots};
+pub use reload::{CrateReload, LinkedKeys, reload_crate_ingots};
 pub use smelt_cas::Isa;
