@@ -60,11 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // identities it enters (§1.4 "the entered-code-identity set").
     let leaf = code(17);
     let record = SelectionRecord::new(
-        vec![
-            (key(1), code(10)),
-            (key(2), leaf),
-            (key(3), code(12)),
-        ],
+        vec![(key(1), code(10)), (key(2), leaf), (key(3), code(12))],
         vec![
             (
                 smelt_cas::test_key("liba", "anchor_test"),
