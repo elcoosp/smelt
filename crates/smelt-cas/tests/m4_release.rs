@@ -142,3 +142,79 @@ fn release_rejects_a_non_ingot_record() {
     // integrity error, never silently treated as code.
     assert_eq!(store.release(&[key]).unwrap_err(), Error::Integrity);
 }
+
+/// §5 W22's cold half: [`export_cold`] writes the image in one `pwritev`
+/// pass and the file's bytes are the image's own — read-back verified
+/// before the export reports `Ok` (§3.6 invariant 5), so the reopened
+/// artifact is byte-identical to the release that produced it.
+#[test]
+fn the_cold_export_writes_one_pwritev_pass_and_verifies() {
+    let ingots = [ingot(1), ingot(2)];
+    let release = Release::build(&ingots).expect("release must build");
+    let dir = std::env::temp_dir().join(format!("smelt-m4-cold-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("the scratch dir creates");
+    let path = dir.join("release.smr");
+
+    let cold = smelt_cas::export_cold(&release, &path).expect("the cold export");
+    assert_eq!(cold.bytes, release.to_bytes().len());
+    assert_eq!(cold.kernel_passes, 1, "one kernel pass: {cold:?}");
+    let on_disk = std::fs::read(&path).expect("the artifact reads");
+    assert_eq!(on_disk, release.to_bytes(), "the file is the image's bytes");
+    let reopened = Release::from_bytes(&on_disk).expect("the artifact reopens");
+    assert_eq!(reopened.uuid(), release.uuid());
+    // A second export of the same image is byte-identical (§3.6 invariant 3).
+    let again = smelt_cas::export_cold(&release, &dir.join("again.smr")).expect("re-export");
+    assert_eq!(
+        std::fs::read(&again.path).expect("the re-export reads"),
+        on_disk,
+        "two exports of one image are byte-identical"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The release body parses back into the ingots it was built from, each
+/// still vouched for by the compile key its header carries (INV-01) — the
+/// reader the artifact's execution edge loads the code from.
+#[test]
+fn the_release_body_parses_into_vouched_ingots() {
+    let ingots = [ingot(1), ingot(2), ingot(3)];
+    let release = Release::build(&ingots).expect("release must build");
+    let pairs = smelt_cas::ingots_of(&release).expect("the body parses");
+    let mut keys: Vec<Key> = pairs.iter().map(|(key, _)| *key).collect();
+    keys.sort_unstable();
+    let mut expected: Vec<Key> = ingots.iter().map(|(key, _)| *key).collect();
+    expected.sort_unstable();
+    assert_eq!(keys, expected, "the body carries exactly the built set");
+    for (key, ingot) in &pairs {
+        assert_eq!(
+            Key::from_bytes(ingot.header().key),
+            *key,
+            "each record vouches for its key"
+        );
+    }
+}
+
+/// The record walk honors the record's full §2.5.6 tiling — including the
+/// D-08 unwind section W21's emission fills on real records. This is the
+/// regression control for the walk: a record whose unwind section is
+/// non-empty must parse whole, not be cut short at the rodata boundary.
+#[test]
+fn the_record_walk_carries_the_unwind_section() {
+    let mut builder = IngotBuilder::new(ingot(7).0);
+    builder.code(&[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]);
+    builder.rodata(&[7]);
+    builder.unwind(&[0x1B, 0x0B, 0x00, 0x00]);
+    let (key, ingot) = (ingot(7).0, builder.finish().expect("the ingot builds"));
+    assert!(
+        !ingot.unwind().is_empty(),
+        "the fixture carries unwind bytes"
+    );
+    let release = Release::build(&[(key, ingot)]).expect("release must build");
+    let pairs = smelt_cas::ingots_of(&release).expect("the body parses");
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(
+        pairs[0].1.unwind(),
+        &[0x1B, 0x0B, 0x00, 0x00],
+        "the record's unwind section survives the round trip"
+    );
+}
