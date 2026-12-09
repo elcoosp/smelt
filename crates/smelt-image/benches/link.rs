@@ -67,15 +67,17 @@ fn write_store(path: &Path) -> FileStore {
 }
 
 fn main() {
-    // §2.5.2's dual map is the Linux memfd two-mmap (macOS
-    // `mach_vm_remap` is §5 W18) and the bench asserts executed answers:
-    // on a host the dual map is deferred for, the honest report is the
-    // skip, never a simulated number (§0's environment honesty; the §6
-    // linux-x86-64 lane runs the measurement).
+    // §2.5.2's dual map runs on Linux (memfd two-mmap) and, since §5 W18,
+    // macOS (the `mach_vm_remap` alias); the bench asserts executed
+    // answers, and the x86-64 machine code it links executes only on the
+    // §6 linux-x86-64 lane — there the measurement runs, elsewhere the
+    // honest report is the skip, never a simulated number (§0's
+    // environment honesty).
     if !cfg!(target_os = "linux") {
         println!(
-            "w16 real store→image link bench: skipped, the §2.5.2 dual map \
-             is deferred on this host (macOS `mach_vm_remap` is §5 W18)"
+            "w16 real store→image link bench: skipped, the executed-answer \
+             assertions are the x86-64 machine code's lane (§6 \
+             linux-x86-64; the §2.5.2 dual map runs on Linux and macOS)"
         );
         return;
     }
