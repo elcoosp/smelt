@@ -409,10 +409,15 @@ impl Certificate {
 
     /// Decode a certificate body.
     ///
+    /// # Panics
+    ///
+    /// Panics never: the length check above pins both slices at 32 bytes
+    /// before the `try_into`s.
+    ///
     /// # Errors
     ///
     /// Returns [`DriverError::Io`] when the body is not 64 bytes.
-    fn decode(bytes: &[u8]) -> Result<Self, DriverError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, DriverError> {
         if bytes.len() != 64 {
             return Err(DriverError::Io("a certificate must be 64 bytes".to_owned()));
         }
@@ -433,6 +438,26 @@ impl Certificate {
 #[must_use]
 pub fn generation_certificate_key(root: &Path) -> Key {
     Key::domain("smelt generation 1", &[root.as_os_str().as_encoded_bytes()])
+}
+
+/// The committed generation certificate for a root (§2.1): the record keys
+/// of the latest generation and the one it replaced. `smelt gc` reads this
+/// for its checkout-answer roots (§2.2.6: "GC roots = union of live leases
+/// and checkout answers"), and the acceptance tests assert superseded
+/// generations against it.
+///
+/// # Errors
+///
+/// Returns [`DriverError::Io`] when the records store cannot open or a
+/// certificate fails to decode.
+pub fn generation_certificate(root: &Path) -> Result<Option<Certificate>, DriverError> {
+    let smelt_dir = root.join("target/smelt");
+    let records_path = smelt_dir.join("records.cas");
+    if !records_path.exists() {
+        return Ok(None);
+    }
+    let mut records = open_records(&records_path)?;
+    load_certificate(&mut records, &generation_certificate_key(root))
 }
 
 /// One committed generation: every unit's record.
