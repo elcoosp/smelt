@@ -14,8 +14,8 @@ stable seams on stable Rust.
 | §2.2.3 | FastCDC chunk tier (avg 8 KiB) | `cut`, `CHUNK_AVG` |
 | §2.2.4 | CoW restore ladder (FICLONE/clonefile → hardlink → copy) | `restore_record`, `Method` |
 | §2.2.6 | Leases + GC roots: `run/leases/<pid>.lease`, `kill(pid,0)` stale reaping, retired-segment grace | `Lease`, `scan`, `unify`, `collect`, `smelt gc` |
-| §2.2.5 | Remote CAS: signed statements, sampled recompute, machine-path scan | `drive_remote`, `Statement`, `SigningKey` |
-| §2.1 | Jobserver, watcher + generation certificate, Cargo graph ingestion | `Jobserver`, `Watcher`, `Certificate`, `Graph` |
+| §2.2.5 | Remote CAS: D-06 ed25519 statements (server signs, clients verify the public key), signed expiry + shard digest + index range, sampled recompute, machine-path scan | `drive_remote`, `Statement`, `SigningKey`, `VerifyKey`, `ServerId` |
+| §2.1 | Jobserver, watcher + generation certificate, Cargo graph ingestion — the watcher's two platform legs are real: `inotify` `IN_CLOSE_WRITE` (Linux) and, since W29, `kqueue` `EVFILT_VNODE` (macOS) | `Jobserver`, `Watcher`, `Certificate`, `KqueueRegistration`, `decode_kevent`, `Graph` |
 | §2.3.6 | Two-phase FE/CG DAG scheduler | `drive_sched`, `dag_schedule` |
 | §2.3.3–2.3.5 | FileLoader VFS, MetadataLoader bridge, `-Zincremental` on RAM | `CasFileLoader`, `CasMetadataLoader`, `CasIncrSession` |
 | §2.4.2–2.4.3 | Compile identity, Forge SSA `-O0` emit, `-O2` pass pipeline | `compile_key`, `drive_forge`, `drive_pipeline` |
