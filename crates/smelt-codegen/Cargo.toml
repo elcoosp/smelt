@@ -31,6 +31,10 @@ name = "identity"
 harness = false
 
 [[bench]]
+name = "selection"
+harness = false
+
+[[bench]]
 name = "forge"
 harness = false
 
