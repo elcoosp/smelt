@@ -76,9 +76,11 @@
 //!   `m3_x86_64.rs` (the W19 acceptance, the Linux x86-64 lane) holds the
 //!   base words and the executed answers. The §2.5.4 publish order and
 //!   the §2.5.1 regions are ISA-neutral.
-//! * **macOS `mach_vm_remap` is deferred**: the dual map here is the Linux
-//!   `memfd` form; non-Linux hosts get the RAM core ([`Image::in_memory`]),
-//!   which drives the same patch/publish logic the soundness oracle checks.
+//! * **The macOS dual map is real (§5 W18)**: the Linux `memfd` form and the
+//!   macOS `mach_vm_remap` alias + `sys_icache_invalidate` + signing steps
+//!   ([`crate::macos`]) are the two §2.5.2 platform edges; other hosts get
+//!   the RAM core ([`Image::in_memory`]), which drives the same patch/publish
+//!   logic the soundness oracle checks.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -230,7 +232,10 @@ pub struct ImageLayout {
 /// and publish logic on every host and is the oracle's ground truth.
 /// [`Backing::DualMap`] is §2.5.2's Linux form — one `memfd`, an RX mapping and
 /// an RW mapping of the same fd — so a reader executes the RX view while a
-/// patcher writes the RW view.
+/// patcher writes the RW view. [`Backing::MacosAlias`] is §2.5.2's macOS form
+/// (§5 W18) — the RX view plus one `mach_vm_remap` alias of the same physical
+/// pages, so a reader executes the RX view while a patcher writes the RW
+/// alias.
 enum Backing {
     /// One RW buffer; not executable, so execution needs [`Image::dual_mapped`].
     Ram { rw: Vec<u8> },
@@ -238,6 +243,13 @@ enum Backing {
     #[cfg(target_os = "linux")]
     DualMap {
         fd: std::os::unix::io::RawFd,
+        rx: *mut u8,
+        rw: *mut u8,
+        len: usize,
+    },
+    /// The §2.5.2 macOS dual map: `(rx view, rw alias, len)`.
+    #[cfg(target_os = "macos")]
+    MacosAlias {
         rx: *mut u8,
         rw: *mut u8,
         len: usize,
@@ -262,6 +274,15 @@ impl Backing {
                 // outlives the borrow (the Image owns it).
                 Ok(unsafe { std::slice::from_raw_parts(rw.add(offset), len) })
             }
+            #[cfg(target_os = "macos")]
+            Self::MacosAlias { rw, len: total, .. } => {
+                if offset.checked_add(len).is_none_or(|end| end > *total) {
+                    return Err(Error::Truncated);
+                }
+                // SAFETY: the range is inside the RW alias and the alias
+                // outlives the borrow (the Image owns it).
+                Ok(unsafe { std::slice::from_raw_parts(rw.add(offset), len) })
+            }
         }
     }
 
@@ -282,12 +303,22 @@ impl Backing {
                 // reachable through the exclusive `&mut Image`.
                 Ok(unsafe { std::slice::from_raw_parts_mut(rw.add(offset), len) })
             }
+            #[cfg(target_os = "macos")]
+            Self::MacosAlias { rw, len: total, .. } => {
+                if offset.checked_add(len).is_none_or(|end| end > *total) {
+                    return Err(Error::Truncated);
+                }
+                // SAFETY: the range is inside the RW alias, which is only
+                // reachable through the exclusive `&mut Image`.
+                Ok(unsafe { std::slice::from_raw_parts_mut(rw.add(offset), len) })
+            }
         }
     }
 
     /// Pointer to the GOT entry at `offset` inside the RW view. Atomics on the
-    /// RW mapping and loads through the RX mapping target the same physical
-    /// pages (one `memfd`), so the entry is one memory location.
+    /// RW view and loads through the RX view target the same physical pages
+    /// (one `memfd`, or the §2.5.2 macOS alias of the same pages), so the
+    /// entry is one memory location.
     ///
     /// # Errors
     ///
@@ -300,6 +331,8 @@ impl Backing {
             }
             #[cfg(target_os = "linux")]
             Self::DualMap { rw, len, .. } => Self::checked_got(*rw, *len, offset),
+            #[cfg(target_os = "macos")]
+            Self::MacosAlias { rw, len, .. } => Self::checked_got(*rw, *len, offset),
         }
     }
 
@@ -332,6 +365,15 @@ impl Drop for Backing {
                 libc::munmap(rw.cast(), *len);
                 libc::close(*fd);
             }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Backing {
+    fn drop(&mut self) {
+        if let Self::MacosAlias { rx, rw, len } = self {
+            crate::macos::deallocate_alias(*rx, *rw, *len);
         }
     }
 }
@@ -438,17 +480,19 @@ impl Image {
         })
     }
 
-    /// The §2.5.2 Linux dual map: one `memfd`, two `mmap`s — one
-    /// `PROT_READ|PROT_EXEC`, one `PROT_READ|PROT_WRITE`, same fd — so a
-    /// reader executes the RX view while a patcher writes the RW view with no
-    /// stop-the-world and no byte aliasing. The `memfd` pages in on write, so
-    /// even [`ImagePlan::dev`] only touches the bytes actually used.
+    /// The §2.5.2 dual map, per platform: on Linux one `memfd`, two `mmap`s —
+    /// one `PROT_READ|PROT_EXEC`, one `PROT_READ|PROT_WRITE`, same fd; on
+    /// macOS (§5 W18) the RX view plus one `mach_vm_remap` RW alias of the
+    /// same physical pages — so a reader executes the RX view while a patcher
+    /// writes the RW view with no stop-the-world and no byte aliasing. The
+    /// `memfd` pages in on write and the Mach region grows by page, so even
+    /// [`ImagePlan::dev`] only touches the bytes actually used.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Io`] when `memfd_create`, `ftruncate`, or `mmap`
-    /// fails, on Linux; on other platforms the dual map (macOS:
-    /// `mach_vm_remap`) is deferred and this reports [`Error::Io`].
+    /// fails on Linux, when any Mach call fails on macOS, and on other
+    /// platforms the dual map is deferred and this reports [`Error::Io`].
     pub fn dual_mapped(plan: ImagePlan) -> Result<Self, Error> {
         #[cfg(target_os = "linux")]
         {
@@ -473,11 +517,34 @@ impl Image {
                 publish_log: Vec::new(),
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            let layout = plan.layout();
+            let (rx, rw) = crate::macos::dual_alias(layout.total_bytes)?;
+            Ok(Self {
+                backing: Backing::MacosAlias {
+                    rx,
+                    rw,
+                    len: layout.total_bytes,
+                },
+                plan,
+                layout,
+                isa: Isa::default(),
+                slot_cursor: 0,
+                rodata_cursor: 0,
+                got_cursor: 0,
+                unwind_cursor: 0,
+                bound: BTreeMap::new(),
+                live_relocs: BTreeMap::new(),
+                publish_log: Vec::new(),
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = plan;
             Err(Error::Io(
-                "the dual-map W^X image needs the Linux memfd two-mmap; macOS mach_vm_remap is deferred"
+                "the dual-map W^X image needs the Linux memfd two-mmap or the \
+                 macOS mach_vm_remap alias; this platform defers"
                     .to_string(),
             ))
         }
@@ -636,6 +703,8 @@ impl Image {
             Backing::Ram { rw } => (rw.as_ptr(), rw.len()),
             #[cfg(target_os = "linux")]
             Backing::DualMap { rx, len, .. } => (rx.cast_const(), *len),
+            #[cfg(target_os = "macos")]
+            Backing::MacosAlias { rx, len, .. } => (rx.cast_const(), *len),
         };
         Ok(EntryHandle {
             rx_base,
@@ -1224,6 +1293,14 @@ impl Image {
                 // SAFETY: the offset is inside the RW mapping.
                 Ok(unsafe { rw.add(offset) })
             }
+            #[cfg(target_os = "macos")]
+            Backing::MacosAlias { rw, len, .. } => {
+                if offset > *len {
+                    return Err(Error::Truncated);
+                }
+                // SAFETY: the offset is inside the RW alias.
+                Ok(unsafe { rw.add(offset) })
+            }
         }
     }
 
@@ -1312,6 +1389,33 @@ impl EntryHandle {
         entry()
     }
 
+    /// Execute the published version as `extern "C" fn() -> u32` on the
+    /// `AArch64` lane — the §5 W18 macOS leg's execute helper, where the
+    /// W16 fixture's execution assertions were reported not-run (the
+    /// machine code a macOS arm64 image serves is the `AArch64` dialect's).
+    /// The call form is host-neutral: the GOT entry names the slot and the
+    /// calling convention is `extern "C"`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the published entry leaves the mapping — a publication
+    /// bug, since every published address is a slot this image allocated.
+    #[must_use]
+    pub fn call_aarch64(&self) -> u32 {
+        let addr = usize::try_from(self.load_entry()).expect("entry fits usize");
+        assert!(addr < self.len, "the published entry left the mapping");
+        // SAFETY: the address is inside the mapping and holds a complete
+        // function (the release store publishes only fully written slots).
+        let code =
+            unsafe { std::slice::from_raw_parts(self.rx_base.add(addr), self.code_len.max(1)) };
+        let entry: extern "C" fn() -> u32 = unsafe {
+            // SAFETY: the bytes are executable machine code published through
+            // the GOT; the fixture's calling convention is `extern "C"`.
+            core::mem::transmute::<*const u8, extern "C" fn() -> u32>(code.as_ptr())
+        };
+        entry()
+    }
+
     /// The RX view of the published code, for readers that inspect bytes
     /// instead of executing them.
     ///
@@ -1332,41 +1436,49 @@ impl EntryHandle {
     }
 }
 
-/// Clean the icache over a code range. §2.5.4. On x86-64 the icache is
-/// coherent and the clean is a no-op (the plan's Linux
-/// `__builtin___clear_cache` compiles to the same); `AArch64` cleans and
-/// invalidates each 64-byte line the range touches, then issues the
-/// `dsb ish` / `isb` barrier. The range is inside the image's mapping, so the
-/// last rounded-up line still addresses mapped memory.
+/// Clean the icache over a code range. §2.5.4. On macOS the clean is
+/// `sys_icache_invalidate` over the range (§5 W18's real edge); on Linux
+/// x86-64 the icache is coherent and the clean is a no-op (the plan's
+/// `__builtin___clear_cache` compiles to the same); on Linux `AArch64` the
+/// asm cleans and invalidates each 64-byte line the range touches, then
+/// issues the `dsb ish` / `isb` barrier. The range is inside the image's
+/// mapping, so the last rounded-up line still addresses mapped memory.
 fn clear_cache(ptr: *mut u8, len: usize) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(target_os = "macos")]
     {
-        use core::arch::asm;
-        let mut line = ptr;
-        let lines = len.div_ceil(CACHE_LINE);
-        // SAFETY: the range is inside the image's mapping; the asm cleans the
-        // data cache to the point of unification and invalidates the
-        // instruction cache for each 64-byte line, then orders the
-        // maintenance before any fetch.
-        unsafe {
-            for _ in 0..lines {
-                asm!(
-                    "dc cvau, {0}",
-                    "ic ivau, {0}",
-                    in(reg) line,
-                    options(nostack, preserves_flags),
-                );
-                line = line.add(CACHE_LINE);
-            }
-            asm!("dsb ish", "isb", options(nostack, preserves_flags));
-        }
+        crate::macos::invalidate_icache(ptr, len);
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(target_os = "macos"))]
     {
-        // x86-64 (and every other host this crate targets) has a coherent
-        // icache: stores are visible to fetch without explicit maintenance.
-        let _ = ptr;
-        let _ = len;
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::asm;
+            let mut line = ptr;
+            let lines = len.div_ceil(CACHE_LINE);
+            // SAFETY: the range is inside the image's mapping; the asm cleans the
+            // data cache to the point of unification and invalidates the
+            // instruction cache for each 64-byte line, then orders the
+            // maintenance before any fetch.
+            unsafe {
+                for _ in 0..lines {
+                    asm!(
+                        "dc cvau, {0}",
+                        "ic ivau, {0}",
+                        in(reg) line,
+                        options(nostack, preserves_flags),
+                    );
+                    line = line.add(CACHE_LINE);
+                }
+                asm!("dsb ish", "isb", options(nostack, preserves_flags));
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            // x86-64 (and every other host this crate targets) has a coherent
+            // icache: stores are visible to fetch without explicit maintenance.
+            let _ = ptr;
+            let _ = len;
+        }
     }
 }
 
