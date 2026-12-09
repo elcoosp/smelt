@@ -39,7 +39,8 @@ pub enum Command {
         /// The directory to walk; omitted means the working directory.
         dir: PathBuf,
     },
-    /// `smelt gc` — collect the CAS from live roots (M4).
+    /// `smelt gc` — collect the records store from live roots (M4, real
+    /// since W24).
     Gc,
     /// `smelt --help` — the command list, on stdout, exit success.
     Help,
@@ -67,12 +68,14 @@ impl Command {
     #[must_use]
     pub fn roadmap_row(&self) -> Option<&'static str> {
         match self {
-            Self::Gc => Some("M4"),
             Self::Test => Some("M5"),
             Self::Watch => Some("M6"),
-            Self::Build { .. } | Self::Run | Self::Why { .. } | Self::Du { .. } | Self::Help => {
-                None
-            }
+            Self::Build { .. }
+            | Self::Run
+            | Self::Why { .. }
+            | Self::Du { .. }
+            | Self::Gc
+            | Self::Help => None,
         }
     }
 }
@@ -280,9 +283,9 @@ mod tests {
     fn roadmap_rows_match_the_4_2_table() {
         // §4.2: the M2 driver slice landed (`build`/`why` are real, like
         // `du` on M1), W20 landed the M3 run lifecycle (`run` is real
-        // too), and W22 landed the M4 release export (`build --release`
-        // is real — same command, release lifecycle); gc/test/watch name
-        // the rows that still own them (M4 gc-CLI, M5, M6).
+        // too), W22 landed the M4 release export (`build --release` is
+        // real — same command, release lifecycle), and W24 landed the gc
+        // command; test/watch still name the rows that own them (M5, M6).
         assert_eq!(
             Command::Du {
                 dir: PathBuf::new()
@@ -292,7 +295,7 @@ mod tests {
         );
         assert_eq!(Command::Build { release: false }.roadmap_row(), None);
         assert_eq!(Command::Run.roadmap_row(), None);
-        assert_eq!(Command::Gc.roadmap_row(), Some("M4"));
+        assert_eq!(Command::Gc.roadmap_row(), None);
         assert_eq!(Command::Test.roadmap_row(), Some("M5"));
         assert_eq!(Command::Watch.roadmap_row(), Some("M6"));
     }
