@@ -8,9 +8,10 @@
 //! calls patch the plan's `CALL rel32` form and rodata pointers patch the
 //! `MOV r64,[RIP+disp32]` form — executes the linked bodies through the
 //! §2.5.4 GOT release store, and prints the link cost against the plan's
-//! §4.1 derivation. On hosts the §2.5.2 dual map is deferred for (macOS
-//! `mach_vm_remap` is W18) the demo reports the deferral honestly instead
-//! of simulating.
+//! §4.1 derivation. On hosts the §2.5.2 dual map is deferred for — since
+//! §5 W18 it runs on Linux (memfd two-mmap) and macOS (`mach_vm_remap`
+//! alias), so only other hosts hit the deferral — the demo reports it
+//! honestly instead of simulating.
 
 use std::time::Instant;
 
@@ -104,14 +105,15 @@ fn main() {
     store.commit().expect("the demo store commits");
 
     // The runtime side: the §2.5.1 dev reservation under the x86-64
-    // dialect, the §2.5.6 link. Non-Linux hosts defer the dual map
-    // (§2.5.2: macOS `mach_vm_remap` is W18) — the honest deferral, never
-    // a simulation.
+    // dialect, the §2.5.6 link. Hosts with neither §2.5.2 dual map (the
+    // Linux memfd two-mmap, macOS's §5 W18 `mach_vm_remap` alias) defer —
+    // the honest deferral, never a simulation.
     let Ok(mut image) = dev_image_for(Isa::X86_64) else {
         println!(
             "smelt-image x86_64 demo: the §2.5.2 dual map is deferred on \
-             this host (macOS `mach_vm_remap` is §5 W18); the W19 dialect's \
-             link+execute fixture runs on the Linux x86-64 lane (§6)."
+             this host (it runs on Linux and, since §5 W18, macOS); the \
+             W19 dialect's link+execute fixture runs on the Linux x86-64 \
+             lane (§6)."
         );
         let _ = std::fs::remove_dir_all(&dir);
         return;
