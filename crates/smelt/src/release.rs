@@ -188,7 +188,12 @@ pub fn run() -> Result<String, ReleaseError> {
 ///
 /// Returns the failing lifecycle step's [`ReleaseError`].
 pub fn run_at(root: &Path) -> Result<String, ReleaseError> {
-    release_at(root).map(|export| export.render())
+    let export = release_at(root)?;
+    // §2.2.6: the command leases its answer at answer time; the guard's
+    // drop at exit removes the file.
+    let _lease = crate::gc::LeaseGuard::hold_answer(root)
+        .map_err(|error| ReleaseError::Io(error.to_string()))?;
+    Ok(export.render())
 }
 
 /// The §5 W22 release lifecycle: build at the release profile, fetch the
