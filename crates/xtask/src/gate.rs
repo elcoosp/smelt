@@ -226,6 +226,96 @@ pub fn planted_missing_stage() -> Vec<Stage> {
         .collect()
 }
 
+/// The §5 W20 row-M3 gate harness: the registry behind `xtask gate g3`.
+///
+/// §5 order W20 ("`smelt run`: cold + hot-reload loop") names the
+/// acceptance this harness registers:
+///
+/// > "Acceptance: `cargo run -p xtask -- gate g3` — `run` output ==
+/// >  `build` output on CORPUS-2 fixture; edit a function body while
+/// >  running ⇒ new behavior observed in the child within the patch
+/// >  budget. Control: publish without GOT release store ⇒ child must not
+/// >  see half-patched code (DST)."
+///
+/// Two clauses, two stages — each cited, each bound to the exact
+/// `cargo test` target whose green verdict is the stage's acceptance (the
+/// tests live in the crate that owns the command: `smelt`). The plan's
+/// control rides the hot-edit target, exactly the way the W16 acceptance
+/// carries its planted control inside its own test target.
+pub const G3_STAGES: [Stage; 2] = [
+    Stage {
+        id: "run-build",
+        deliverable: "`run` output == `build` output on CORPUS-2 fixture",
+        command: "cargo test -p smelt --test m3_run_real",
+    },
+    Stage {
+        id: "hot-edit",
+        deliverable: "edit a function body while running ⇒ new behavior \
+                      observed in the child within the patch budget (the \
+                      target also drives the plan's skipped-publish DST \
+                      control)",
+        command: "cargo test -p smelt --test m3_run_hot",
+    },
+];
+
+/// The stage ids the plan's W20 acceptance names, in acceptance order.
+const G3_PLAN_STAGE_IDS: [&str; 2] = ["run-build", "hot-edit"];
+
+/// Audit a stage table against §5 W20's acceptance: every plan-named
+/// stage present, cited, and bound to the test target the acceptance
+/// names. The g3 twin of [`audit_stages`].
+#[must_use]
+pub fn audit_g3_stages(table: &[Stage]) -> StageAudit {
+    let mut findings = Vec::new();
+    for expected in G3_PLAN_STAGE_IDS {
+        let Some(stage) = table.iter().find(|stage| stage.id == expected) else {
+            findings.push(format!(
+                "the `{expected}` stage is missing from the registry"
+            ));
+            continue;
+        };
+        let target = match expected {
+            "run-build" => "--test m3_run_real",
+            "hot-edit" => "--test m3_run_hot",
+            other => unreachable!("the plan's stage ids are fixed: {other}"),
+        };
+        if !stage.command.contains(target) {
+            findings.push(format!(
+                "the `{expected}` stage's command does not pin its test target `{target}`"
+            ));
+        }
+        if stage.deliverable.is_empty() {
+            findings.push(format!("the `{expected}` stage carries no plan citation"));
+        }
+    }
+    for stage in table {
+        if !G3_PLAN_STAGE_IDS.contains(&stage.id) {
+            findings.push(format!(
+                "the registry carries `{}`, which no plan deliverable names",
+                stage.id
+            ));
+        }
+    }
+    if findings.is_empty() {
+        StageAudit::Clean
+    } else {
+        StageAudit::Findings(findings)
+    }
+}
+
+/// The planted-bug control for the g3 audit (§3.7): the registry the W20
+/// harness must never ship — the hot-edit stage silently dropped, which
+/// would report G3 green on a run command that builds and executes but
+/// never hot-patches. [`audit_g3_stages`] must catch it.
+#[must_use]
+pub fn planted_missing_g3_stage() -> Vec<Stage> {
+    G3_STAGES
+        .iter()
+        .filter(|stage| stage.id != "hot-edit")
+        .copied()
+        .collect()
+}
+
 /// Render the stage table for the gate command's output: one line per
 /// stage, id first.
 #[must_use]
