@@ -536,8 +536,10 @@ pub fn run_at(root: &Path) -> Result<String, RunError> {
 /// The build lifecycle the run command drives: the §1.4 steps the `build`
 /// command drives, with the run's own coordinator pieces — the driver
 /// binary and plugin dylib the forge emit needs, and the W12 acceptance's
-/// flag the D-04 subset compiles under.
-fn drive_build(root: &Path) -> Result<BuildReport, RunError> {
+/// flag the D-04 subset compiles under. The `test` command drives the
+/// same lifecycle (the lib sessions' selection records are its §1.4
+/// step-2 input).
+pub(crate) fn drive_build(root: &Path) -> Result<BuildReport, RunError> {
     let request = BuildRequest {
         root: root.to_path_buf(),
         workers: worker_count(),
