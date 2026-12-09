@@ -123,11 +123,46 @@ impl From<Error> for LinkError {
 
 /// The code-control relocation kinds §2.5.6 routes through the GOT or a
 /// direct branch — the kinds a `cross_function` body carries.
-fn is_control_kind(kind: Option<RelocKind>) -> bool {
+pub(crate) fn is_control_kind(kind: Option<RelocKind>) -> bool {
     matches!(
         kind,
         Some(RelocKind::Bl | RelocKind::AdrpLdrGot | RelocKind::B | RelocKind::RipRel)
     )
+}
+
+/// Fetch and vouch one ingot record (INV-01): the record must exist under
+/// `key`, carry the `Tag::Ingot` tag, and vouch for the key it is stored
+/// under — a record served at the wrong key is never linked. Shared by the
+/// W16 link and the W20 reload (the reload edge probes the replaced
+/// derivation with the same discipline).
+///
+/// # Errors
+///
+/// Returns [`LinkError::Integrity`] for a missing record, a wrong tag, or
+/// a header key that disagrees with `key`, and [`LinkError::Store`] when
+/// the probe itself fails.
+pub(crate) fn fetch_vouched(
+    store: &FileStore,
+    key: &Key,
+    crate_name: &str,
+) -> Result<Ingot, LinkError> {
+    let Some((tag, bytes)) = store.get(key)? else {
+        return Err(LinkError::Integrity(format!(
+            "an indexed ingot of `{crate_name}` is missing from the store: {key:?}"
+        )));
+    };
+    if !matches!(Tag::unpack(tag), Some((Tag::Ingot, _))) {
+        return Err(LinkError::Integrity(format!(
+            "the record at {key:?} is not an ingot"
+        )));
+    }
+    let ingot = Ingot::from_bytes(&bytes)?;
+    if ingot.header().key != *key.as_bytes() {
+        return Err(LinkError::Integrity(format!(
+            "the ingot served at {key:?} vouches for a different key"
+        )));
+    }
+    Ok(ingot)
 }
 
 /// Link one crate's emitted ingot set from the real store into `image`.
@@ -166,22 +201,7 @@ pub fn link_crate_ingots(
     // input, not a shorter image).
     let mut ingots = Vec::with_capacity(index.keys().len());
     for key in index.keys() {
-        let Some((tag, bytes)) = store.get(key)? else {
-            return Err(LinkError::Integrity(format!(
-                "an indexed ingot of `{crate_name}` is missing from the store: {key:?}"
-            )));
-        };
-        if !matches!(Tag::unpack(tag), Some((Tag::Ingot, _))) {
-            return Err(LinkError::Integrity(format!(
-                "the record at {key:?} is not an ingot"
-            )));
-        }
-        let ingot = Ingot::from_bytes(&bytes)?;
-        if ingot.header().key != *key.as_bytes() {
-            return Err(LinkError::Integrity(format!(
-                "the ingot served at {key:?} vouches for a different key"
-            )));
-        }
+        let ingot = fetch_vouched(store, key, crate_name)?;
         ingots.push((*key, ingot));
     }
 
