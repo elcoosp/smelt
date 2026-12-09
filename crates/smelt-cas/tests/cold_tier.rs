@@ -58,7 +58,8 @@ fn cold_records_round_trip_through_the_shard() {
     builder.push_cold(cold_key, RAW, &cold_body).unwrap();
 
     let (statement, shard) = builder.finish(&signing).unwrap();
-    let verified = smelt_cas::open_statement(&statement.encode(), &signing).unwrap();
+    let verified =
+        smelt_cas::open_statement(&statement.encode(), &signing.verifying_key()).unwrap();
 
     // The statement marks exactly one entry cold.
     let cold_entry = verified
@@ -170,7 +171,8 @@ fn a_tampered_cold_frame_is_never_served() {
     let (statement, mut shard) = builder.finish(&signing).unwrap();
 
     // Corrupt one byte deep inside the compressed frame.
-    let verified_plain = smelt_cas::open_statement(&statement.encode(), &signing).unwrap();
+    let verified_plain =
+        smelt_cas::open_statement(&statement.encode(), &signing.verifying_key()).unwrap();
     let entry = verified_plain
         .entries()
         .iter()
@@ -208,7 +210,7 @@ fn a_tampered_cold_frame_is_never_served() {
     let fixed = Statement::build(entries).unwrap();
     let mut signed = fixed;
     signed.sign(&signing);
-    let verified = smelt_cas::open_statement(&signed.encode(), &signing).unwrap();
+    let verified = smelt_cas::open_statement(&signed.encode(), &signing.verifying_key()).unwrap();
 
     let result = verified.fetch(&shard, &cold_key, &Recompute::Always);
     match result {
