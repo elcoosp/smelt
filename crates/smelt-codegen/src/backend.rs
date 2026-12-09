@@ -118,6 +118,36 @@ impl CodegenBackend for SmeltBackend {
                     .emit();
             }
         }
+        // §2.4.2 (W26): the behaviour selection is derived from the same
+        // live MIR — per-body compile-key→`CodeId` bindings and the
+        // `#[test]` items' entered-code sets — and the per-crate record
+        // joins the evidence store for the §1.4 postings intersection. A
+        // derivation miss is honest: the reason names itself, the record
+        // is absent, and the crate still falls back (§2.4.5) — never a
+        // wrong identity.
+        match crate::selection::crate_selection(tcx) {
+            Ok(record) => {
+                if let Err(error) = handle::record_selection(&crate_name, &record) {
+                    tcx.sess
+                        .dcx()
+                        .struct_err(format!(
+                            "smelt-codegen: the selection record for `{crate_name}` failed to \
+                             write: {error}"
+                        ))
+                        .emit();
+                    tcx.sess.dcx().abort_if_errors();
+                }
+            }
+            Err(reason) => {
+                tcx.sess
+                    .dcx()
+                    .struct_warn(format!(
+                        "smelt-codegen: the behaviour selection for `{crate_name}` was not \
+                         derived (W26 honest miss): {reason}"
+                    ))
+                    .emit();
+            }
+        }
         if let Err(error) = handle::record_fallback(&crate_name) {
             tcx.sess
                 .dcx()
