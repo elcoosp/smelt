@@ -204,16 +204,14 @@ fn du_on_a_missing_dir_fails_with_an_error_line() {
 fn unimplemented_commands_name_their_roadmap_row() {
     // §1.1 gives the CLI seven commands; M1 landed `du`, M2 slice 1 landed
     // `build` and `why`, W20 landed `run` (M3), W24 landed `gc` (M4), and
-    // W27 landed `test` (M5). The still-pending ones must refuse honestly
-    // and name the milestone that owns them, never pretend to run.
-    for (command, row) in [("watch", "M6")] {
-        let (_, stderr, code) = run(&[command]);
-        assert_ne!(code, Some(0), "{command} must not pretend to succeed");
-        assert!(
-            stderr.contains(row),
-            "{command} names its roadmap row: {stderr}"
-        );
-    }
+    // W27 landed `test` (M5). The still-pending one must refuse honestly
+    // and name the milestone that owns it, never pretend to run.
+    let (_, stderr, code) = run(&["watch"]);
+    assert_ne!(code, Some(0), "watch must not pretend to succeed");
+    assert!(
+        stderr.contains("M6"),
+        "watch names its roadmap row: {stderr}"
+    );
 }
 
 #[test]
