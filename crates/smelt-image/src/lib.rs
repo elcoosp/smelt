@@ -34,7 +34,16 @@
 //! (`WrongBytes` for the store-before-icache reorder, `SkippedSyncCore`
 //! for the skipped membarrier, `StaleBinding` for the relayout publish
 //! skip) are caught by the soundness oracle beside it.
+//!
+//! W19 opens the link's §2.5.3 patching dialect (`tests/m3_x86_64.rs`):
+//! [`dev_image_for`] links the same §2.5.6 record stream with the image's
+//! relocations composed for x86-64 — direct calls patch the plan's
+//! `CALL rel32` form, rodata pointers patch the `MOV r64,[RIP+disp32]`
+//! form, and the kinds §2.5.3 gives no x86-64 encoder for are refused at
+//! link time — with the linked fixtures executing through the §2.5.4 GOT
+//! release store on the Linux x86-64 lane (§6).
 
 pub mod link;
 
-pub use link::{CrateLink, IngotBinding, LinkError, dev_image, link_crate_ingots};
+pub use link::{CrateLink, IngotBinding, LinkError, dev_image, dev_image_for, link_crate_ingots};
+pub use smelt_cas::Isa;
