@@ -29,7 +29,17 @@
 //! probe. The speculate-on-save (§1.4 step 2b) and bounds harness need the full
 //! nightly engine, so they are out of scope for this stable seam; the watcher
 //! and certificate are the fully-testable architectural core.
+//!
+//! Both platform legs are real: Linux registers `inotify` `IN_CLOSE_WRITE`
+//! (W29's Linux deliverable), and — since the W29 macOS leg — macOS
+//! registers `kqueue` `EVFILT_VNODE` over `kqueue()`/`kevent()` with
+//! `O_EVTONLY` fds. The registration and decode decisions live
+//! host-neutrally here ([`KqueueRegistration`], [`decode_kevent`]) so the
+//! contract is test-driven on every host (`m6_watch_macos_plan.rs`), and
+//! the real `kevent` edge is the macos-14 lane's fixture
+//! (`m6_watch_macos.rs`) — the W18 `mach_vm_remap` split.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -133,12 +143,14 @@ impl Certificate {
 /// A filesystem watcher over the hot file set. §2.1, §1.4 `smelt watch`.
 ///
 /// On Linux it registers `inotify` `IN_CLOSE_WRITE` on each added path; on
-/// macOS it would register `kqueue` `EVFILT_VNODE` (the macOS path is not built
-/// on this Linux host but the trait surface is shared). Each close-write
-/// increments an in-RAM [`generation`](Self::generation) counter and records
-/// the changed path. A "history lost" flag is raised on inotify event-buffer
-/// overflow so the coordinator can drive a one-time full stat sweep, then
-/// resume (§2.1 git racy-clean rule).
+/// macOS it registers `kqueue` `EVFILT_VNODE` (the W29 macOS leg: an
+/// `O_EVTONLY` fd per path, one `NOTE_WRITE` edge per save under
+/// `EV_CLEAR`, `NOTE_DELETE`/`NOTE_RENAME` as the history-lost race). Each
+/// close-write increments an in-RAM [`generation`](Self::generation)
+/// counter and records the changed path. A "history lost" flag is raised on
+/// inotify event-buffer overflow or a vanished kqueue watch so the
+/// coordinator can drive a one-time full stat sweep, then resume (§2.1 git
+/// racy-clean rule).
 pub struct Watcher {
     generation: u64,
     history_lost: bool,
@@ -245,13 +257,152 @@ impl Default for Watcher {
 struct WatchEvent {
     /// The path that was closed-write, or `None` for an overflow marker.
     path: Option<PathBuf>,
-    /// Whether this is an inotify `IN_Q_OVERFLOW` marker (history lost).
+    /// Whether this is an `IN_Q_OVERFLOW` or vanished-watch marker
+    /// (history lost).
     overflow: bool,
 }
 
-/// Platform watch backend. Linux uses `inotify`; other platforms are stubs
-/// that report no events (the watcher still increments generation via
-/// [`mark_history_lost`](Watcher::mark_history_lost) for tests).
+/// Darwin `sys/event.h` uapi values, carried host-neutrally so the kqueue
+/// registration decision is test-driven on every host (the W18 split: the
+/// decisions live in this module on all platforms; the `kevent` syscalls
+/// are the macos-14 lane's edges).
+pub const EVFILT_VNODE: i16 = -1;
+/// Attach the filter to the ident.
+pub const EV_ADD: u16 = 0x0001;
+/// Enable the filter.
+pub const EV_ENABLE: u16 = 0x0004;
+/// One edge per event: a save is reported once, not level-held — the
+/// `IN_CLOSE_WRITE` parity the plan's two-platform contract needs.
+pub const EV_CLEAR: u16 = 0x0020;
+/// A failed registration, returned in the eventlist; the watch is refused.
+pub const EV_ERROR: u16 = 0x4000;
+/// The watched vnode was deleted (§2.1's history-lost race).
+pub const NOTE_DELETE: u32 = 0x0000_0001;
+/// The watched vnode was written — the save event.
+pub const NOTE_WRITE: u32 = 0x0000_0002;
+/// The watched vnode was renamed (§2.1's history-lost race).
+pub const NOTE_RENAME: u32 = 0x0000_0020;
+/// Open for events only: no read, no write, nothing the watch could
+/// perturb (Darwin `sys/fcntl.h`).
+pub const O_EVTONLY: i32 = 0x0000_8000;
+
+/// The kqueue registration decision for one watched path: the ident fd the
+/// path was opened under ([`O_EVTONLY`]), the filter, and the flags §2.1
+/// assigns. The real `kevent` changelist entry on macOS is built from
+/// exactly these fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KqueueRegistration {
+    ident: i32,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: isize,
+}
+
+impl KqueueRegistration {
+    /// The registration for the vnode already opened at fd `ident`.
+    #[must_use]
+    pub fn for_fd(ident: i32) -> Self {
+        Self {
+            ident,
+            filter: EVFILT_VNODE,
+            flags: EV_ADD | EV_ENABLE | EV_CLEAR,
+            fflags: NOTE_WRITE | NOTE_DELETE | NOTE_RENAME,
+            data: 0,
+        }
+    }
+
+    /// The ident the events will carry back: the `O_EVTONLY` fd.
+    #[must_use]
+    pub const fn ident(&self) -> i32 {
+        self.ident
+    }
+
+    /// The filter: [`EVFILT_VNODE`].
+    #[must_use]
+    pub const fn filter(&self) -> i16 {
+        self.filter
+    }
+
+    /// The flags: [`EV_ADD`] | [`EV_ENABLE`] | [`EV_CLEAR`].
+    #[must_use]
+    pub const fn flags(&self) -> u16 {
+        self.flags
+    }
+
+    /// The vnode fflags: [`NOTE_WRITE`] (the save), plus
+    /// [`NOTE_DELETE`]/[`NOTE_RENAME`] (the vanish pair that races history
+    /// away and forces the §2.1 sweep).
+    #[must_use]
+    pub const fn fflags(&self) -> u32 {
+        self.fflags
+    }
+
+    /// The filter data: none.
+    #[must_use]
+    pub const fn data(&self) -> isize {
+        self.data
+    }
+}
+
+/// What one drained kqueue event means for the watcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KqueueDecision {
+    /// A save on the watched path (§1.4 2a: "generation++; map F → crate C").
+    Save {
+        /// The watched path the save landed on.
+        path: PathBuf,
+    },
+    /// The watched path vanished (deleted or renamed): the events between
+    /// the names are gone — §2.1's history-lost race, the coordinator must
+    /// run the one-time full stat sweep.
+    HistoryLost {
+        /// The path that vanished.
+        path: PathBuf,
+    },
+}
+
+/// Decode one drained kqueue event into the watcher's decisions.
+/// `event_flags` and `filter_flags` are the kevent's `flags` and `fflags`
+/// fields; `watched` is the backend's ident-fd → path table. A save decodes
+/// before its vanish, so one event carrying both counts the generation and
+/// still forces the sweep.
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] when the event reports [`EV_ERROR`] — a failed
+/// registration, refused rather than a silently unwatched path.
+pub fn decode_kevent<S: std::hash::BuildHasher>(
+    ident: i32,
+    event_flags: u16,
+    filter_flags: u32,
+    watched: &HashMap<i32, PathBuf, S>,
+) -> Result<Vec<KqueueDecision>, Error> {
+    if event_flags & EV_ERROR != 0 {
+        return Err(Error::Io(format!(
+            "kqueue registration failed for fd {ident}"
+        )));
+    }
+    let Some(path) = watched.get(&ident) else {
+        // An ident the table does not hold cannot name a path; it carries
+        // no decision rather than a guessed one.
+        return Ok(Vec::new());
+    };
+    let mut decisions = Vec::new();
+    if filter_flags & NOTE_WRITE != 0 {
+        decisions.push(KqueueDecision::Save { path: path.clone() });
+    }
+    if filter_flags & (NOTE_DELETE | NOTE_RENAME) != 0 {
+        decisions.push(KqueueDecision::HistoryLost { path: path.clone() });
+    }
+    Ok(decisions)
+}
+
+/// Platform watch backend. Linux uses `inotify`; macOS uses `kqueue`
+/// (`EVFILT_VNODE` over `kevent`, the W29 macOS leg); platforms with
+/// neither are stubs that report no events (the watcher still increments
+/// generation via [`mark_history_lost`](Watcher::mark_history_lost) for
+/// tests).
 enum WatchBackend {
     #[cfg(target_os = "linux")]
     Linux {
@@ -263,7 +414,15 @@ enum WatchBackend {
     /// pretending the generation counter is complete.
     #[cfg(target_os = "linux")]
     Lost,
-    #[cfg(not(target_os = "linux"))]
+    /// The macOS kqueue descriptor and its ident-fd → path table.
+    #[cfg(target_os = "macos")]
+    Macos {
+        kq: i32,
+        watched: HashMap<i32, PathBuf>,
+    },
+    #[cfg(target_os = "macos")]
+    Lost,
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     Other,
 }
 
@@ -435,7 +594,7 @@ mod linux {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl WatchBackend {
     pub(super) fn new() -> Result<Self, Error> {
         Ok(Self::Other)
@@ -450,6 +609,177 @@ impl WatchBackend {
     }
     pub(super) fn poll(&mut self, _timeout: Duration) -> Result<Vec<WatchEvent>, Error> {
         Ok(Vec::new())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    //! The W29 macOS leg: the real `kqueue`/`kevent` `EVFILT_VNODE` backend.
+    //! Each watched path is opened `O_EVTONLY` (the fd is the kqueue ident
+    //! and the owned resource `Drop` closes), registered once with the
+    //! host-neutral [`KqueueRegistration`] fields, and drained with a
+    //! bounded timeout; every drained event decodes through the same
+    //! [`decode_kevent`] the plan tests drive on every host.
+
+    use std::io;
+    use std::time::Duration;
+
+    use libc::{c_void, close, kevent, kqueue, open, timespec};
+
+    use super::{
+        EV_ERROR, Error, KqueueDecision, KqueueRegistration, O_EVTONLY, Path, WatchBackend,
+        WatchEvent, decode_kevent,
+    };
+
+    /// Eventlist depth per poll: the coordinator's edit loop drains at
+    /// generation granularity; 64 events is far past one save burst.
+    const EVENTLIST: usize = 64;
+
+    impl WatchBackend {
+        /// Create a kqueue descriptor.
+        pub(super) fn new() -> Result<Self, Error> {
+            // SAFETY: kqueue() takes no arguments and returns an fd or -1.
+            let kq = unsafe { kqueue() };
+            if kq < 0 {
+                return Err(Error::Io(io::Error::last_os_error().to_string()));
+            }
+            Ok(Self::Macos {
+                kq: kq,
+                watched: std::collections::HashMap::new(),
+            })
+        }
+
+        /// The backend for a watcher whose kqueue could not start.
+        pub(super) const fn lost() -> Self {
+            Self::Lost
+        }
+
+        pub(super) fn add(&mut self, path: &Path) -> Result<(), Error> {
+            let Self::Macos { kq, watched } = self else {
+                return Err(Error::Io(
+                    "the watch backend never started; history is lost".to_string(),
+                ));
+            };
+            let c_path = path_to_c(path)?;
+            // SAFETY: open takes a nul-terminated path and flags; the fd is
+            // checked below and owned by the backend until Drop.
+            let fd = unsafe { open(c_path.as_ptr(), O_EVTONLY) };
+            if fd < 0 {
+                return Err(Error::Io(io::Error::last_os_error().to_string()));
+            }
+            let reg = KqueueRegistration::for_fd(fd);
+            let change = kevent {
+                ident: usize::try_from(fd).unwrap_or(0),
+                filter: reg.filter(),
+                flags: reg.flags(),
+                fflags: reg.fflags(),
+                data: reg.data(),
+                udata: std::ptr::null_mut::<c_void>(),
+            };
+            let mut out: [kevent; 1] = unsafe { std::mem::zeroed() };
+            // SAFETY: one valid changelist entry and one valid eventlist
+            // slot; a null timeout registers synchronously without waiting.
+            let n = unsafe {
+                kevent(
+                    *kq,
+                    std::ptr::addr_of!(change),
+                    1,
+                    out.as_mut_ptr(),
+                    1,
+                    std::ptr::null(),
+                )
+            };
+            if n < 0 || (n > 0 && out[0].flags & EV_ERROR != 0) {
+                // SAFETY: fd is a valid open descriptor; the failed watch
+                // must not leak it.
+                unsafe {
+                    close(fd);
+                }
+                return Err(Error::Io(io::Error::last_os_error().to_string()));
+            }
+            watched.insert(fd, path.to_path_buf());
+            Ok(())
+        }
+
+        /// Poll the kqueue for up to `timeout`, draining every event, each
+        /// decoded through the host-neutral decision.
+        pub(super) fn poll(&mut self, timeout: Duration) -> Result<Vec<WatchEvent>, Error> {
+            let Self::Macos { kq, watched } = self else {
+                // A lost backend serves no events; the history-lost flag,
+                // not a fake generation, carries that fact to the
+                // coordinator.
+                return Ok(Vec::new());
+            };
+            let mut list: [kevent; EVENTLIST] = unsafe { std::mem::zeroed() };
+            let ts = timespec {
+                tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: i64::from(timeout.subsec_nanos()),
+            };
+            // SAFETY: a valid descriptor, a null changelist (drain only),
+            // and a valid eventlist with its count; the timeout is a valid
+            // timespec pointer.
+            let n = unsafe {
+                kevent(
+                    *kq,
+                    std::ptr::null(),
+                    0,
+                    list.as_mut_ptr(),
+                    i32::try_from(list.len()).unwrap_or(i32::MAX),
+                    std::ptr::addr_of!(ts),
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    return Ok(Vec::new());
+                }
+                return Err(Error::Io(err.to_string()));
+            }
+            let n = usize::try_from(n).unwrap_or(0);
+            let mut events = Vec::new();
+            for drained in &list[..n] {
+                let fd = i32::try_from(drained.ident).unwrap_or(-1);
+                for decision in decode_kevent(fd, drained.flags, drained.fflags, watched)? {
+                    events.push(match decision {
+                        KqueueDecision::Save { path } => WatchEvent {
+                            path: Some(path),
+                            overflow: false,
+                        },
+                        // A vanished watch reports lost history without a
+                        // generation bump: the §2.1 sweep owns the truth.
+                        KqueueDecision::HistoryLost { .. } => WatchEvent {
+                            path: None,
+                            overflow: true,
+                        },
+                    });
+                }
+            }
+            Ok(events)
+        }
+    }
+
+    impl Drop for WatchBackend {
+        fn drop(&mut self) {
+            let Self::Macos { kq, watched } = self else {
+                return; // nothing was opened
+            };
+            // SAFETY: every fd in the table is an open O_EVTONLY descriptor
+            // the backend owns; closing each before the kqueue itself.
+            for fd in watched.keys() {
+                unsafe {
+                    close(*fd);
+                }
+            }
+            unsafe {
+                close(*kq);
+            }
+        }
+    }
+
+    /// Convert a path to a `CString` for the kqueue syscalls.
+    fn path_to_c(path: &Path) -> Result<std::ffi::CString, Error> {
+        std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| Error::Io("path contains a NUL byte".to_string()))
     }
 }
 
