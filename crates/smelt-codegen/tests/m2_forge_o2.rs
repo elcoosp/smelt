@@ -121,6 +121,7 @@ fn build_with(
         driver: Some(driver.to_path_buf()),
         plugin: Some(plugin.to_path_buf()),
         flags: tier_flags(release),
+        profile: smelt_cas::Profile::Dev,
     })
     .expect("the build succeeds")
 }
