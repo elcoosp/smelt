@@ -60,9 +60,13 @@ processes and Chase-Lev deques, `kqueue`).
   per-build rustc flags the codegen tiers drive (W12/W13), folded into
   the unit's `Flags` read-list group. Nightly + `rustc-dev` (pinned in
   `rust-toolchain.toml`).
-- `crates/smelt/` — the CLI + coordinator (§2.1): `smelt du [dir]` (row M1)
-  and `smelt build` / `smelt why [crate]` (row M2 slice 1) over the
-  `smelt-cas` accounting cores; the pending commands name their roadmap row.
+- `crates/smelt/` — the CLI + coordinator (§2.1): `smelt du [dir]` (row M1),
+  `smelt build` / `smelt why [crate]` (row M2 slice 1), and `smelt run`
+  (row M3, W20: the cold path loads the emitted ingots into the §2.5.1
+  dev image and executes through the §2.5.4 GOT publish; the hot-reload
+  loop rebuilds per watcher delta and hot-patches — running readers see
+  new code through unchanged GOT entries) over the `smelt-cas` and
+  `smelt-image` seams; the pending commands name their roadmap row.
 - `crates/smelt/fixtures/two_crate/` — the 2-crate fixture the M2 slice-1
   acceptance compiles through real workers.
 - `crates/smelt-codegen/` — the one backend (§2.4, orders W11/W08/W10b/
@@ -90,20 +94,30 @@ processes and Chase-Lev deques, `kqueue`).
   (`corpus gen --crates 50 --loc 10000 --fanin 3`, byte-for-byte
   reproducible, layered DAG, no proc-macros), the bounds harness
   skeleton (`bounds [--check]` runs the cas benches and records
-  `perf/bounds.json` with the INV-12 tuple per row), and the row-M2 gate
+  `perf/bounds.json` with the INV-12 tuple per row), the row-M2 gate
   harness (W15: `gate g2` audits the stage registry, then runs the three
   §5 W15 acceptance edges — cross-checkout identity, planted-item
-  fallback, why-explains-every-rerun on CORPUS-50 edit fixtures).
-- `crates/smelt-image/` — the peregrine runtime crate (§2.5, W16–W19):
+  fallback, why-explains-every-rerun on CORPUS-50 edit fixtures), and
+  the row-M3 gate harness (W20: `gate g3` runs the two §5 W20 acceptance
+  edges — run==build on CORPUS-2, and the edit-while-running loop whose
+  target also drives the skipped-publish DST control).
+- `crates/smelt-image/` — the peregrine runtime crate (§2.5, W16–W20):
   the real store→image link (`link_crate_ingots` probes the `Tag::IngotIndex`
   the W12 emit published, vouches every record, casts the §2.5.6 layout in
   place), execution and hot-patching through the §2.5.4 GOT release store
   under both §2.5.3 dialects (`Isa::Aarch64` default, `Isa::X86_64` for the
-  W19 lane), and since W18 the §2.5.2 macOS leg — the `mach_vm_remap` RW
-  alias, the `sys_icache_invalidate` clean, the ad-hoc signing steps
-  (`macos_alias_demo`), with the alias/signing decisions test-driven on
+  W19 lane), the §2.5.2 macOS leg — the `mach_vm_remap` RW alias, the
+  `sys_icache_invalidate` clean, the ad-hoc signing steps
+  (`macos_alias_demo`) — with the alias/signing decisions test-driven on
   every host (`m3_macos_plan.rs`) and the real path on the macos-14 lane
-  (`m3_macos.rs`).
+  (`m3_macos.rs`), since W20 the hot-reload loop's reload edge
+  (`reload_crate_ingots` partitions the replaced derivation: new symbols
+  link, changed compile keys hot-patch through their stable symbol's GOT
+  entry, callers of moved callees re-publish against the new slots), and
+  since W21 the §2.5.5 relayout follow-through and the D-08 host edge
+  (`unwind` registers the image's `.eh_frame` FDE chains with the host
+  unwinder — `__register_frame` on Linux — so a backtrace through a
+  patched frame resolves; `relayout_demo` walks the whole loop).
 
 ## Commands
 
@@ -119,12 +133,16 @@ cargo run -p smelt-image --example macos_alias_demo        # the W18 macOS alias
 cargo run -p smelt -- du <dir>          # §1.4 filesystem accounting (M1)
 cargo run -p smelt -- build             # compile the unit graph through the worker pool (M2 slice 1)
 cargo run -p smelt -- why [crate]       # explain a rerun from recorded reads (M2 slice 1)
+cargo run -p smelt -- run               # §1.4 run lifecycle: build → image → execute, hot-reload per save (M3, W20)
 cargo run -p smelt --example du_command_demo      # the du command surface demo
+cargo run -p smelt --example run_demo             # the W20 cold path + one hot-reload cycle
 
 cargo run -p xtask -- corpus gen --crates 50 --loc 10000 --fanin 3  # §4.3 CORPUS-50 (W02)
 cargo run -p xtask -- bounds --check          # run the cas benches, record perf/bounds.json (W02)
 cargo run -p xtask --example corpus_demo      # the corpus generator demo
 cargo run -p xtask -- gate g2                 # the row-M2 gate harness: identity, fallback, why (W15)
+cargo run -p xtask -- gate g3                 # the row-M3 gate harness: run-build, hot-edit (W20)
+cargo run -p smelt-image --example relayout_demo   # the W21 slot-overflow relayout + D-08 registration demo
 
 cargo run -p smelt-driver --example metadata_bridge_demo  # the W08 live bridge demo
 cargo run -p smelt-driver --example incremental_demo      # the W09 warm dep-graph demo
