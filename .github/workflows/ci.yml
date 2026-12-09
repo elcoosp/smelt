@@ -4,10 +4,13 @@ name: ci
 # gates and the x86-64 image fixtures (§5 W19's lane — the dual-map
 # link+execute fixtures run where their machine code executes); the
 # macos-arm64-nightly lane runs the same gates with the platform-honest
-# surface the plan assigns macOS today — the Linux memfd dual-map
-# fixtures (§2.5.2; macOS `mach_vm_remap` is §5 W18) are cfg-gated to the
-# lane their machine code executes on, exactly as the AArch64 word
-# execution is reported not-run on the x86-64 lane.
+# surface the plan assigns macOS — the Linux memfd dual-map fixtures are
+# cfg-gated to the lane their machine code executes on, exactly as the
+# AArch64 word execution is reported not-run on the x86-64 lane. Since
+# §5 W18, the macos lane also executes the macOS leg's own fixture
+# (`m3_macos.rs`: the `mach_vm_remap` alias image, the no-stall hot patch,
+# and the ad-hoc signing steps) beside the host-neutral decision tests
+# (`m3_macos_plan.rs`) every lane runs.
 #
 # Gates over the workspace's pinned nightly (rust-toolchain.toml): fmt,
 # clippy pedantic, tests, benches. The driver slices are nightly-only by
