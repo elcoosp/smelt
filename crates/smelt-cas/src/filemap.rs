@@ -42,6 +42,13 @@ use crate::engine::{Engine, Store};
 use crate::error::Error;
 use crate::format::Key;
 
+/// The gc persist edge's root-record expansion (§1.4's "indexes-of-keys"
+/// rule at the file backend): each root key's fresh record — `None` when
+/// the root is absent from the fresh tip — mapped to the extra keys the
+/// record reaches (the gc CLI's certificate body names the answer of
+/// record; a read-list root names every digest it lists).
+pub type ExpandRoots = dyn Fn(Key, Option<(u16, Vec<u8>)>) -> Vec<Key>;
+
 /// A content-addressed store backed by a file.
 #[derive(Debug)]
 pub struct FileStore {
@@ -108,6 +115,55 @@ impl FileStore {
         }
         fs::write(&self.path, self.engine.arena.as_slice())?;
         Ok(())
+    }
+
+    /// The §1.4 gc persist edge: collect the committed tip down to `roots`
+    /// and write the survivors in one locked step. The §2.2.1 protocol's
+    /// read-fresh-then-write shape: the file's exclusive `flock` is held
+    /// while the head is re-read fresh — a concurrent writer's commits
+    /// join the set the retain sees, so they survive — the caller's
+    /// `expand` turns each fresh root record into the extra keys it
+    /// reaches (§1.4's "indexes-of-keys" rule: the gc CLI's certificate
+    /// body names the answer of record, a read-list root names every
+    /// digest it lists), the survivors are rewritten into one cumulative
+    /// tip preserving the generation, and the file is written.
+    ///
+    /// A plain `collect` followed by [`FileStore::flush`] cannot do this:
+    /// the flush's merge would see every dropped record as "a tip this
+    /// writer lacks" and resurrect exactly what the collection dropped,
+    /// and a keep set resolved before the lock could name a stale answer
+    /// while a concurrent build commits the newer one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's own errors from the fresh read, the expansion's
+    /// records, the rewrite, or the write.
+    pub fn collect_persist(
+        &mut self,
+        roots: &[Key],
+        expand: &ExpandRoots,
+    ) -> Result<crate::gc::Collection, Error> {
+        let _lock = StoreLock::hold(&self.path)?;
+        if let Some(tip) = committed_tip(&self.path)? {
+            merge_tip(&mut self.engine, &tip);
+        }
+        let mut keep = std::collections::BTreeSet::new();
+        for key in roots {
+            keep.insert(*key);
+            let record = self.engine.get(key)?;
+            for reached in expand(*key, record) {
+                keep.insert(reached);
+            }
+        }
+        let before = self.engine.len();
+        let reclaimed = self.engine.collect(&keep)?;
+        fs::write(&self.path, self.engine.arena.as_slice())?;
+        let kept = self.engine.len();
+        Ok(crate::gc::Collection {
+            kept,
+            collected: before.saturating_sub(kept),
+            reclaimed,
+        })
     }
 }
 
