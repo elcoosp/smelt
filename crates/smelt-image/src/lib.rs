@@ -42,6 +42,21 @@
 //! form, and the kinds §2.5.3 gives no x86-64 encoder for are refused at
 //! link time — with the linked fixtures executing through the §2.5.4 GOT
 //! release store on the Linux x86-64 lane (§6).
+//!
+//! W18 opens the §2.5.2 macOS leg (`tests/m3_macos.rs`, the macos-14
+//! lane): the same `Image::dual_mapped`-backed reservation now backs
+//! macOS with the real `mach_vm_remap` RW alias of the RX view — the cas
+//! `macos` module's audited alias plan ([`smelt_cas::AliasPlan`]: same
+//! physical pages, no per-thread APRR toggle, no stop-the-world) — with
+//! the `sys_icache_invalidate` clean inside every publish, the §2.5.2
+//! signing steps ([`smelt_cas::SigningPlan`] + `run_signing`: ad-hoc
+//! `codesign -s - --entitlements dev.plist --force <image>`, verified by
+//! `codesign -dv`), and the honest AMFI-degradation reporting (R3, never a
+//! silent fallback to copy-exec). The alias plan's contract and the
+//! planted controls (the copy-on-write alias, the skipped codesign) are
+//! driven on every host by `crates/smelt-cas/tests/m3_macos_plan.rs`
+//! (§3.7); the lane fixture hot-patches a running fixture's function with
+//! no stall and signs a written dev image.
 
 pub mod link;
 
