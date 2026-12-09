@@ -45,6 +45,7 @@ pub fn run_at(root: &Path) -> Result<String, DriverError> {
         driver: None,
         plugin: None,
         flags: Vec::new(),
+        profile: smelt_cas::Profile::Dev,
     };
     let report = smelt_driver::run_build(&request)?;
     Ok(render(root, &report))
