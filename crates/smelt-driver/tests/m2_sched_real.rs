@@ -96,6 +96,7 @@ fn request(dir: &Path) -> BuildRequest {
         driver: Some(PathBuf::from(env!("CARGO_BIN_EXE_smelt-driver"))),
         plugin: None,
         flags: Vec::new(),
+        profile: smelt_cas::Profile::Dev,
     }
 }
 
