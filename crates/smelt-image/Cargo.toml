@@ -25,5 +25,9 @@ harness = false
 name = "x86_64"
 harness = false
 
+[[bench]]
+name = "macos"
+harness = false
+
 [lints]
 workspace = true
