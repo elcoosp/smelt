@@ -316,6 +316,223 @@ pub fn planted_missing_g3_stage() -> Vec<Stage> {
         .collect()
 }
 
+/// The §5 W25 row-M4 gate harness: the registry behind `xtask gate g4`.
+///
+/// §5 order W25 ("Cross-host byte-identity gate") names the deliverables
+/// this module registers:
+///
+/// > "target-normalization rules (endianness, path stripping, UUID
+/// >  derivation) proven across macOS/Linux for identical inputs.
+/// >  Acceptance: `cargo run -p xtask -- gate g4` — same CORPUS-2 inputs
+/// >  ⇒ identical release bytes on both CI lanes."
+///
+/// Two clauses, two stages, following the g2/g3 convention (each stage's
+/// acceptance is the green verdict of the exact `cargo test` target it
+/// pins, and the test lives in the crate that owns the machinery):
+///
+/// * `cross-checkout` — the real two-build edge: the CORPUS-2 fixture
+///   copied to two checkout paths of unequal shape, the real release
+///   lifecycle run in each (`smelt::release::release_at` — real workers,
+///   real plugin emit, real cold export), the two artifacts compared
+///   byte for byte. The test lives in `smelt`
+///   (`tests/m4_gate_cross_checkout.rs`) beside the release path it
+///   drives.
+/// * `normalization` — the target-normalization rules' decision core
+///   ([`compare_release_artifacts`]) with its planted controls. The
+///   rules live here, in the harness, so the real edge calls them too.
+pub const G4_STAGES: [Stage; 2] = [
+    Stage {
+        id: "cross-checkout",
+        deliverable: "same CORPUS-2 inputs, two checkout paths ⇒ identical \
+                      release bytes (§5 W25)",
+        command: "cargo test -p smelt --test m4_gate_cross_checkout",
+    },
+    Stage {
+        id: "normalization",
+        deliverable: "target-normalization rules: byte identity, path \
+                      stripping, UUID derivation, emit coverage — proven \
+                      for identical inputs",
+        command: "cargo test -p xtask --test w25_gate_g4",
+    },
+];
+
+/// The stage ids §5 W25's deliverables name, in plan order.
+const G4_PLAN_STAGE_IDS: [&str; 2] = ["cross-checkout", "normalization"];
+
+/// Audit a stage table against §5 W25's deliverables: every plan-named
+/// stage present, cited, and bound to the test target the harness owns.
+/// The g4 twin of [`audit_g3_stages`].
+#[must_use]
+pub fn audit_g4_stages(table: &[Stage]) -> StageAudit {
+    let mut findings = Vec::new();
+    for expected in G4_PLAN_STAGE_IDS {
+        let Some(stage) = table.iter().find(|stage| stage.id == expected) else {
+            findings.push(format!(
+                "the `{expected}` stage is missing from the registry"
+            ));
+            continue;
+        };
+        let target = match expected {
+            "cross-checkout" => "--test m4_gate_cross_checkout",
+            "normalization" => "--test w25_gate_g4",
+            other => unreachable!("the plan's stage ids are fixed: {other}"),
+        };
+        if !stage.command.contains(target) {
+            findings.push(format!(
+                "the `{expected}` stage's command does not pin its test target `{target}`"
+            ));
+        }
+        if stage.deliverable.is_empty() {
+            findings.push(format!("the `{expected}` stage carries no plan citation"));
+        }
+    }
+    for stage in table {
+        if !G4_PLAN_STAGE_IDS.contains(&stage.id) {
+            findings.push(format!(
+                "the registry carries `{}`, which no plan deliverable names",
+                stage.id
+            ));
+        }
+    }
+    if findings.is_empty() {
+        StageAudit::Clean
+    } else {
+        StageAudit::Findings(findings)
+    }
+}
+
+/// The planted-bug control for the g4 audit (§3.7): the registry the W25
+/// harness must never ship — the normalization stage silently dropped,
+/// which would report G4 green on a byte comparison alone and let a
+/// checkout-path leak through (the leak lives in each artifact's own
+/// bytes, not in their equality). [`audit_g4_stages`] must catch it.
+#[must_use]
+pub fn planted_missing_g4_stage() -> Vec<Stage> {
+    G4_STAGES
+        .iter()
+        .filter(|stage| stage.id != "normalization")
+        .copied()
+        .collect()
+}
+
+/// One release export's identity facts (§5 W25): the artifact's bytes,
+/// the D-09 content UUID the export derived, and the emit coverage the
+/// image carries. `std`-only, so the harness runs it anywhere and the
+/// real edge maps [`smelt`]'s export onto it without loss.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseFacts {
+    /// The exported artifact's bytes, read back from the file the cold
+    /// export wrote.
+    pub bytes: Vec<u8>,
+    /// The D-09 content UUID (`BLAKE3("smelt image 1", sorted ingot keys,
+    /// layout params)` — the derivation itself is pinned by the cas
+    /// release tests; the gate proves it is checkout-free).
+    pub uuid: [u8; 32],
+    /// How many ingot records the image carries (the emit coverage).
+    pub ingot_count: u32,
+}
+
+/// The §5 W25 verdict: [`ReleaseIdentity::Identical`] proves the two
+/// exports are the same bytes under every target-normalization rule;
+/// [`ReleaseIdentity::Diverged`] names every rule that broke, in rule
+/// order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseIdentity {
+    /// Every rule holds: identical inputs are proven identical.
+    Identical,
+    /// At least one rule broke; one finding per rule, in rule order.
+    Diverged(Vec<String>),
+}
+
+/// The §5 W25 target-normalization rules, applied to a pair of release
+/// exports built from the same CORPUS-2 inputs at two checkout paths:
+///
+/// * **Byte identity (INV-03, the endianness rule's proof).** The wire
+///   encoders write little-endian explicitly (`to_le_bytes` throughout
+///   the cas formats), so the same logical values produce the same bytes
+///   on any host — and byte equality of the whole artifact is what the
+///   two CI lanes' green verdicts turn into the cross-host proof.
+/// * **Path stripping.** The compile's path surface is checkout-free
+///   (§2.3.3's canonized `unit_source_name` spellings), so neither
+///   artifact's bytes may embed its own checkout path. Each artifact is
+///   scanned against its own checkout, one-sided leaks included.
+/// * **UUID derivation (D-09).** The content UUID is a pure function of
+///   the sorted ingot keys and the layout parameters — the same inputs
+///   derive the same UUID, so the two checkouts' UUIDs must be equal.
+/// * **Emit coverage.** The same sources emit the same ingot count; a
+///   coverage difference means one checkout's Forge attempt saw a
+///   different unit slice, which is a drift the byte rule may miss when
+///   the extra record's bytes happen to cancel out of a shorter
+///   comparison window.
+#[must_use]
+pub fn compare_release_artifacts(
+    first: &ReleaseFacts,
+    second: &ReleaseFacts,
+    checkout_first: &Path,
+    checkout_second: &Path,
+) -> ReleaseIdentity {
+    let mut findings = Vec::new();
+    if first.bytes != second.bytes {
+        findings.push("bytes: the two exports differ (INV-03)".to_owned());
+    }
+    for (facts, checkout, side) in [
+        (first, checkout_first, "first"),
+        (second, checkout_second, "second"),
+    ] {
+        let path = checkout.as_os_str().as_encoded_bytes();
+        if !path.is_empty() && facts.bytes.windows(path.len()).any(|window| window == path) {
+            findings.push(format!(
+                "path: the {side} export embeds its checkout path (§2.3.3's \
+                 checkout-free spellings leaked)"
+            ));
+        }
+    }
+    if first.uuid != second.uuid {
+        findings.push(
+            "uuid: the D-09 content UUIDs differ — the derivation saw \
+             different inputs"
+                .to_owned(),
+        );
+    }
+    if first.ingot_count != second.ingot_count {
+        findings.push(format!(
+            "ingot: the emit coverage differs ({} vs {})",
+            first.ingot_count, second.ingot_count
+        ));
+    }
+    if findings.is_empty() {
+        ReleaseIdentity::Identical
+    } else {
+        ReleaseIdentity::Diverged(findings)
+    }
+}
+
+/// The path-stripping rule's planted control (§3.7): two exports that are
+/// byte-identical except that both embed their own checkout path — the
+/// failure mode a bytes-only comparison would wave through. The rule
+/// must flag both sides.
+#[must_use]
+pub fn planted_path_leak() -> ReleaseIdentity {
+    let checkout_a = Path::new("/work/alpha");
+    let checkout_b = Path::new("/work/beta");
+    let leaked = |checkout: &Path| {
+        let marker = checkout.as_os_str().as_encoded_bytes();
+        let mut bytes = vec![9_u8; 64];
+        bytes[..marker.len()].copy_from_slice(marker);
+        ReleaseFacts {
+            bytes,
+            uuid: [7_u8; 32],
+            ingot_count: 1,
+        }
+    };
+    compare_release_artifacts(
+        &leaked(checkout_a),
+        &leaked(checkout_b),
+        checkout_a,
+        checkout_b,
+    )
+}
+
 /// Render the stage table for the gate command's output: one line per
 /// stage, id first.
 #[must_use]
