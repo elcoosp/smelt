@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     builder.push_cold(cold_key, Tag::Blob.pack(false), &cold)?;
 
     let (statement, shard) = builder.finish(&signing)?;
-    let verified = open_statement(&statement.encode(), &signing)?;
+    let verified = open_statement(&statement.encode(), &signing.verifying_key())?;
     println!(
         "shard={}B statement claims {} records",
         shard.len(),
