@@ -11,6 +11,8 @@ description = "SMELT-CORE CLI + coordinator (§2.1): argv dispatch for the plan'
 smelt-cas = { path = "../smelt-cas" }
 smelt-driver = { path = "../smelt-driver" }
 smelt-image = { path = "../smelt-image" }
+# §2.2.6's stale-lease probe (`kill(pid, 0)`) — the lease scan's real edge.
+libc.workspace = true
 
 [lib]
 name = "smelt"
@@ -26,6 +28,10 @@ harness = false
 
 [[bench]]
 name = "release"
+harness = false
+
+[[bench]]
+name = "gc"
 harness = false
 
 [lints]
