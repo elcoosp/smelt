@@ -132,6 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         driver: Some(target_dir().join("smelt-driver")),
         plugin: None, // located beside the driver binary when built
         flags: Vec::new(),
+        profile: smelt_cas::Profile::Dev,
     };
 
     println!("cold build {}", dir.display());
