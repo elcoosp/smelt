@@ -1,0 +1,44 @@
+name: release
+
+# §5 W01's release workflow skeleton: a tag builds the `smelt` CLI's
+# universal macOS binary — `lipo` over the arm64 and x86_64 slices of the
+# workspace's pinned nightly — plus a sha256 manifest, and uploads both
+# as the release artifact. The skeleton runs the build on the macOS
+# runner the ci matrix's macos-arm64-nightly lane pins; the §4.2
+# bounds-evidence attachment to a release follows the W02/W31 harness's
+# REF-class gate and is deliberately out of this skeleton's scope.
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  universal-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: "rustc-dev, rustfmt, clippy, llvm-tools-preview"
+      - name: install the pinned nightly and both macOS targets
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: build both slices
+        run: |
+          cargo build --release -p smelt --target aarch64-apple-darwin
+          cargo build --release -p smelt --target x86_64-apple-darwin
+      - name: lipo the universal binary and hash it
+        run: |
+          lipo -create \
+            target/aarch64-apple-darwin/release/smelt \
+            target/x86_64-apple-darwin/release/smelt \
+            -output smelt-universal
+          shasum -a 256 smelt-universal > smelt-universal.sha256
+      - name: upload the release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: smelt-universal-macos
+          path: |
+            smelt-universal
+            smelt-universal.sha256
