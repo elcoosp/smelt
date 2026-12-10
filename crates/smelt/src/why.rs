@@ -35,13 +35,46 @@ pub fn run(package: Option<&str>) -> Result<String, DriverError> {
 ///
 /// Returns the driver's failure.
 pub fn run_at(root: &Path, package: Option<&str>) -> Result<String, DriverError> {
+    let summary = summarize_at(root)?;
+    Ok(render(root, &summary, package))
+}
+
+/// Run `smelt why --json` over an explicit root: the same recorded diff,
+/// answered as the §2.1 contract's one schema'd JSON object instead of the
+/// text report.
+///
+/// # Errors
+///
+/// Returns the driver's failure.
+pub fn run_json_at(root: &Path, package: Option<&str>) -> Result<String, DriverError> {
+    let summary = summarize_at(root)?;
+    let mut object = crate::json::why_object(root, &summary, package).to_string();
+    object.push('\n');
+    Ok(object)
+}
+
+/// Run `smelt why --json [package]` over the working directory.
+///
+/// # Errors
+///
+/// Returns the driver's failure.
+pub fn run_json(package: Option<&str>) -> Result<String, DriverError> {
+    let root = std::env::current_dir().map_err(|error| {
+        DriverError::Io(format!("the working directory is unreadable: {error}"))
+    })?;
+    run_json_at(&root, package)
+}
+
+/// The engine both answers share: the recorded summary plus the answer's
+/// §2.2.6 lease.
+fn summarize_at(root: &Path) -> Result<WhySummary, DriverError> {
     let summary = run_why(root)?;
     // §2.2.6: the command leases the answer it read (the latest
     // generation's record) until exit, so a concurrent gc cannot collect
     // the bytes the answer cites.
     let _lease = crate::gc::LeaseGuard::hold_answer(root)
         .map_err(|error| DriverError::Io(error.to_string()))?;
-    Ok(render(root, &summary, package))
+    Ok(summary)
 }
 
 /// The report the command prints: one block per unit, the changed groups
@@ -105,7 +138,9 @@ fn group_line(report: &smelt_cas::WhyReport) -> String {
     }
 }
 
-fn group_name(group: Group) -> &'static str {
+/// The group's name, exactly as every `why` surface spells it (the text
+/// report and the §2.1 `--json` object share it).
+pub(crate) fn group_name(group: Group) -> &'static str {
     match group {
         Group::Source => "source",
         Group::Deps => "deps",
