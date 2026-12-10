@@ -44,9 +44,12 @@
 //! contract above is the seam this module owns.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use crate::engine::Store;
+use crate::error::Error;
 use crate::format::{Key, Tag};
+use crate::ingest::Profile;
 use crate::memory::MemoryStore;
 
 /// Virtual stages one speculative front-end needs. §1.4 2b names four:
@@ -435,6 +438,257 @@ pub fn planted_rebuild() -> SpecReport {
         SpecOp::Build,
     ];
     drive_speculate(OWNERS, &ops, true, false)
+}
+
+/// The label prefixing the speculation head keys so a head can never alias
+/// a record, a read-list, or a certificate.
+const HEAD_LABEL: &str = "smelt speculate head";
+
+/// On-media magic for a speculation head pointer.
+const HEAD_MAGIC: &[u8; 4] = b"SMHD";
+
+/// The CAS key of a package's freshest speculation record pointer. The
+/// watch session rewrites it atomically with every record commit, so an
+/// arriving build's reuse gate probes one key per edited crate instead of
+/// guessing generations it never saw (§1.4 2c).
+#[must_use]
+pub fn speculation_head_key(package: &str) -> Key {
+    Key::domain(HEAD_LABEL, &[package.as_bytes()])
+}
+
+/// Encode a head pointer: magic, version, the record's CAS key.
+#[must_use]
+pub fn speculation_head_encode(record_key: &Key) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 4 + 32);
+    out.extend_from_slice(HEAD_MAGIC);
+    out.extend_from_slice(&1_u32.to_le_bytes());
+    out.extend_from_slice(record_key.as_bytes());
+    out
+}
+
+/// Decode a head pointer's bytes into the record key it names.
+///
+/// # Errors
+///
+/// Returns [`Error::Truncated`] for a short buffer and [`Error::BadMagic`]
+/// for a wrong magic or an unknown version — the store's record-decode
+/// convention.
+pub fn speculation_head_decode(bytes: &[u8]) -> Result<Key, Error> {
+    let magic = bytes.first_chunk::<4>().ok_or(Error::Truncated)?;
+    if magic != HEAD_MAGIC {
+        return Err(Error::BadMagic);
+    }
+    let version = bytes
+        .get(4..8)
+        .and_then(|raw| <[u8; 4]>::try_from(raw).ok())
+        .map(u32::from_le_bytes)
+        .ok_or(Error::Truncated)?;
+    if version != 1 {
+        return Err(Error::BadMagic);
+    }
+    bytes
+        .get(8..40)
+        .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
+        .map(Key::from_bytes)
+        .ok_or(Error::Truncated)
+}
+
+/// The real speculation record the `smelt watch` session publishes and the
+/// arriving build's reuse gate consumes (§1.4 2b–2c, W30): the FE session's
+/// identity, its emitted outputs with the content keys that vouch the bytes
+/// (INV-01: a value is valid by its key), the source reads its VFS
+/// recorded, and the dependency metadata keys it compiled against — the
+/// evidence the gate's freshness vouch reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpeculationRecord {
+    /// The package the record speculates.
+    pub package: String,
+    /// The watcher generation the starting save ran at (§1.4 2a).
+    pub generation: u64,
+    /// The profile the FE session compiled under.
+    pub profile: Profile,
+    /// The extra rustc flags the FE attempt ran with — the same list a
+    /// build's request carries, so the gate vouches the session shape
+    /// (§2.1: features fold into unit identity).
+    pub flags: Vec<String>,
+    /// The paths the FE session emitted, each with the content key of the
+    /// bytes on disk when the record committed.
+    pub outputs: Vec<(PathBuf, Key)>,
+    /// The source reads the session's VFS recorded (§2.3.3: every served
+    /// read lands under the `source` group).
+    pub source_reads: Vec<Key>,
+    /// Each dependency's committed metadata key at session time, by crate
+    /// name — what the session's front-end consumed through its loaders.
+    pub dep_metadata: Vec<(String, Key)>,
+}
+
+impl SpeculationRecord {
+    /// The record's own key: the domain-separated hash of its encoding,
+    /// the address the head pointer names.
+    #[must_use]
+    pub fn key(&self) -> Key {
+        Key::domain(SPECULATE_LABEL, &[&self.encode()])
+    }
+
+    /// Encode the record for the store.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a field's length exceeds `u32::MAX` — a record field
+    /// that large is not a record this module writes, and silently
+    /// truncating the length would corrupt the encoding.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&2_u32.to_le_bytes());
+        write_string(&mut out, &self.package);
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&self.profile.code().to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(self.flags.len())
+                .expect("the flags field overflows a record")
+                .to_le_bytes(),
+        );
+        for flag in &self.flags {
+            write_string(&mut out, flag);
+        }
+        out.extend_from_slice(
+            &u32::try_from(self.outputs.len())
+                .expect("the outputs field overflows a record")
+                .to_le_bytes(),
+        );
+        for (path, key) in &self.outputs {
+            write_string(&mut out, &path.to_string_lossy());
+            out.extend_from_slice(key.as_bytes());
+        }
+        out.extend_from_slice(
+            &u32::try_from(self.source_reads.len())
+                .expect("the source reads field overflows a record")
+                .to_le_bytes(),
+        );
+        for read in &self.source_reads {
+            out.extend_from_slice(read.as_bytes());
+        }
+        out.extend_from_slice(
+            &u32::try_from(self.dep_metadata.len())
+                .expect("the dep metadata field overflows a record")
+                .to_le_bytes(),
+        );
+        for (name, key) in &self.dep_metadata {
+            write_string(&mut out, name);
+            out.extend_from_slice(key.as_bytes());
+        }
+        out
+    }
+
+    /// Decode a record's bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] for a short buffer and [`Error::BadMagic`]
+    /// for a wrong magic, an unknown version, or an unknown profile — the
+    /// store's record-decode convention.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let mut at = 0_usize;
+        let take = |at: &mut usize, len: usize| -> Result<&[u8], Error> {
+            let slice = bytes.get(*at..*at + len).ok_or(Error::Truncated)?;
+            *at += len;
+            Ok(slice)
+        };
+        if take(&mut at, 4)? != MAGIC {
+            return Err(Error::BadMagic);
+        }
+        let version =
+            u32::from_le_bytes(take(&mut at, 4)?.try_into().map_err(|_| Error::Truncated)?);
+        if version != 2 {
+            return Err(Error::BadMagic);
+        }
+        let package = Self::read_string(&mut at, bytes)?;
+        let generation =
+            u64::from_le_bytes(take(&mut at, 8)?.try_into().map_err(|_| Error::Truncated)?);
+        let profile = match take(&mut at, 1)?[0] {
+            0 => Profile::Dev,
+            1 => Profile::Release,
+            _ => return Err(Error::BadMagic),
+        };
+        let flag_count =
+            u32::from_le_bytes(take(&mut at, 4)?.try_into().map_err(|_| Error::Truncated)?)
+                as usize;
+        let mut flags = Vec::with_capacity(flag_count);
+        for _ in 0..flag_count {
+            flags.push(Self::read_string(&mut at, bytes)?);
+        }
+        let output_count =
+            u32::from_le_bytes(take(&mut at, 4)?.try_into().map_err(|_| Error::Truncated)?)
+                as usize;
+        let mut outputs = Vec::with_capacity(output_count);
+        for _ in 0..output_count {
+            let path = PathBuf::from(Self::read_string(&mut at, bytes)?);
+            let key = Key::from_bytes(
+                take(&mut at, 32)?
+                    .try_into()
+                    .map_err(|_| Error::Truncated)?,
+            );
+            outputs.push((path, key));
+        }
+        let read_count =
+            u32::from_le_bytes(take(&mut at, 4)?.try_into().map_err(|_| Error::Truncated)?)
+                as usize;
+        let mut source_reads = Vec::with_capacity(read_count);
+        for _ in 0..read_count {
+            let raw = take(&mut at, 32)?
+                .try_into()
+                .map_err(|_| Error::Truncated)?;
+            source_reads.push(Key::from_bytes(raw));
+        }
+        let dep_count =
+            u32::from_le_bytes(take(&mut at, 4)?.try_into().map_err(|_| Error::Truncated)?)
+                as usize;
+        let mut dep_metadata = Vec::with_capacity(dep_count);
+        for _ in 0..dep_count {
+            let name = Self::read_string(&mut at, bytes)?;
+            let key = Key::from_bytes(
+                take(&mut at, 32)?
+                    .try_into()
+                    .map_err(|_| Error::Truncated)?,
+            );
+            dep_metadata.push((name, key));
+        }
+        Ok(Self {
+            package,
+            generation,
+            profile,
+            flags,
+            outputs,
+            source_reads,
+            dep_metadata,
+        })
+    }
+
+    /// Read one length-prefixed UTF-8 field at `at` within `bytes`.
+    fn read_string(at: &mut usize, bytes: &[u8]) -> Result<String, Error> {
+        let end = *at + 4;
+        let len = u32::from_le_bytes(
+            bytes
+                .get(*at..end)
+                .ok_or(Error::Truncated)?
+                .try_into()
+                .expect("4 bytes"),
+        ) as usize;
+        *at = end;
+        let end = *at + len;
+        let raw = bytes.get(*at..end).ok_or(Error::Truncated)?;
+        *at = end;
+        String::from_utf8(raw.to_vec()).map_err(|_| Error::BadMagic)
+    }
+}
+
+/// Write one length-prefixed UTF-8 field.
+fn write_string(out: &mut Vec<u8>, value: &str) {
+    let len = u32::try_from(value.len()).expect("a record string overflows a u32 length");
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(value.as_bytes());
 }
 
 #[cfg(test)]
