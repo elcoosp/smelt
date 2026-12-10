@@ -13,8 +13,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use smelt_cas::{
-    BLAZE_TOLERANCE_PCT, BoundsViolation, Certificate, Key, Measurement, MemoryStore, Metric,
-    Store, Tag, Watcher, bounds_fixture, bounds_key, drive_bounds, no_op, planted_over_budget,
+    BLAZE_TOLERANCE_PCT, BoundsViolation, Certificate, Key, LaunchGateVerdict, Measurement,
+    MemoryStore, Metric, RunnerClass, Store, Tag, Watcher, bounds_fixture, bounds_key,
+    drive_bounds, drive_launch_gate, no_op, planted_dev_green, planted_over_budget,
 };
 
 const N: usize = 10_000;
@@ -117,6 +118,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "the planted overrun must be caught"
     );
 
+    // The W31 class gate over both reports: a clean DEV run is recorded,
+    // never launch-claiming (the forged green must not survive), the
+    // REF-MAC clean run claims the gate, and a REF-MAC breach binds.
+    launch_gate_probe(&honest, &planted);
+
     // The verdict key is content-addressed: same readings, same key.
     let key = bounds_key(&real);
     assert_eq!(key, bounds_key(&real), "verdict keys are deterministic");
@@ -124,4 +130,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
+}
+
+/// The §4.3 runner-class gate's bench section (W31): rule on the honest
+/// and planted reports under both hardware classes, time the decision
+/// core, and hold the forged DEV-green control. The core carries no §4.1
+/// budget of its own — it is a decision, not a measured row — so the
+/// section asserts its rulings, not a wall time.
+fn launch_gate_probe(honest: &smelt_cas::BoundsReport, planted: &smelt_cas::BoundsReport) {
+    let dev = drive_launch_gate(RunnerClass::DevSandbox, honest);
+    assert_eq!(dev.verdict, LaunchGateVerdict::PendingRefMac);
+    assert_ne!(
+        dev.verdict,
+        planted_dev_green(),
+        "the runner-class-blind green must be refused on DEV"
+    );
+    let mac = drive_launch_gate(RunnerClass::RefMac, honest);
+    assert_eq!(mac.verdict, LaunchGateVerdict::Green);
+    let breached = drive_launch_gate(RunnerClass::RefMac, planted);
+    assert_eq!(breached.verdict, LaunchGateVerdict::Breached);
+    let gate_start = Instant::now();
+    let mut gates = 0_usize;
+    for _ in 0..N {
+        let gate = drive_launch_gate(RunnerClass::DevSandbox, honest);
+        if gate.verdict == LaunchGateVerdict::PendingRefMac {
+            gates += 1;
+        }
+        black_box(&gate);
+    }
+    let gate_us = gate_start.elapsed().as_nanos() / u128::try_from(N).unwrap_or(1) / 1000;
+    println!(
+        "launch gate: dev={:?} mac={:?} breached={:?} — {gates} pending of {N} rulings (~{gate_us} ns/ruling, no §4.1 budget; decision core)",
+        dev.verdict, mac.verdict, breached.verdict
+    );
+    assert_eq!(gates, N, "every DEV ruling stays pending");
 }
