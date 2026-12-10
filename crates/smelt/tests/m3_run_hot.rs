@@ -245,6 +245,72 @@ fn a_skipped_publish_is_caught_and_the_real_image_never_exposes_half_code() {
     );
 }
 
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn history_lost_run_session_sweeps_the_delta_the_events_could_not_deliver() {
+    // Plan §2.1: "A watcher 'history lost' flag (event overflow/race)
+    // forces a one-time full stat sweep (git racy-clean rule), then
+    // resumes." The run loop's render claims the sweep owns the delta on a
+    // degraded watcher — this pins that claim: an unreadable file degrades
+    // one watch registration, the session starts history-lost, and the
+    // edit still reaches the running child through the sweep-owned delta.
+    let dir = scratch("sweep");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/two_crate"),
+        &dir,
+    );
+    let notes = dir.join("notes.rs");
+    std::fs::write(&notes, "// a file this process cannot read again\n").expect("the file writes");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&notes)
+            .expect("the stat reads")
+            .permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&notes, perms).expect("the mode sets");
+    }
+
+    let mut session = RunSession::start_at(&dir).expect("the degraded cold run answers");
+    assert!(
+        !session.watch_is_real(),
+        "the unreadable file degrades the watcher: history is lost"
+    );
+    let cold = session.answers().to_vec();
+    assert_eq!(cold[0].answer, Some(17), "the cold answer executes");
+
+    // The save: no event can deliver it, so the §2.1 sweep owns the delta
+    // and the full §1.4 cycle runs on it.
+    let liba_src = dir.join("liba/src/lib.rs");
+    std::fs::write(&liba_src, "pub fn anchor() -> i32 {\n    42\n}\n").expect("the fixture edits");
+    let cycle = session
+        .poll_and_reload(Duration::from_secs(30))
+        .expect("the sweep-driven cycle runs")
+        .expect("the sweep surfaced the save the events lost");
+    assert_eq!(
+        cycle.changed,
+        vec![liba_src.clone()],
+        "the sweep names exactly the saved file"
+    );
+    assert!(
+        audit_reload(&cycle.steps).is_clean(),
+        "the sweep-driven cycle passes its own audit: {:?}",
+        cycle.steps
+    );
+    let warm = session.answers().to_vec();
+    assert_eq!(
+        warm[0].answer,
+        Some(42),
+        "the child observed the sweep-delivered edit"
+    );
+
+    // The next idle turn sweeps clean: no delta, no spurious cycle.
+    let idle = session
+        .poll_and_reload(Duration::from_secs(5))
+        .expect("the idle sweep runs");
+    assert!(idle.is_none(), "a clean sweep answers no delta: {idle:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 fn scratch(name: &str) -> PathBuf {
     let mut dir = std::env::temp_dir();
     dir.push(format!("smelt-run-w20-{name}-{}", std::process::id()));
