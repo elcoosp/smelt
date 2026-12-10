@@ -38,8 +38,19 @@
 //! contract is test-driven on every host (`m6_watch_macos_plan.rs`), and
 //! the real `kevent` edge is the macos-14 lane's fixture
 //! (`m6_watch_macos.rs`) — the W18 `mach_vm_remap` split.
+//!
+//! The W29 order's third deliverable — the "history-lost full-sweep rule" —
+//! is the sweep decision core this module carries beside the watcher:
+//! [`drive_sweep`] re-derives the delta from a fresh stat pass over the hot
+//! file set when the event history cannot be trusted (the degraded backend,
+//! an `IN_Q_OVERFLOW`, a vanished watch), the git racy-clean way: every
+//! file the remembered state cannot explain surfaces as a save, a vanished
+//! file is reported as itself, and a file whose bytes cannot be read
+//! decides on its stat alone and is counted (`SweepReport::stat_only`),
+//! never silently vouched. The planted control ([`planted_sweep_miss`])
+//! proves a stat-only sweep that skips the content check is caught.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -530,7 +541,13 @@ mod linux {
                     // a file watch the name is empty and the path is the wd's
                     // directory. We record the watched path itself (the plan
                     // maps F → crate C; the full path is the watched one).
-                    if name_len > 0 && at + name_len <= n {
+                    // A name the read truncated ends the buffer mid-event:
+                    // parsing past it would desync the cursor onto name
+                    // bytes, so the drain stops at the whole events it has.
+                    if name_len > 0 {
+                        if at + name_len > n {
+                            break;
+                        }
                         at += name_len;
                     }
                     if mask & IN_Q_OVERFLOW != 0 {
@@ -807,6 +824,273 @@ where
     }
     let cert = Certificate::decode(&bytes)?;
     Ok(cert.generation() == watcher.generation())
+}
+
+/// One file's sweep fact: the stat length, and — when the coordinator could
+/// read the bytes — the content key. A `key` of `None` is the stat-only
+/// fact an unreadable file contributes (a `0600` secret, a root-owned
+/// file): the sweep decides on the stat alone and counts it
+/// ([`SweepReport::stat_only`]), never claiming a content vouch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SweepFile {
+    /// The file's length in bytes, from the stat pass.
+    pub len: u64,
+    /// The content key of the bytes, when they could be read.
+    pub key: Option<Key>,
+}
+
+/// An invariant the sweep found broken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepViolation {
+    /// A file whose bytes (or length) changed since the remembered state,
+    /// but the sweep's decision silenced it — a missed save means the
+    /// coordinator would trust a stale no-op answer (§2.1's reason the
+    /// sweep exists).
+    MissedSave {
+        /// The silenced file's id in the hot-set table.
+        file: usize,
+    },
+}
+
+/// The sweep's findings for one stat pass over the hot file set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    /// The files whose content (or length, or presence) changed since the
+    /// remembered state — the delta the events could not deliver, in
+    /// hot-set id order.
+    pub saves: Vec<usize>,
+    /// The remembered files the stat pass no longer finds — reported as
+    /// themselves, never guessed into a save or a clean.
+    pub vanished: Vec<usize>,
+    /// The files the remembered state still explains.
+    pub clean: usize,
+    /// The files decided on their stat alone because the bytes could not
+    /// be read on both sides of the comparison.
+    pub stat_only: usize,
+    /// Every violation, in detection order.
+    pub violations: Vec<SweepViolation>,
+}
+
+/// The honest §2.1 sweep decision for one file, given its remembered and
+/// fresh facts. `None` on the fresh side is the vanished file; a side with
+/// no remembered fact is the new file the events never named.
+fn sweep_verdict(remembered: Option<SweepFile>, fresh: Option<SweepFile>) -> (SweepVerdict, bool) {
+    let Some(fresh) = fresh else {
+        return (
+            if remembered.is_some() {
+                SweepVerdict::Vanished
+            } else {
+                // Appeared and vanished between sweeps: no memory to compare
+                // against, no decision to report.
+                SweepVerdict::Clean
+            },
+            false,
+        );
+    };
+    let Some(remembered) = remembered else {
+        return (SweepVerdict::Save, false);
+    };
+    if fresh.len != remembered.len {
+        return (SweepVerdict::Save, false);
+    }
+    match (remembered.key, fresh.key) {
+        (Some(old), Some(new)) if old == new => (SweepVerdict::Clean, false),
+        // Differing bytes (the racy save), or a permission race — the
+        // bytes went readable or unreadable since the remembered state and
+        // content may have changed under the sweep's feet. A save is the
+        // honest answer in both: a wasted rebuild beats a missed one (the
+        // no-op path must never answer from stale bytes).
+        (Some(_), Some(_) | None) | (None, Some(_)) => {
+            // Differing bytes (the racy save), or a permission race — the
+            // bytes went readable or unreadable since the remembered state
+            // and content may have changed under the sweep's feet. A save
+            // is the honest answer in both: a wasted rebuild beats a
+            // missed one (the no-op path must never answer from stale
+            // bytes).
+            (SweepVerdict::Save, false)
+        }
+        // Unreadable on both sides: the stat is the only evidence, and the
+        // report says so. Equal lengths stay clean — a file that was
+        // unreadable at both sweeps gave the sweep nothing to reread.
+        (None, None) => (SweepVerdict::Clean, true),
+    }
+}
+
+/// The verdict a `stat_only` sweep reaches for one file: the planted
+/// coordinator's stat-alone decision — the content check the git
+/// racy-clean rule names is skipped, so a same-stat different-bytes save is
+/// silenced.
+fn planted_verdict(remembered: Option<SweepFile>, fresh: Option<SweepFile>) -> SweepVerdict {
+    let Some(fresh) = fresh else {
+        return if remembered.is_some() {
+            SweepVerdict::Vanished
+        } else {
+            SweepVerdict::Clean
+        };
+    };
+    let Some(remembered) = remembered else {
+        return SweepVerdict::Save;
+    };
+    if fresh.len != remembered.len {
+        return SweepVerdict::Save;
+    }
+    SweepVerdict::Clean
+}
+
+/// What the sweep decided for one file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweepVerdict {
+    /// The remembered state cannot explain the file: a save the events
+    /// lost.
+    Save,
+    /// The remembered state still explains the file.
+    Clean,
+    /// The remembered file is gone from the filesystem.
+    Vanished,
+}
+
+/// The §2.1 history-lost full stat sweep, driven over one hot file set.
+///
+/// `remembered` is the coordinator's per-file state at the last delta it
+/// saw; `fresh` is the stat pass it just walked (the value is `None` for a
+/// file the pass no longer finds). The sweep re-derives the delta the event
+/// history could not deliver: every file the remembered state cannot
+/// explain is a save, a vanished file is reported, and the stat-only facts
+/// are counted. With `stat_only = true` the sweep decides on lengths alone —
+/// the planted coordinator behind [`planted_sweep_miss`]; a correct sweep
+/// must be driven with `false`.
+#[must_use]
+pub fn drive_sweep(
+    remembered: &[(usize, SweepFile)],
+    fresh: &[(usize, Option<SweepFile>)],
+    stat_only: bool,
+) -> SweepReport {
+    let remembered: BTreeMap<usize, SweepFile> = remembered.iter().copied().collect();
+    let fresh: BTreeMap<usize, Option<SweepFile>> = fresh.iter().copied().collect();
+    let mut report = SweepReport::default();
+    for (&id, &fact) in &fresh {
+        let (honest, unreadable) = sweep_verdict(remembered.get(&id).copied(), fact);
+        let decided = if stat_only {
+            planted_verdict(remembered.get(&id).copied(), fact)
+        } else {
+            honest
+        };
+        if stat_only && honest == SweepVerdict::Save && decided == SweepVerdict::Clean {
+            report
+                .violations
+                .push(SweepViolation::MissedSave { file: id });
+        }
+        match decided {
+            SweepVerdict::Save => report.saves.push(id),
+            SweepVerdict::Vanished => report.vanished.push(id),
+            SweepVerdict::Clean => {
+                report.clean += 1;
+                if unreadable {
+                    report.stat_only += 1;
+                }
+            }
+        }
+    }
+    report.saves.sort_unstable();
+    report.vanished.sort_unstable();
+    report
+}
+
+/// The §2.1 sweep fixture: a four-file hot set — one untouched, one edited
+/// under the same stat (the racy save), one vanished, one new — swept by
+/// the honest coordinator. The delta names exactly the racy save and the
+/// new file, and the vanish is reported as itself.
+#[must_use]
+pub fn sweep_schedule() -> SweepReport {
+    let remembered = [
+        (
+            0,
+            SweepFile {
+                len: 16,
+                key: Some(Key::domain("smelt sweep", &[&[1_u8]])),
+            },
+        ),
+        (
+            1,
+            SweepFile {
+                len: 16,
+                key: Some(Key::domain("smelt sweep", &[&[2_u8]])),
+            },
+        ),
+        (
+            2,
+            SweepFile {
+                len: 8,
+                key: Some(Key::domain("smelt sweep", &[&[3_u8]])),
+            },
+        ),
+    ];
+    let fresh = [
+        (
+            0,
+            Some(SweepFile {
+                len: 16,
+                key: Some(Key::domain("smelt sweep", &[&[1_u8]])),
+            }),
+        ),
+        (
+            1,
+            Some(SweepFile {
+                len: 16,
+                key: Some(Key::domain("smelt sweep", &[&[9_u8]])),
+            }),
+        ),
+        (2, None),
+        (
+            3,
+            Some(SweepFile {
+                len: 24,
+                key: Some(Key::domain("smelt sweep", &[&[4_u8]])),
+            }),
+        ),
+    ];
+    drive_sweep(&remembered, &fresh, false)
+}
+
+/// The planted-bug control for the §2.1 sweep: the fixture swept by a
+/// coordinator that decides on the stat alone and skips the content check
+/// the git racy-clean rule names. The racy save is silenced — a correct
+/// oracle catches [`SweepViolation::MissedSave`].
+#[must_use]
+pub fn planted_sweep_miss() -> SweepReport {
+    let remembered = [
+        (
+            0,
+            SweepFile {
+                len: 16,
+                key: Some(Key::domain("smelt sweep", &[&[1_u8]])),
+            },
+        ),
+        (
+            1,
+            SweepFile {
+                len: 16,
+                key: Some(Key::domain("smelt sweep", &[&[2_u8]])),
+            },
+        ),
+    ];
+    let fresh = [
+        (
+            0,
+            Some(SweepFile {
+                len: 16,
+                key: Some(Key::domain("smelt sweep", &[&[1_u8]])),
+            }),
+        ),
+        (
+            1,
+            Some(SweepFile {
+                len: 16,
+                key: Some(Key::domain("smelt sweep", &[&[9_u8]])),
+            }),
+        ),
+    ];
+    drive_sweep(&remembered, &fresh, true)
 }
 
 #[cfg(test)]
