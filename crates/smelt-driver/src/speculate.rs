@@ -21,12 +21,16 @@
 //!
 //! Two decisions keep the session honest:
 //!
-//! * **Stock FE, no plugin.** The front-end is backend-independent
-//!   (outline → parse → typeck → MIR-lower all precede codegen), so the
-//!   attempt runs the §2.4.5 stock path — `plugin: None`, the same
-//!   session shape a fallback re-invocation runs. A plugin attempt's
-//!   `Fallback` reply carries no read-list, and speculation needs the
-//!   reads; the stock attempt always reports them on success.
+//! * **The build's own FE attempt.** The speculated front-end is the
+//!   front-end a build would run (§1.4 2c: "its front-end is already
+//!   done"): the plugin attempt the scheduler dispatches, with
+//!   `--emit=link,metadata` so the standalone `.rmeta` carries what a
+//!   dependent's plugin session consumes (the MIR the identity walk and
+//!   codegen read — a stock metadata-only session's record lacks it,
+//!   measured). A forge-covered unit's reply is the §2.4.5 fallback — the
+//!   front-end and its metadata precede the backend's abort — and a
+//!   fallback reply carries no read-list, so the record folds the job's
+//!   source keys instead: the exact inputs the session was given to read.
 //! * **A private incremental subdir.** The session compiles with
 //!   `-Cincremental` under `incremental_root(root)/speculate`, never the
 //!   build's own store — a build arriving mid-speculation (§1.4 2b: it
@@ -40,11 +44,11 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use smelt_cas::{Profile, ReadList, Store};
+use smelt_cas::{Key, Profile, ReadList, Store};
 
 use crate::pool::{
     BuildRequest, DriverError, Pool, driver_binary, incremental_root, ingest_fixture,
-    ingest_sources, open_arena, rustc_args, schedule,
+    ingest_sources, open_arena, plugin_beside, rmeta_of, rustc_args, schedule,
 };
 use crate::proto::{Job, Outcome};
 
@@ -53,9 +57,10 @@ use crate::proto::{Job, Outcome};
 /// inside it; a hung session is reported, never waited on forever.
 const SPECULATION_BUDGET: Duration = Duration::from_secs(120);
 
-/// One idle-worker front-end session's answer: the unit it speculated,
-/// the outputs the session emitted, and the reads its VFS recorded (the
-/// INV-01 read-list a warm hand-off can vouch for).
+/// One idle-worker front-end session's answer: the unit it speculated, the
+/// outputs the session emitted, the reads its VFS recorded (the INV-01
+/// read-list a warm hand-off can vouch for), and the dependency metadata
+/// keys it compiled against (the rest of the vouch's evidence).
 #[derive(Clone, Debug)]
 pub struct SpeculationOutcome {
     /// The package the edited item belongs to.
@@ -68,6 +73,10 @@ pub struct SpeculationOutcome {
     /// The source reads the session's VFS recorded (§2.3.3: every served
     /// read lands under the `source` group).
     pub reads: ReadList,
+    /// Each dependency's committed metadata key at session time, by crate
+    /// name: the `.rmeta` beside the dep rlib the session bound, hashed
+    /// where the fact lives (INV-01 — the record vouches what it ran on).
+    pub dep_metadata: Vec<(String, Key)>,
 }
 
 /// Speculate the front-end of `package`'s lib unit on one idle worker
@@ -130,17 +139,29 @@ pub fn speculate_unit(
         dep_pairs.push((dep_unit.name.clone(), rlib));
     }
 
+    // The attempt is the build's own FE shape (§2.4.1): the plugin attempt
+    // the scheduler dispatches, `--emit=link,metadata` so the front-end's
+    // standalone `.rmeta` lands where the phase boundary reads it — and
+    // where a dependent's plugin session finds the MIR it consumes. A
+    // forge-covered unit's reply is the §2.4.5 fallback: the front-end and
+    // its metadata precede the backend's abort, so the FE is done.
+    let driver = request.driver.clone().unwrap_or_else(driver_binary);
+    let rlib = out_dir.join(format!("lib{}.rlib", unit.name));
     let rmeta = out_dir.join(format!("lib{}.rmeta", unit.name));
-    let mut args = rustc_args(unit, &dep_pairs, &out_dir, "metadata");
+    let mut args = rustc_args(unit, &dep_pairs, &out_dir, "link,metadata");
     args.extend(request.flags.iter().cloned());
+    let sources: Vec<(PathBuf, Key)> = unit_sources[&index]
+        .iter()
+        .map(|(path, key)| (path.clone(), *key))
+        .collect();
     let job = Job {
         args,
         sources: unit_sources[&index]
             .iter()
             .map(|(path, key)| (path.clone(), *key))
             .collect(),
-        outputs: vec![rmeta],
-        plugin: None,
+        outputs: vec![rlib, rmeta],
+        plugin: plugin_beside(&driver).map(|path| path.display().to_string()),
     };
 
     // One idle slot (§1.4 2b: "on an idle worker, OFF the command's
@@ -167,20 +188,68 @@ pub fn speculate_unit(
         }
     };
     pool.shutdown()?;
+    // The reply: `Ok` carries the session's own read-list; the §2.4.5
+    // fallback — the forge backend's abort after the front-end finished —
+    // carries none, so the record folds the job's source keys instead: the
+    // exact inputs the session was given to read (INV-01), vouched again
+    // by content key when the record commits its outputs.
+    let (outputs, reads) = speculate_reply(&outcome, &job, &sources, &unit.name)?;
+    // The dep metadata keys the session compiled against: each dep rlib's
+    // side-by-side `.rmeta` (the build's FE attempt emitted both), hashed
+    // here where the binding happened. A missing one is an error — the
+    // record never vouches a fact it could not read.
+    let mut dep_metadata = Vec::with_capacity(dep_pairs.len());
+    for (name, dep_rlib) in &dep_pairs {
+        let dep_rmeta = rmeta_of(dep_rlib);
+        let bytes = std::fs::read(&dep_rmeta).map_err(|error| {
+            DriverError::Io(format!(
+                "the dependency {name}'s metadata beside {} is missing: {error}",
+                dep_rlib.display()
+            ))
+        })?;
+        dep_metadata.push((name.clone(), Key::of(&bytes)));
+    }
+    Ok(SpeculationOutcome {
+        package: unit.package.clone(),
+        name: unit.name.clone(),
+        outputs,
+        reads,
+        dep_metadata,
+    })
+}
+
+/// Interpret one idle session's reply: the front-end is done on both the
+/// success and the §2.4.5 fallback path (the forge backend's abort
+/// follows the metadata), so both yield the session's outputs — and the
+/// read-list a fallback reply lacks folds the job's own source keys.
+fn speculate_reply(
+    outcome: &Outcome,
+    job: &Job,
+    sources: &[(PathBuf, Key)],
+    name: &str,
+) -> Result<(Vec<PathBuf>, ReadList), DriverError> {
     match outcome {
-        Outcome::Ok(report) => Ok(SpeculationOutcome {
-            package: unit.package.clone(),
-            name: unit.name.clone(),
-            outputs: report.outputs,
-            reads: report.reads,
-        }),
+        Outcome::Ok(report) => Ok((report.outputs.clone(), report.reads.clone())),
+        Outcome::Fallback(reason) => {
+            let declared: Vec<PathBuf> = job
+                .outputs
+                .iter()
+                .filter(|path| path.is_file())
+                .cloned()
+                .collect();
+            if declared.is_empty() {
+                return Err(DriverError::Worker(format!(
+                    "the speculated front-end of {name} fell back without its metadata: {reason}"
+                )));
+            }
+            let mut reads = ReadList::new();
+            for (_, key) in sources {
+                reads.push(smelt_cas::Group::Source, *key);
+            }
+            Ok((declared, reads))
+        }
         Outcome::Err(message) => Err(DriverError::Worker(format!(
-            "the speculated front-end of {} failed: {message}",
-            unit.name
-        ))),
-        Outcome::Fallback(reason) => Err(DriverError::Worker(format!(
-            "the speculated front-end of {} recorded a fallback: {reason}",
-            unit.name
+            "the speculated front-end of {name} failed: {message}"
         ))),
     }
 }
