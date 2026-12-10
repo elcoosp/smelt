@@ -45,22 +45,24 @@
 //! (`planted_stale_serve`, `planted_rebuild`) prove the checks have teeth;
 //! `tests/m6_watch_speculate.rs` pins them beside the real loop.
 //!
-//! One boundary is honest here: the warm serve is the record-level hand-off
-//! the plan's step 2c names — the arriving command's decision layer (the
-//! scheduler's reuse gate, W14) does not yet consult the speculation
-//! records when it schedules the build's own front-ends. The records the
-//! session publishes are real, keyed, and verified; wiring them into the
-//! scheduler's reuse decision is the next slice on this seam.
+//! The record-level hand-off is one half of the seam: the warm serve, the
+//! cancel, the replay. The other half is the arriving command's decision
+//! layer — the scheduler's reuse gate (W14) consulting the speculation
+//! records when it schedules the build's own front-ends (`crates/smelt-
+//! driver/src/sched.rs`): the gate probes the head pointer the session
+//! commits beside every record, vouches the record's evidence against the
+//! build's current inputs, and serves the speculated `.rmeta` warm instead
+//! of dispatching a worker (§1.4 2c: "its front-end is already done").
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use smelt_cas::{
-    Error as CasError, FileStore, SPECULATE_STEPS, SpecOp, SpecReport, Store, Tag, Watcher,
-    speculation_key,
+    Error as CasError, FileStore, SPECULATE_STEPS, SpecOp, SpecReport, Store, SweepFile, Tag,
+    Watcher, drive_sweep, speculation_key,
 };
 use smelt_driver::{BuildRequest, SpeculationOutcome, UnitOutcome, speculate_unit};
 
@@ -74,9 +76,6 @@ use crate::gc::LeaseGuard;
 pub fn records_store_path(root: &Path) -> PathBuf {
     root.join("target/smelt/records.cas")
 }
-
-/// The label prefixing every speculation record's on-media magic.
-const RECORD_MAGIC: &[u8; 4] = b"SMWV";
 
 /// Every way the watch lifecycle can fail, naming the step.
 #[derive(Debug)]
@@ -240,138 +239,14 @@ impl ServeReport {
     }
 }
 
-/// The bytes of a speculation record: magic, version, the crate, the
-/// generation, the FE session's outputs, and the source reads its VFS
-/// recorded — the real evidence a warm hand-off serves.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpeculationRecord {
-    /// The package the record speculates.
-    pub package: String,
-    /// The watcher generation the starting save ran at.
-    pub generation: u64,
-    /// The paths the FE session emitted.
-    pub outputs: Vec<PathBuf>,
-    /// The source reads the session's VFS recorded, as raw 32-byte keys.
-    pub source_reads: Vec<[u8; 32]>,
-}
-
-impl SpeculationRecord {
-    /// Encode the record for the store.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(RECORD_MAGIC);
-        out.extend_from_slice(&1_u32.to_le_bytes());
-        let package_len = u32::try_from(self.package.len()).unwrap_or(u32::MAX);
-        out.extend_from_slice(&package_len.to_le_bytes());
-        out.extend_from_slice(self.package.as_bytes());
-        out.extend_from_slice(&self.generation.to_le_bytes());
-        let output_count = u32::try_from(self.outputs.len()).unwrap_or(u32::MAX);
-        out.extend_from_slice(&output_count.to_le_bytes());
-        for output in &self.outputs {
-            let bytes = output.to_string_lossy().into_owned();
-            let bytes_len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-            out.extend_from_slice(&bytes_len.to_le_bytes());
-            out.extend_from_slice(bytes.as_bytes());
-        }
-        let read_count = u32::try_from(self.source_reads.len()).unwrap_or(u32::MAX);
-        out.extend_from_slice(&read_count.to_le_bytes());
-        for read in &self.source_reads {
-            out.extend_from_slice(read);
-        }
-        out
-    }
-
-    /// Decode a record's bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`WatchError::Store`] when the bytes are not a record this
-    /// module writes (a wrong magic or a truncated field).
-    pub fn decode(bytes: &[u8]) -> Result<Self, WatchError> {
-        let bad = |message: &'static str| {
-            WatchError::Store(format!("the speculation record is unreadable: {message}"))
-        };
-        let mut cursor = 0_usize;
-        let take = |cursor: &mut usize, len: usize, total: usize| -> Option<&[u8]> {
-            if *cursor + len > total {
-                return None;
-            }
-            let slice = &bytes[*cursor..*cursor + len];
-            *cursor += len;
-            Some(slice)
-        };
-        let Some(magic) = take(&mut cursor, 4, bytes.len()) else {
-            return Err(bad("truncated before the magic"));
-        };
-        if magic != RECORD_MAGIC {
-            return Err(bad("wrong magic"));
-        }
-        let Some(version) = take(&mut cursor, 4, bytes.len()) else {
-            return Err(bad("truncated before the version"));
-        };
-        let version = u32::from_le_bytes(version.try_into().map_err(|_| bad("version"))?);
-        if version != 1 {
-            return Err(bad("unknown version"));
-        }
-        let Some(len_bytes) = take(&mut cursor, 4, bytes.len()) else {
-            return Err(bad("truncated before the package length"));
-        };
-        let package_len =
-            u32::from_le_bytes(len_bytes.try_into().map_err(|_| bad("package length"))?) as usize;
-        let Some(package_bytes) = take(&mut cursor, package_len, bytes.len()) else {
-            return Err(bad("truncated inside the package"));
-        };
-        let package = String::from_utf8(package_bytes.to_vec())
-            .map_err(|_| bad("the package is not UTF-8"))?;
-        let Some(gen_bytes) = take(&mut cursor, 8, bytes.len()) else {
-            return Err(bad("truncated before the generation"));
-        };
-        let generation = u64::from_le_bytes(gen_bytes.try_into().map_err(|_| bad("generation"))?);
-        let mut outputs = Vec::new();
-        let Some(output_count_bytes) = take(&mut cursor, 4, bytes.len()) else {
-            return Err(bad("truncated before the output count"));
-        };
-        let output_count = u32::from_le_bytes(
-            output_count_bytes
-                .try_into()
-                .map_err(|_| bad("output count"))?,
-        ) as usize;
-        for _ in 0..output_count {
-            let Some(len_bytes) = take(&mut cursor, 4, bytes.len()) else {
-                return Err(bad("truncated inside the outputs"));
-            };
-            let len = u32::from_le_bytes(len_bytes.try_into().map_err(|_| bad("output length"))?)
-                as usize;
-            let Some(path_bytes) = take(&mut cursor, len, bytes.len()) else {
-                return Err(bad("truncated inside an output path"));
-            };
-            outputs.push(PathBuf::from(
-                String::from_utf8(path_bytes.to_vec())
-                    .map_err(|_| bad("an output path is not UTF-8"))?,
-            ));
-        }
-        let Some(read_count_bytes) = take(&mut cursor, 4, bytes.len()) else {
-            return Err(bad("truncated before the read count"));
-        };
-        let read_count =
-            u32::from_le_bytes(read_count_bytes.try_into().map_err(|_| bad("read count"))?)
-                as usize;
-        let mut source_reads = Vec::with_capacity(read_count);
-        for _ in 0..read_count {
-            let Some(read) = take(&mut cursor, 32, bytes.len()) else {
-                return Err(bad("truncated inside the source reads"));
-            };
-            source_reads.push(read.try_into().map_err(|_| bad("a read key"))?);
-        }
-        Ok(Self {
-            package,
-            generation,
-            outputs,
-            source_reads,
-        })
-    }
-}
+/// The real speculation record (§1.4 2b–2c): the cas core owns the
+/// format — the evidence an arriving build's reuse gate vouches (the
+/// outputs' content keys, the VFS source reads, the dependency metadata
+/// keys, the session shape) — and this module publishes it under
+/// [`speculation_key`] with the head pointer the gate probes.
+pub use smelt_cas::{
+    SpeculationRecord, speculation_head_decode, speculation_head_encode, speculation_head_key,
+};
 
 /// What a speculation thread hands back when its turn ends.
 type JoinOutcome = Result<SpeculationOutcome, String>;
@@ -418,6 +293,13 @@ pub struct WatchSession {
     /// The saves the loop has started, per package: the crate's latest
     /// edit generation (the core's `crate_gen`).
     crate_generations: BTreeMap<String, u64>,
+    /// The §2.1 remembered state the history-lost sweep compares against:
+    /// every hot-set file's stat length and content key at the last delta
+    /// the loop saw.
+    snapshot: BTreeMap<PathBuf, SweepFile>,
+    /// How many full stat sweeps the loop walked (the §2.1 rule's own
+    /// count, for the report).
+    sweeps: usize,
     /// The loop's op log, in walk order — the replay the oracle audits.
     ops: Vec<SpecOp>,
     lease: Option<LeaseGuard>,
@@ -467,6 +349,7 @@ impl WatchSession {
 
         let (watcher, real_watch) = watch_sources(root, &owners)?;
         let store = FileStore::open(&records_store_path(root)).map_err(WatchError::from)?;
+        let snapshot = sweep_snapshot(root);
         let mut session = Self {
             root: root.to_path_buf(),
             units: report.units,
@@ -482,6 +365,8 @@ impl WatchSession {
             turns: Vec::new(),
             cancelled: 0,
             crate_generations: BTreeMap::new(),
+            snapshot,
+            sweeps: 0,
             ops: Vec::new(),
             lease: None,
         };
@@ -497,6 +382,14 @@ impl WatchSession {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Whether the kernel backend watches every source file. `false` is
+    /// the §2.1 history-lost state: the loop's full stat sweep owns the
+    /// delta, and every poll walks it.
+    #[must_use]
+    pub fn watch_is_real(&self) -> bool {
+        self.real_watch
     }
 
     /// The cached path→crate table (§1.4 2a).
@@ -534,12 +427,30 @@ impl WatchSession {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<SpecCycle>, WatchError> {
-        let changed = self
+        let mut changed = self
             .watcher
             .poll(timeout)
             .map_err(|error| WatchError::Watch(error.to_string()))?;
         if changed.is_empty() {
-            return Ok(None);
+            // §2.1: "A watcher 'history lost' flag (event overflow/race)
+            // forces a one-time full stat sweep (git racy-clean rule), then
+            // resumes." The empty poll is exactly the turn the events could
+            // not serve: a history-lost watcher re-derives the delta from
+            // the filesystem instead of answering an idle turn it cannot
+            // vouch for.
+            if !self.watcher.history_lost() {
+                return Ok(None);
+            }
+            changed = self.history_sweep();
+            if changed.is_empty() {
+                return Ok(None);
+            }
+        } else {
+            // The events delivered: the saved files' current bytes are the
+            // remembered state the next sweep compares against.
+            for path in &changed {
+                self.snapshot.insert(path.clone(), sweep_fact(path));
+            }
         }
         let mut batch_cancelled = 0_usize;
         let mut edited: BTreeMap<String, u64> = BTreeMap::new();
@@ -602,6 +513,54 @@ impl WatchSession {
         }))
     }
 
+    /// The §2.1 full stat sweep: one fact per hot-set file (the remembered
+    /// snapshot's paths and the fresh walk's, a vanished file reported as
+    /// itself), driven through the cas core. Returns the save paths the
+    /// sweep surfaced, in hot-set order, and adopts the fresh facts as the
+    /// remembered state. A real backend that lost history resumes after
+    /// the sweep (its events deliver again); a lost backend keeps the flag
+    /// — the sweep owns every turn's delta.
+    fn history_sweep(&mut self) -> Vec<PathBuf> {
+        self.sweeps += 1;
+        let walked = sweep_facts(&self.root);
+        // The union table, in sorted path order: every remembered path and
+        // every walked one. A remembered path the walk no longer finds is
+        // the vanished file — the fresh fact is `None`, the core reports it
+        // as itself, and the snapshot drops it.
+        let mut union: BTreeSet<PathBuf> = self.snapshot.keys().cloned().collect();
+        let fresh_by_path: BTreeMap<PathBuf, SweepFile> = walked.iter().cloned().collect();
+        union.extend(fresh_by_path.keys().cloned());
+        let paths: Vec<PathBuf> = union.into_iter().collect();
+        let remembered: Vec<(usize, SweepFile)> = paths
+            .iter()
+            .enumerate()
+            .filter_map(|(id, path)| self.snapshot.get(path).map(|fact| (id, *fact)))
+            .collect();
+        let fresh: Vec<(usize, Option<SweepFile>)> = paths
+            .iter()
+            .enumerate()
+            .map(|(id, path)| (id, fresh_by_path.get(path).copied()))
+            .collect();
+        let report = drive_sweep(&remembered, &fresh, false);
+        debug_assert!(
+            report.violations.is_empty(),
+            "the honest sweep drive violates nothing: {:?}",
+            report.violations
+        );
+        // The fresh walk is the remembered state from here on: saves keep
+        // their walked facts, vanished files leave the table.
+        self.snapshot = fresh_by_path;
+        if self.real_watch {
+            // §2.1: "then resumes" — the backend's events deliver again.
+            self.watcher.resume_after_sweep();
+        }
+        report
+            .saves
+            .into_iter()
+            .map(|id| paths[id].clone())
+            .collect()
+    }
+
     /// The idle turn's end: join every in-flight session (up to
     /// `timeout` each), drop the superseded ones' outcomes — the txn
     /// abort, the record never staged — and publish the fresh ones'
@@ -643,20 +602,43 @@ impl WatchSession {
             }
             match outcome {
                 Ok(speculated) => {
+                    // The v2 record: every output vouched by its content
+                    // key, the session's shape (profile + flags) the gate
+                    // vouches its request against, and the dep metadata
+                    // keys the session compiled against (INV-01).
+                    let mut outputs = Vec::with_capacity(speculated.outputs.len());
+                    for output in &speculated.outputs {
+                        let bytes = fs::read(output).map_err(|error| {
+                            WatchError::Io(format!(
+                                "the speculated output {} is unreadable: {error}",
+                                output.display()
+                            ))
+                        })?;
+                        outputs.push((output.clone(), smelt_cas::Key::of(&bytes)));
+                    }
                     let record = SpeculationRecord {
                         package: speculated.package.clone(),
                         generation,
-                        outputs: speculated.outputs.clone(),
-                        source_reads: speculated
-                            .reads
-                            .group(smelt_cas::Group::Source)
-                            .iter()
-                            .map(|key| *key.as_bytes())
-                            .collect(),
+                        profile: smelt_cas::Profile::Dev,
+                        flags: vec![crate::run::FORGE_FLAG.to_owned()],
+                        outputs,
+                        source_reads: speculated.reads.group(smelt_cas::Group::Source).to_vec(),
+                        dep_metadata: speculated.dep_metadata.clone(),
                     };
                     let key = speculation_key(self.crate_index(&package)?, generation);
+                    // The head pointer rides the same commit as the record:
+                    // an arriving build probes one key per edited crate
+                    // instead of guessing generations it never saw.
+                    let head = speculation_head_key(&package);
                     self.store
                         .insert(key, Tag::Metadata.pack(false), &record.encode())
+                        .map_err(WatchError::from)?;
+                    self.store
+                        .insert(
+                            head,
+                            Tag::Metadata.pack(false),
+                            &speculation_head_encode(&key),
+                        )
                         .map_err(WatchError::from)?;
                     self.store.commit().map_err(WatchError::from)?;
                     let reads_sources = speculated.reads.group(smelt_cas::Group::Source).len();
@@ -770,9 +752,11 @@ impl WatchSession {
             if self.real_watch {
                 "the kernel backend watches the source files".to_owned()
             } else {
-                "degraded: the kernel backend is unavailable, the §2.1 \
-                 history-lost sweep owns the delta"
-                    .to_owned()
+                format!(
+                    "degraded: the kernel backend is unavailable, the §2.1 \
+                     history-lost sweep owns the delta ({} full sweeps)",
+                    self.sweeps
+                )
             }
         );
         let _ = writeln!(
@@ -803,16 +787,17 @@ impl WatchSession {
     }
 
     /// The build request the speculation sessions run under: the plain
-    /// build lifecycle's shape (dev profile, the stock argv, the plugin
-    /// auto-located), so the speculated front-end is the front-end a
-    /// build would run.
+    /// build lifecycle's shape (dev profile, the stock loader, the build
+    /// command's own flag) so the speculated front-end is the front-end a
+    /// build would run — the session shape the arriving build's reuse gate
+    /// vouches the record against (§1.4 2c).
     fn speculation_request(&self) -> Result<BuildRequest, WatchError> {
         Ok(BuildRequest {
             root: self.root.clone(),
             workers: crate::run::worker_count(),
             driver: Some(crate::run::driver_binary()?),
             plugin: None,
-            flags: Vec::new(),
+            flags: vec![crate::run::FORGE_FLAG.to_owned()],
             profile: smelt_cas::Profile::Dev,
         })
     }
@@ -892,4 +877,31 @@ fn source_files(root: &Path) -> impl Iterator<Item = PathBuf> {
     walk(root, &mut files);
     files.sort();
     files.into_iter()
+}
+
+/// The §2.1 remembered state one file contributes: its stat length, and —
+/// when the bytes could be read — the content key. A file this process
+/// cannot read (a `0600` secret) keeps the stat-only fact; the sweep
+/// decides on the stat alone and counts it, never claiming a vouch.
+fn sweep_fact(path: &Path) -> SweepFile {
+    let len = fs::metadata(path).map_or(0, |meta| meta.len());
+    let key = fs::read(path).ok().map(|bytes| smelt_cas::Key::of(&bytes));
+    SweepFile { len, key }
+}
+
+/// The fresh stat pass over the whole hot set: one fact per file, in
+/// sorted path order (§2.1's full sweep input).
+fn sweep_facts(root: &Path) -> Vec<(PathBuf, SweepFile)> {
+    source_files(root)
+        .map(|path| {
+            let fact = sweep_fact(&path);
+            (path, fact)
+        })
+        .collect()
+}
+
+/// The remembered state the loop starts from: the hot set as the cold
+/// build's answer left it.
+fn sweep_snapshot(root: &Path) -> BTreeMap<PathBuf, SweepFile> {
+    sweep_facts(root).into_iter().collect()
 }
