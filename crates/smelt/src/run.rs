@@ -19,13 +19,16 @@
 //! the §2.5.1 dev reservation, and executes every bound body through its
 //! §2.5.4 GOT entry. The loop re-runs that lifecycle per watcher delta:
 //! the real inotify watcher (§2.1's Linux seam; the non-Linux backend is
-//! the honest history-lost state the plan names as a deferral) reports
-//! the save, the driver re-runs the edited units, the image re-links the
-//! replaced derivation through the reload edge — new symbols link, changed
-//! compile keys hot-patch through their stable symbol's GOT entry, and
-//! callers of moved callees re-publish against the new slots — and the
-//! child (the [`EntryHandle`]s created once at start, never re-created)
-//! re-observes through the same entries it already holds. No restart.
+//! the honest history-lost state) reports the save, the driver re-runs
+//! the edited units, the image re-links the replaced derivation through
+//! the reload edge — new symbols link, changed compile keys hot-patch
+//! through their stable symbol's GOT entry, and callers of moved callees
+//! re-publish against the new slots — and the child (the [`EntryHandle`]s
+//! created once at start, never re-created) re-observes through the same
+//! entries it already holds. No restart. A history-lost watcher serves no
+//! events, so the loop's full stat sweep owns the delta instead (§2.1's
+//! git racy-clean rule, W29's "history-lost full-sweep rule"): every idle
+//! poll re-derives the save set from the filesystem and resumes.
 //!
 //! The module also carries the loop's sans-IO decision core
 //! ([`audit_reload`]): the §1.4 cycle's step order, audited over the real
@@ -34,12 +37,13 @@
 //! must be caught, because a child that observes after an unpublished
 //! relink is exactly the half-patched exposure the plan forbids.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use smelt_cas::{Binding, EntryHandle, FileStore, Image, Isa, Watcher};
+use smelt_cas::{Binding, EntryHandle, FileStore, Image, Isa, SweepFile, Watcher, drive_sweep};
 use smelt_driver::{BuildReport, BuildRequest, DriverError, UnitOutcome, run_build};
 use smelt_image::{LinkError, LinkedKeys, dev_image_for, link_crate_ingots, reload_crate_ingots};
 
@@ -274,6 +278,13 @@ pub struct RunSession {
     handles: Vec<(String, u64, EntryHandle)>,
     known: LinkedKeys,
     answers: Vec<ExecutedAnswer>,
+    /// The §2.1 remembered state the history-lost sweep compares against:
+    /// every hot-set file's stat length and content key at the last delta
+    /// the loop saw.
+    snapshot: BTreeMap<PathBuf, SweepFile>,
+    /// How many full stat sweeps the loop walked (the §2.1 rule's count,
+    /// for the report).
+    sweeps: usize,
     /// The session's answer lease (§2.2.6): held for the whole loop's
     /// lifetime, removed when the session drops.
     lease: Option<crate::gc::LeaseGuard>,
@@ -315,6 +326,8 @@ impl RunSession {
             handles,
             known,
             answers: Vec::new(),
+            snapshot: sweep_snapshot(root),
+            sweeps: 0,
             lease: None,
         };
         session.answers = session.execute();
@@ -329,6 +342,56 @@ impl RunSession {
     #[must_use]
     pub fn answers(&self) -> &[ExecutedAnswer] {
         &self.answers
+    }
+
+    /// Whether the kernel backend watches every source file. `false` is
+    /// the §2.1 history-lost state: the loop's full stat sweep owns the
+    /// delta, and every idle poll walks it.
+    #[must_use]
+    pub fn watch_is_real(&self) -> bool {
+        self.watch_state == WatchState::Real
+    }
+
+    /// The §2.1 full stat sweep over the run loop's hot set: the union of
+    /// the remembered snapshot's paths and the fresh walk's, driven through
+    /// the cas core. Returns the save paths the sweep surfaced and adopts
+    /// the fresh facts as the remembered state. A real backend that lost
+    /// history resumes after the sweep; a lost one keeps the flag — the
+    /// sweep owns every turn's delta.
+    fn history_sweep(&mut self) -> Vec<PathBuf> {
+        self.sweeps += 1;
+        let walked = sweep_facts(&self.root);
+        let mut union: std::collections::BTreeSet<PathBuf> =
+            self.snapshot.keys().cloned().collect();
+        let fresh_by_path: BTreeMap<PathBuf, SweepFile> = walked.iter().cloned().collect();
+        union.extend(fresh_by_path.keys().cloned());
+        let paths: Vec<PathBuf> = union.into_iter().collect();
+        let remembered: Vec<(usize, SweepFile)> = paths
+            .iter()
+            .enumerate()
+            .filter_map(|(id, path)| self.snapshot.get(path).map(|fact| (id, *fact)))
+            .collect();
+        let fresh: Vec<(usize, Option<SweepFile>)> = paths
+            .iter()
+            .enumerate()
+            .map(|(id, path)| (id, fresh_by_path.get(path).copied()))
+            .collect();
+        let report = drive_sweep(&remembered, &fresh, false);
+        debug_assert!(
+            report.violations.is_empty(),
+            "the honest sweep drive violates nothing: {:?}",
+            report.violations
+        );
+        self.snapshot = fresh_by_path;
+        if self.watch_state == WatchState::Real {
+            // §2.1: "then resumes" — the backend's events deliver again.
+            self.watcher.resume_after_sweep();
+        }
+        report
+            .saves
+            .into_iter()
+            .map(|id| paths[id].clone())
+            .collect()
     }
 
     /// The live binding of `symbol`: the slot its latest version occupies
@@ -364,12 +427,30 @@ impl RunSession {
     /// [`RunError::Schedule`] when the cycle's own audit catches it out of
     /// order — the loop never answers from a cycle it cannot vouch for.
     pub fn poll_and_reload(&mut self, timeout: Duration) -> Result<Option<CycleReport>, RunError> {
-        let changed = self
+        let mut changed = self
             .watcher
             .poll(timeout)
             .map_err(|error| RunError::Watch(error.to_string()))?;
         if changed.is_empty() {
-            return Ok(None);
+            // §2.1: "A watcher 'history lost' flag (event overflow/race)
+            // forces a one-time full stat sweep (git racy-clean rule), then
+            // resumes." The empty poll is the turn the events could not
+            // serve: a history-lost watcher re-derives the delta from the
+            // filesystem instead of answering an idle turn it cannot vouch
+            // for.
+            if !self.watcher.history_lost() {
+                return Ok(None);
+            }
+            changed = self.history_sweep();
+            if changed.is_empty() {
+                return Ok(None);
+            }
+        } else {
+            // The events delivered: the saved files' current bytes are the
+            // remembered state the next sweep compares against.
+            for path in &changed {
+                self.snapshot.insert(path.clone(), sweep_fact(path));
+            }
         }
         let mut steps = vec![ReloadStep::WatchDelta];
 
@@ -502,9 +583,11 @@ impl RunSession {
             match self.watch_state {
                 WatchState::Real => "the kernel backend watches the source files".to_owned(),
                 WatchState::Degraded => {
-                    "degraded: the kernel backend is unavailable, the §2.1 \
-                     history-lost sweep owns the delta"
-                        .to_owned()
+                    format!(
+                        "degraded: the kernel backend is unavailable, the §2.1 \
+                         history-lost sweep owns the delta ({} full sweeps)",
+                        self.sweeps
+                    )
                 }
             }
         );
@@ -539,7 +622,12 @@ pub fn run_at(root: &Path) -> Result<String, RunError> {
 /// flag the D-04 subset compiles under. The `test` command drives the
 /// same lifecycle (the lib sessions' selection records are its §1.4
 /// step-2 input).
-pub(crate) fn drive_build(root: &Path) -> Result<BuildReport, RunError> {
+///
+/// # Errors
+///
+/// Returns the [`RunError`] naming the lifecycle step that failed: the
+/// ingest, a worker session, or the records store.
+pub fn drive_build(root: &Path) -> Result<BuildReport, RunError> {
     let request = BuildRequest {
         root: root.to_path_buf(),
         workers: worker_count(),
@@ -614,6 +702,35 @@ fn source_files(root: &Path) -> impl Iterator<Item = PathBuf> {
     walk(root, &mut files);
     files.sort();
     files.into_iter()
+}
+
+/// The §2.1 remembered state one file contributes: its stat length, and —
+/// when the bytes could be read — the content key. A file this process
+/// cannot read keeps the stat-only fact; the sweep decides on the stat
+/// alone and counts it, never claiming a vouch.
+fn sweep_fact(path: &Path) -> SweepFile {
+    let len = std::fs::metadata(path).map_or(0, |meta| meta.len());
+    let key = std::fs::read(path)
+        .ok()
+        .map(|bytes| smelt_cas::Key::of(&bytes));
+    SweepFile { len, key }
+}
+
+/// The fresh stat pass over the run loop's hot set (the `.rs` and `.toml`
+/// files, `target/` excluded): one fact per file, in sorted path order.
+fn sweep_facts(root: &Path) -> Vec<(PathBuf, SweepFile)> {
+    source_files(root)
+        .map(|path| {
+            let fact = sweep_fact(&path);
+            (path, fact)
+        })
+        .collect()
+}
+
+/// The remembered state the loop starts from: the hot set as the cold
+/// build's answer left it.
+fn sweep_snapshot(root: &Path) -> BTreeMap<PathBuf, SweepFile> {
+    sweep_facts(root).into_iter().collect()
 }
 
 /// The pool size: the machine's parallelism (the engine clamps to the
