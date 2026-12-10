@@ -10,6 +10,7 @@ stable seams on stable Rust.
 
 | Plan section | Seam | Entry points |
 | --- | --- | --- |
+| §2.1 | The CLI contract's `--json` half: one schema'd JSON object per `du`/`why`/`build` invocation, `schema/cli.v1.json` drift-checked like the protocol schema (embedded byte-identical, version-handshaked, planted-drift controls) | `smelt::json`, `du_object`, `why_object`, `build_object`, `release_object`, `Schema`, `SCHEMA_TEXT`, `SCHEMA_VERSION` |
 | §2.2.1–2.2.2 | Two-slot head, segments, interpolation index, flip commit | [`Store`], [`MemoryStore`], [`FileStore`], [`lookup`], [`ReferenceModel`] |
 | §2.2.3 | FastCDC chunk tier (avg 8 KiB) | `cut`, `CHUNK_AVG` |
 | §2.2.4 | CoW restore ladder (FICLONE/clonefile → hardlink → copy) | `restore_record`, `Method` |
@@ -109,6 +110,10 @@ the head pointer, vouches the record against its current inputs
   feeds it through the same 2a–3 path)
   over the
   `smelt-cas` and `smelt-image` seams; all seven §1.1 commands are real.
+  The §2.1 contract's `--json` half is real too: `du`, `why`, and `build`
+  answer as one schema'd JSON object (`crates/smelt/src/json.rs`,
+  `schema/cli.v1.json` embedded byte-identical and drift-checked like the
+  protocol schema) instead of the text report.
 - `crates/smelt/fixtures/two_crate/` — the 2-crate fixture the M2 slice-1
   acceptance compiles through real workers.
 - `crates/smelt-codegen/` — the one backend (§2.4, orders W11/W08/W10b/
@@ -192,6 +197,7 @@ cargo run -p smelt -- run               # §1.4 run lifecycle: build → image �
 cargo run -p smelt -- gc                # collect the records store from live leases + the answer of record (M4, W24)
 cargo run -p smelt -- watch             # the §1.4 watch lifecycle: speculate-on-save, warm hand-off, cancel (M6, W30)
 cargo run -p smelt --example du_command_demo      # the du command surface demo
+cargo run -p smelt --example json_cli_demo        # the §2.1 --json surface: one schema'd object, the cli.v1 drift check, the planted control
 cargo run -p smelt --example run_demo             # the W20 cold path + one hot-reload cycle
 cargo run -p smelt --example release_export_demo  # the W22 cold export + the W23 incremental cycle
 cargo run -p smelt --example gc_command_demo      # the W24 collection with live and stale leases
