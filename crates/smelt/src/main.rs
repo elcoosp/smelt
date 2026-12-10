@@ -18,6 +18,7 @@ extern crate rustc_span;
 extern crate rustc_target;
 
 use std::ffi::OsString;
+use std::fmt;
 use std::fmt::Write as _;
 
 use smelt::build;
@@ -27,6 +28,7 @@ use smelt::gc;
 use smelt::release;
 use smelt::run;
 use smelt::test;
+use smelt::watch;
 use smelt::why;
 
 fn main() {
@@ -66,84 +68,43 @@ fn dispatch(argv: &[OsString]) -> i32 {
                 1
             }
         },
-        Command::Build { release: false } => match build::run() {
-            Ok(report) => {
-                print!("{report}");
-                0
-            }
-            Err(error) => {
-                eprintln!("error: {error}");
-                1
-            }
-        },
-        Command::Build { release: true } => match release::run() {
-            Ok(report) => {
-                print!("{report}");
-                0
-            }
-            Err(error) => {
-                eprintln!("error: {error}");
-                1
-            }
-        },
-        Command::Why { package } => match why::run(package.as_deref()) {
-            Ok(report) => {
-                print!("{report}");
-                0
-            }
-            Err(error) => {
-                eprintln!("error: {error}");
-                1
-            }
-        },
-        Command::Run => match run::run() {
-            Ok(report) => {
-                print!("{report}");
-                0
-            }
-            Err(error) => {
-                eprintln!("error: {error}");
-                1
-            }
-        },
-        Command::Gc => match gc::run() {
-            Ok(report) => {
-                print!("{report}");
-                0
-            }
-            // §2.1's exit contract: store corruption is exit 3 — "store
-            // corruption detected (never serve wrong bytes, INV-05)".
-            Err(error) if error.is_corruption() => {
-                eprintln!("error: {error}");
-                3
-            }
-            Err(error) => {
-                eprintln!("error: {error}");
-                1
-            }
-        },
-        Command::Test => match test::run() {
-            Ok(report) => {
-                print!("{report}");
-                0
-            }
-            // The same exit contract: a store whose bytes cannot be
-            // served honestly is exit 3, any other failure is exit 1.
-            Err(error) if error.is_corruption() => {
-                eprintln!("error: {error}");
-                3
-            }
-            Err(error) => {
-                eprintln!("error: {error}");
-                1
-            }
-        },
-        pending => {
-            let row = pending.roadmap_row().unwrap_or("a later roadmap row");
-            eprintln!(
-                "error: `smelt {}` is not implemented yet: it ships with roadmap row {row} (docs/ARCHITECTURE.md §4.2).",
-                pending.name()
-            );
+        Command::Build { release: false } => exit_for(build::run(), false),
+        Command::Build { release: true } => exit_for(release::run(), false),
+        Command::Why { package } => exit_for(why::run(package.as_deref()), false),
+        Command::Run => exit_for(run::run(), false),
+        Command::Gc => {
+            let report = gc::run();
+            let corruption = report.as_ref().is_err_and(smelt::GcError::is_corruption);
+            exit_for(report, corruption)
+        }
+        Command::Test => {
+            let report = test::run();
+            let corruption = report.as_ref().is_err_and(smelt::TestError::is_corruption);
+            exit_for(report, corruption)
+        }
+        Command::Watch => {
+            let report = watch::run();
+            let corruption = report.as_ref().is_err_and(smelt::WatchError::is_corruption);
+            exit_for(report, corruption)
+        }
+    }
+}
+
+/// The §2.1 exit contract every report-printing command answers under:
+/// success prints the report and exits 0; store corruption ("never serve
+/// wrong bytes", INV-05) exits 3; any other failure exits 1.
+fn exit_for<E: fmt::Display>(report: Result<String, E>, corruption: bool) -> i32 {
+    match report {
+        Ok(text) => {
+            print!("{text}");
+            0
+        }
+        Err(error) if corruption => {
+            eprintln!("error: {error}");
+            3
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
             1
         }
     }
@@ -189,6 +150,9 @@ fn help() -> String {
         text,
         "  test         select and run tests from CodeId postings through the fork-server (real, M5 — §5 W27)"
     );
-    let _ = writeln!(text, "  watch        watcher + speculate-on-save (row M6)");
+    let _ = writeln!(
+        text,
+        "  watch        the §1.4 watch lifecycle: speculate-on-save on an idle worker, warm hand-off, cancel (real, M6 — §5 W30)"
+    );
     text
 }
