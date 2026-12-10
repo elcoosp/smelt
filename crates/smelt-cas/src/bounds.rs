@@ -31,6 +31,14 @@
 //! must trip both [`BoundsViolation::OverBudget`] and the 2 ms
 //! [`BoundsViolation::HardGate`], proving the gate is load-bearing at
 //! launch.
+//!
+//! The G6 claim is class-gated (§4.3, W31): [`RunnerClass`] carries the
+//! hardware class every recorded number names (INV-12), [`drive_launch_gate`]
+//! rules the claim — green only on `REF-MAC` with a clean report, breached
+//! on a reference-class breach, and *pending* on a development-class runner,
+//! whose numbers are recorded but never launch-claiming — and
+//! [`planted_dev_green`] is the control proving a runner-class-blind
+//! checker's green cannot survive the class rule.
 
 use crate::format::Key;
 
@@ -255,6 +263,124 @@ pub fn bounds_key(measurements: &[Measurement]) -> Key {
     Key::domain("smelt bounds", &[&parts])
 }
 
+/// The §4.3 hardware class the harness's numbers were recorded on.
+///
+/// §4.3: "`REF-MAC`: Apple Silicon, ≥10 cores (P+E), macOS 26.x, APFS. …
+/// Sandbox-class runners may produce *development* numbers, but every
+/// launch gate (G6) requires REF-MAC." The class is part of the INV-12
+/// tuple — every recorded number carries its runner class — and the G6
+/// claim keys on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunnerClass {
+    /// The plan's reference macOS class: the only one a launch gate (G6)
+    /// may be claimed on.
+    RefMac,
+    /// A development-class runner (the sandbox, a laptop): measurements are
+    /// recorded honestly, never launch-claiming.
+    DevSandbox,
+}
+
+impl RunnerClass {
+    /// The plan's hardware-class name, as the report records it (INV-12).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RefMac => "REF-MAC",
+            Self::DevSandbox => "DEV-SANDBOX",
+        }
+    }
+
+    /// Whether a G6 launch claim may be made on this class. §4.3: "every
+    /// launch gate (G6) requires REF-MAC."
+    #[must_use]
+    pub const fn gates_launch(self) -> bool {
+        match self {
+            Self::RefMac => true,
+            Self::DevSandbox => false,
+        }
+    }
+}
+
+/// The G6 launch claim state for one measured run. `label` is the stable
+/// report token the bounds JSON records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchGateVerdict {
+    /// The reference class measured every §4.1 row within the blaze rule —
+    /// the launch gate is green (§4.2 G6: "every bound measured within 10%
+    /// on REF-MAC").
+    Green,
+    /// A development-class run: the rows are recorded, but the claim waits
+    /// for the reference class — §4.3 reserves G6 for `REF-MAC`.
+    PendingRefMac,
+    /// The reference class measured, and a row breached — the launch gate
+    /// is dead until the regression is fixed.
+    Breached,
+}
+
+impl LaunchGateVerdict {
+    /// The stable report token.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Green => "green",
+            Self::PendingRefMac => "pending-ref-mac",
+            Self::Breached => "breached",
+        }
+    }
+}
+
+/// The launch gate's findings for one run: the claim state plus the row
+/// facts, so a withheld claim still records every violation it saw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchGateReport {
+    /// The G6 claim state.
+    pub verdict: LaunchGateVerdict,
+    /// The row oracle's violations, carried unchanged from
+    /// [`drive_bounds`].
+    pub violations: Vec<BoundsViolation>,
+    /// The rows that measured within their blaze-rule limit, carried
+    /// unchanged.
+    pub within_budget: Vec<Metric>,
+}
+
+/// Rule on the G6 launch claim: the §4.3 runner class decides whether a
+/// clean [`BoundsReport`] may be claimed green, and a breach is a breach
+/// on every class.
+///
+/// - `RefMac` + clean → [`LaunchGateVerdict::Green`] — the one state §4.2's
+///   G6 gate ("every bound measured within 10% on REF-MAC") accepts.
+/// - `RefMac` + violations → [`LaunchGateVerdict::Breached`] — measured on
+///   the reference class, the gate binds.
+/// - `DevSandbox` → [`LaunchGateVerdict::PendingRefMac`] always — the
+///   development numbers are recorded (the row facts ride along), but a
+///   sandbox runner never claims the launch.
+#[must_use]
+pub fn drive_launch_gate(class: RunnerClass, report: &BoundsReport) -> LaunchGateReport {
+    let verdict = if !class.gates_launch() {
+        LaunchGateVerdict::PendingRefMac
+    } else if report.violations.is_empty() {
+        LaunchGateVerdict::Green
+    } else {
+        LaunchGateVerdict::Breached
+    };
+    LaunchGateReport {
+        verdict,
+        violations: report.violations.clone(),
+        within_budget: report.within_budget.clone(),
+    }
+}
+
+/// The planted-bug control for the class gate: the verdict a
+/// runner-class-blind checker emits — it calls any clean run green,
+/// exactly what §4.3's "every launch gate (G6) requires REF-MAC" rule
+/// forbids on a sandbox runner. [`drive_launch_gate`] must refuse it
+/// there ([`LaunchGateVerdict::PendingRefMac`], never
+/// [`LaunchGateVerdict::Green`]).
+#[must_use]
+pub fn planted_dev_green() -> LaunchGateVerdict {
+    LaunchGateVerdict::Green
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -353,5 +479,26 @@ mod tests {
             Metric::ALL.len(),
             "an empty measurement set flags every row unmeasured"
         );
+    }
+
+    #[test]
+    fn the_class_gate_refuses_the_forged_dev_green() {
+        use super::{RunnerClass, drive_launch_gate, planted_dev_green};
+        // The control's shape: a runner-class-blind checker calls a clean
+        // DEV run green; the class rule refuses it.
+        let forged = planted_dev_green();
+        let dev = drive_launch_gate(RunnerClass::DevSandbox, &bounds_fixture());
+        assert_eq!(dev.verdict, super::LaunchGateVerdict::PendingRefMac);
+        assert_ne!(dev.verdict, forged);
+        // On the reference class the same clean report claims green.
+        let mac = drive_launch_gate(RunnerClass::RefMac, &bounds_fixture());
+        assert_eq!(
+            mac.verdict, forged,
+            "the claim is exactly the REF-MAC green"
+        );
+        // A breach binds on the reference class.
+        let breached = drive_launch_gate(RunnerClass::RefMac, &planted_over_budget());
+        assert_eq!(breached.verdict, super::LaunchGateVerdict::Breached);
+        assert_eq!(breached.violations, planted_over_budget().violations);
     }
 }
