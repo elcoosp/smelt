@@ -153,10 +153,12 @@ fn a_save_speculates_the_edited_crate_on_a_real_idle_worker() {
     let record = smelt::watch::SpeculationRecord::decode(&bytes).expect("the record decodes");
     assert_eq!(record.package, "libb");
     assert_eq!(record.generation, 1);
-    for output in &record.outputs {
-        assert!(
-            output.is_file(),
-            "the FE session's output {} exists",
+    for (output, key) in &record.outputs {
+        let bytes = std::fs::read(output).expect("the FE session's output reads");
+        assert_eq!(
+            smelt_cas::Key::of(&bytes),
+            *key,
+            "the record vouches {} by its content key",
             output.display()
         );
     }
@@ -397,6 +399,212 @@ fn a_save_the_table_cannot_map_is_reported_never_guessed() {
     assert!(
         error.to_string().contains("outside.txt"),
         "the error names the unmapped path: {error}"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn history_lost_session_sweeps_the_delta_the_events_could_not_deliver() {
+    // Plan §2.1: "A watcher 'history lost' flag (event overflow/race) forces
+    // a one-time full stat sweep (git racy-clean rule), then resumes." —
+    // W29's "history-lost full-sweep rule" deliverable, at the real session
+    // seam. A workspace holding an unreadable file (a `0600` secret) fails
+    // one watch registration, so the session starts degraded — the §2.1
+    // history-lost state — and its polls serve no events at all. The save
+    // must still surface: the session's full stat sweep owns the delta.
+    let dir = scratch("sweep");
+    copy_fixture_into(&dir);
+    // The unreadable file degrades one watch registration: the session's
+    // watcher cannot arm over the whole hot set, so it starts history-lost.
+    let notes = dir.join("notes.txt");
+    fs::write(&notes, "a file this process cannot read again\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&notes).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&notes, perms).unwrap();
+    }
+
+    let mut session = WatchSession::start_at(&dir).expect("the degraded cold start answers");
+    assert!(
+        !session.watch_is_real(),
+        "the unreadable file degrades the watcher: history is lost"
+    );
+
+    // The save: no event can deliver it (the degraded backend serves
+    // none), so the §2.1 sweep owns the delta — the generation bumps, the
+    // cached table maps libb, and the idle worker speculates it.
+    let libb_source = dir.join("libb/src/lib.rs");
+    fs::write(&libb_source, "pub fn swept() -> i32 { 6 * 7 }\n").unwrap();
+    let cycle = session
+        .poll_and_speculate(POLL)
+        .expect("the sweep cycle runs")
+        .expect("the sweep surfaced the save the events lost");
+    assert_eq!(
+        cycle.changed,
+        vec![libb_source.clone()],
+        "the sweep names the save"
+    );
+    assert_eq!(
+        cycle.generation, 1,
+        "the sweep's save bumped the generation"
+    );
+    assert_eq!(cycle.package.as_deref(), Some("libb"), "F maps to crate C");
+
+    let turns = session.settle(SETTLE).expect("the idle worker settles");
+    assert_eq!(turns.len(), 1, "the swept save speculates");
+    assert!(turns[0].completed, "the swept save's front-end finished");
+
+    // The next idle turn sweeps clean: no save, no spurious delta.
+    let idle = session
+        .poll_and_speculate(POLL)
+        .expect("the idle sweep runs");
+    assert!(idle.is_none(), "a clean sweep answers no delta: {idle:?}");
+
+    // A vanished file is reported as itself, never guessed into a save.
+    fs::remove_file(&notes).expect("the unreadable file removes");
+    let after_vanish = session
+        .poll_and_speculate(POLL)
+        .expect("the sweep after the vanish runs");
+    assert!(
+        after_vanish.is_none(),
+        "a vanish is not a save: {after_vanish:?}"
+    );
+
+    // The swept saves are real saves: the loop's op log replays clean
+    // through the §3.7 oracle (INV-07).
+    let replay = session.oracle_replay();
+    assert!(
+        replay.violations.is_empty(),
+        "the swept saves satisfy the §1.4 contract: {:?}",
+        replay.violations
+    );
+    assert_eq!(replay.warm_hits, 0);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn the_arriving_build_serves_the_speculated_front_end_warm_at_the_reuse_gate() {
+    // Plan §1.4 `smelt watch`, step 2c (W30's deliverable "command arrival
+    // finds FE done"):
+    //
+    // > "c. if a build/run command arrives, its front-end is already done."
+    //
+    // The record-level hand-off (`build_arrives`) is one half of the seam;
+    // this pins the other: the arriving build's own FE scheduling — the
+    // two-phase scheduler's reuse gate (W14) — consults the speculation
+    // records before it dispatches a front-end. The save edits `liba`,
+    // whose metadata `libb`'s front-end consumes through the §2.3.4
+    // bridge, so a warm-served `liba` FE whose bytes the bridge serves is
+    // the full proof: the dependent compiles against the speculated
+    // record's committed metadata.
+    let dir = scratch("reuse-gate");
+    copy_fixture_into(&dir);
+    if !watcher_is_real() {
+        return;
+    }
+    let mut session = WatchSession::start_at(&dir).expect("the cold start answers");
+
+    // The save: liba's body edit maps to liba, and the idle worker
+    // speculates its front-end (§1.4 2b).
+    let liba_source = dir.join("liba/src/lib.rs");
+    fs::write(&liba_source, "pub fn anchor() -> i32 {\n    84\n}\n").unwrap();
+    let cycle = session
+        .poll_and_speculate(POLL)
+        .expect("the save cycle runs")
+        .expect("the watcher delivered the save");
+    assert_eq!(cycle.package.as_deref(), Some("liba"));
+    let turns = session.settle(SETTLE).expect("the idle worker settles");
+    assert_eq!(turns.len(), 1, "liba's front-end completed");
+    assert!(turns[0].completed, "the speculation session succeeded");
+
+    // The arriving build (§1.4 2c): the same lifecycle `smelt build` runs.
+    let report = smelt::run::drive_build(&dir).expect("the arriving build answers");
+    let fe_of = |package: &str| {
+        report
+            .trace
+            .runs
+            .iter()
+            .find(|run| run.phase == smelt_cas::Phase::Fe && run.package == package)
+            .unwrap_or_else(|| panic!("lib {package} has an FE run"))
+    };
+    let edited_fe = fe_of("liba");
+    assert!(
+        edited_fe.speculated,
+        "liba's FE answered from the speculation record, not a worker"
+    );
+    assert!(!edited_fe.dispatched, "the warm serve dispatches nothing");
+    let dependent_fe = fe_of("libb");
+    assert!(
+        !dependent_fe.speculated,
+        "libb was never speculated: its FE computes itself"
+    );
+    assert!(
+        report.trace.audit().violations.is_empty(),
+        "the arriving build passes its own edge audit: {:?}",
+        report.trace.audit().violations
+    );
+    assert!(
+        dir.join("target/smelt/out/libliba.rlib").is_file(),
+        "liba's rlib artifact of record landed"
+    );
+
+    // The warm-served build's records explain the next build: the no-op
+    // path stays honest after a warm serve (INV-01).
+    let again = smelt::run::drive_build(&dir).expect("the follow-up build answers");
+    assert!(
+        again.already_built,
+        "the follow-up build is the no-op path: {}",
+        again.already_built
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_newer_save_refuses_the_stale_record_at_the_reuse_gate() {
+    // The core's `StaleServe` rule at the real gate: a record whose source
+    // reads no longer match the current bytes is never served — a newer
+    // save the settle never saw leaves the head pointing at a record the
+    // arriving build's vouch must refuse.
+    let dir = scratch("stale-gate");
+    copy_fixture_into(&dir);
+    if !watcher_is_real() {
+        return;
+    }
+    let mut session = WatchSession::start_at(&dir).expect("the cold start answers");
+    let liba_source = dir.join("liba/src/lib.rs");
+    fs::write(&liba_source, "pub fn anchor() -> i32 {\n    84\n}\n").unwrap();
+    session
+        .poll_and_speculate(POLL)
+        .expect("the save cycle runs")
+        .expect("the watcher delivered the save");
+    let turns = session.settle(SETTLE).expect("the idle worker settles");
+    assert_eq!(turns.len(), 1);
+
+    // A newer save, never settled: the head still names the gen-1 record.
+    fs::write(&liba_source, "pub fn anchor() -> i32 {\n    7\n}\n").unwrap();
+    let report = smelt::run::drive_build(&dir).expect("the arriving build answers");
+    let edited_gate = report
+        .trace
+        .runs
+        .iter()
+        .find(|run| run.phase == smelt_cas::Phase::Fe && run.package == "liba")
+        .expect("liba has an FE run");
+    assert!(
+        !edited_gate.speculated,
+        "the stale record is refused at the reuse gate"
+    );
+    assert!(
+        edited_gate.dispatched,
+        "the refused FE computes itself on a worker"
+    );
+    assert!(
+        report.trace.audit().violations.is_empty(),
+        "the build passes its own audit: {:?}",
+        report.trace.audit().violations
     );
     fs::remove_dir_all(&dir).unwrap();
 }
