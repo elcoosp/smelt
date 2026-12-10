@@ -29,7 +29,7 @@
 //! are a seam too: the §2.3.4 `MetadataLoader` bridge serves a dependency's
 //! `.rmeta` bytes from the store arena — zero disk I/O, at most one memcpy —
 //! while stating floor #1 honestly: the front-end still decodes them
-//! ([`CasMetadataLoader`]). The §2.3.5 `-Zincremental` session is a seam as
+//! ([`CasMetadataLoader`]). The §2.3.5 `-Cincremental` session is a seam as
 //! well: the dep-graph image lives in the arena — RAM, not disk — serves
 //! warm while its recorded input keys stay committed, and reads as absent
 //! the moment an input retires ([`CasIncrSession`]). The durable file backend's arena can also
