@@ -18,7 +18,7 @@ stable seams on stable Rust.
 | §2.2.5 | Remote CAS: D-06 ed25519 statements (server signs, clients verify the public key), signed expiry + shard digest + index range, sampled recompute, machine-path scan | `drive_remote`, `Statement`, `SigningKey`, `VerifyKey`, `ServerId` |
 | §2.1 | Jobserver, watcher + generation certificate, Cargo graph ingestion — the watcher's two platform legs are real: `inotify` `IN_CLOSE_WRITE` (Linux) and, since W29, `kqueue` `EVFILT_VNODE` (macOS); since W29's full-sweep rule, a history-lost watcher's delta is owned by the §2.1 full stat sweep (the git racy-clean content check, the degraded backend's poll re-deriving the save set from the filesystem) | `Jobserver`, `Watcher`, `Certificate`, `KqueueRegistration`, `decode_kevent`, `drive_sweep`, `Graph` |
 | §2.3.6 | Two-phase FE/CG DAG scheduler | `drive_sched`, `dag_schedule` |
-| §2.3.3–2.3.5 | FileLoader VFS, MetadataLoader bridge, `-Zincremental` on RAM | `CasFileLoader`, `CasMetadataLoader`, `CasIncrSession` |
+| §2.3.3–2.3.5 | FileLoader VFS, MetadataLoader bridge, `-Cincremental` on RAM | `CasFileLoader`, `CasMetadataLoader`, `CasIncrSession` |
 | §2.4.2–2.4.3 | Compile identity, Forge SSA `-O0` emit, `-O2` pass pipeline | `compile_key`, `drive_forge`, `drive_pipeline` |
 | §2.4.5 | Per-crate LLVM fallback record | `drive_fallback` |
 | §2.5 | Image runtime: layout, dual-map W^X, encoders, publish ordering, §2.5.5 slot-overflow relayout, unwind/stackmap registration | `Image`, `ImagePlan`, `drive_image`, `drive_relayout`, `relayout_schedule` |
