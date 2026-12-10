@@ -96,6 +96,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         serve.speculated_generation("libb")
     );
 
+    println!("\n=== 4b. the arriving build: the reuse gate serves the record warm ===");
+    print!("{}", arrival_report(&dir)?);
+
     println!("\n=== 5. two saves in a row: the newer save cancels the in-flight session ===");
     fs::write(
         dir.join("libb/src/lib.rs"),
@@ -139,6 +142,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     fs::remove_dir_all(&dir)?;
     Ok(())
+}
+
+/// The arriving command's own FE scheduling (§1.4 2c): the two-phase
+/// scheduler's reuse gate probes the head pointer, vouches the record's
+/// evidence against the build's current inputs, and adopts the speculated
+/// `.rmeta` without dispatching a worker — rendered as the trace's FE
+/// lines plus the follow-up build's no-op answer.
+fn arrival_report(dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    use std::fmt::Write as _;
+
+    let report = smelt::run::drive_build(dir)?;
+    let mut text = String::new();
+    for run in &report.trace.runs {
+        if run.phase == smelt_cas::Phase::Fe {
+            let _ = writeln!(
+                text,
+                "  FE {}::{}: dispatched={} reused={} speculated={}",
+                run.package,
+                run.name,
+                run.dispatched,
+                run.reused(),
+                run.speculated
+            );
+        }
+    }
+    let _ = writeln!(
+        text,
+        "  audit violations: {:?} — the follow-up build is the no-op path: {}",
+        report.trace.audit().violations,
+        smelt::run::drive_build(dir)?.already_built
+    );
+    Ok(text)
 }
 
 fn copy_tree(from: &Path, to: &Path) {
