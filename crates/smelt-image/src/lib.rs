@@ -59,10 +59,19 @@
 //! host edge (`tests/m3_relayout.rs`): a hot patch that outgrows the
 //! slots region relocates the live set — the reload detects the moved
 //! slots and re-publishes their direct-call callers in the same cycle —
-//! and [`unwind`] registers the image's `.eh_frame` FDE chains with the
-//! host unwinder (`__register_frame`, the plan's Linux registration;
-//! `_Unwind_Find_FDE` is the observable control), so a backtrace through
-//! a patched frame resolves.
+//! and [`unwind`] is the D-08 registration: the Linux leg composes the
+//! image's `.eh_frame` FDE chains and registers them with the host
+//! unwinder (`__register_frame`; `_Unwind_Find_FDE` is the observable
+//! control), the macOS leg composes the Apple compact unwind v1
+//! `__unwind_info` section over the same ranges (`unwind_info_section`,
+//! the bytes the macOS unwinder's own reader walks, round-tripped by
+//! `parse_unwind_info_section` and resolved through
+//! `resolve_unwind_info`), and `register_image_unwind` is the
+//! publish-side hand-off that vouches each chain against the frame it
+//! names (INV-01) and registers both legs before the GOT release store
+//! — so a backtrace through a patched frame resolves on either platform
+//! (`tests/m3_unwind_info.rs`, the bench `benches/unwind_info.rs`, the
+//! demo `examples/unwind_info_demo.rs`).
 //!
 //! W18 opens the §2.5.2 macOS leg (`tests/m3_macos.rs`, the macos-14
 //! lane): the same `Image::dual_mapped`-backed reservation now backs
