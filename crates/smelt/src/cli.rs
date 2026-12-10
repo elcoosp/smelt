@@ -28,7 +28,10 @@ pub enum Command {
     /// `smelt test` — select and run tests from `CodeId` postings through
     /// the fork-server (M5, real since W27).
     Test,
-    /// `smelt watch` — watcher + speculate-on-save (M6).
+    /// `smelt watch` — the §1.4 watch lifecycle: the watcher delivers the
+    /// save, the edited crate's front-end speculates on an idle worker, an
+    /// arriving command serves it warm or computes its own, a newer save
+    /// cancels in-flight (M6, real since W30).
     Watch,
     /// `smelt why [crate]` — explain a rerun from recorded reads (M2).
     Why {
@@ -69,10 +72,10 @@ impl Command {
     #[must_use]
     pub fn roadmap_row(&self) -> Option<&'static str> {
         match self {
-            Self::Watch => Some("M6"),
             Self::Build { .. }
             | Self::Run
             | Self::Test
+            | Self::Watch
             | Self::Why { .. }
             | Self::Du { .. }
             | Self::Gc
@@ -286,8 +289,9 @@ mod tests {
         // `du` on M1), W20 landed the M3 run lifecycle (`run` is real
         // too), W22 landed the M4 release export (`build --release` is
         // real — same command, release lifecycle), W24 landed the gc
-        // command, and W27 landed the test lifecycle; watch still names
-        // the row that owns it (M6).
+        // command, W27 landed the test lifecycle, and W30 landed the
+        // watch lifecycle — every §1.1 command is real now, none names a
+        // pending row.
         assert_eq!(
             Command::Du {
                 dir: PathBuf::new()
@@ -299,6 +303,6 @@ mod tests {
         assert_eq!(Command::Run.roadmap_row(), None);
         assert_eq!(Command::Gc.roadmap_row(), None);
         assert_eq!(Command::Test.roadmap_row(), None);
-        assert_eq!(Command::Watch.roadmap_row(), Some("M6"));
+        assert_eq!(Command::Watch.roadmap_row(), None);
     }
 }
