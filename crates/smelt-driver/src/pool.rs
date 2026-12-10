@@ -764,7 +764,7 @@ fn drive_units(
 /// per-unit (name, key) tables (§1.4 build step 2). The table's names are
 /// the canonical VFS spellings ([`unit_source_name`]), not the checkout's
 /// absolute paths — the compile's path surface is checkout-free.
-fn ingest_sources(
+pub(crate) fn ingest_sources(
     arena: &mut MappedStore,
     root: &Path,
     graph: &Graph,
@@ -934,7 +934,7 @@ pub struct WhySummary {
 
 /// Read the fixture's lockfile and member manifests, ingest the unit graph
 /// by content — never running cargo (§2.1).
-fn ingest_fixture(root: &Path) -> Result<Graph, DriverError> {
+pub(crate) fn ingest_fixture(root: &Path) -> Result<Graph, DriverError> {
     let lock_bytes = fs::read(root.join("Cargo.lock"))
         .map_err(|error| io_error("Cargo.lock is missing", &error))?;
     let lock =
@@ -977,7 +977,7 @@ fn workspace_members(root: &Path) -> Result<Vec<String>, DriverError> {
 /// post-order over the unit graph's edges; §1.4: the unit DAG is
 /// `package × profile × target`, and the ingest produces a lib unit per
 /// profile — the request's profile picks the slice).
-fn schedule(graph: &Graph, profile: Profile) -> Vec<usize> {
+pub(crate) fn schedule(graph: &Graph, profile: Profile) -> Vec<usize> {
     let units = graph.units();
     let mut order = Vec::new();
     let mut done = vec![false; units.len()];
@@ -1058,7 +1058,7 @@ pub(crate) fn rustc_args(
 
 /// Open the mapped arena, recreating it when a previous session left it
 /// torn (§3.6 invariant 5: recovery returns committed values or absence).
-fn open_arena(path: &Path) -> Result<MappedStore, DriverError> {
+pub(crate) fn open_arena(path: &Path) -> Result<MappedStore, DriverError> {
     open_cas(path, MappedStore::open, MappedStore::create)
 }
 
