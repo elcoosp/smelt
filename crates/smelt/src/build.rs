@@ -39,6 +39,38 @@ pub fn run() -> Result<String, DriverError> {
 ///
 /// Returns the driver's failure.
 pub fn run_at(root: &Path) -> Result<String, DriverError> {
+    Ok(render(root, &execute_at(root)?))
+}
+
+/// Run `smelt build --json` over an explicit root: the same lifecycle,
+/// answered as the §2.1 contract's one schema'd JSON object instead of the
+/// text report.
+///
+/// # Errors
+///
+/// Returns the driver's failure.
+pub fn run_json_at(root: &Path) -> Result<String, DriverError> {
+    let report = execute_at(root)?;
+    let mut object = crate::json::build_object(root, &report).to_string();
+    object.push('\n');
+    Ok(object)
+}
+
+/// Run `smelt build --json` over the working directory.
+///
+/// # Errors
+///
+/// Returns the driver's failure.
+pub fn run_json() -> Result<String, DriverError> {
+    let root = std::env::current_dir().map_err(|error| {
+        DriverError::Io(format!("the working directory is unreadable: {error}"))
+    })?;
+    run_json_at(&root)
+}
+
+/// The engine both answers share: the §1.4 lifecycle over the pool, plus
+/// the answer's §2.2.6 lease.
+fn execute_at(root: &Path) -> Result<BuildReport, DriverError> {
     let request = BuildRequest {
         root: root.to_path_buf(),
         workers: worker_count(),
@@ -53,7 +85,7 @@ pub fn run_at(root: &Path) -> Result<String, DriverError> {
     // trusts the scan, so the protocol may not fail silently.
     let _lease = crate::gc::LeaseGuard::hold_answer(root)
         .map_err(|error| DriverError::Io(error.to_string()))?;
-    Ok(render(root, &report))
+    Ok(report)
 }
 
 /// The pool size: the machine's parallelism (§2.3.1 spawns N workers; the
