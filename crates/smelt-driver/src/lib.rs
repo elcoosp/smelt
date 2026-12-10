@@ -60,5 +60,5 @@ pub use pool::{
     UnitRecord, UnitWhy, WhySummary, generation_certificate, generation_certificate_key,
     incremental_root, run_build, run_why,
 };
-pub use sched::{SchedAudit, SchedRun, SchedTrace, SchedViolation};
+pub use sched::{SchedAudit, SchedRun, SchedTrace, SchedViolation, speculation_fresh};
 pub use speculate::{SpeculationOutcome, speculate_unit};
