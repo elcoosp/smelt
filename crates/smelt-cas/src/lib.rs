@@ -230,15 +230,17 @@ pub use sched::{
 pub use selection::{SELECTION_LABEL, SelectionRecord, TEST_LABEL, selection_key, test_key};
 pub use sim::{Report, Violation, drive, planted_slot_crc, slot_crc_schedule};
 pub use speculate::{
-    SPECULATE_STEPS, SpecOp, SpecReport, SpecSession, SpecViolation, drive_speculate,
-    planted_rebuild, planted_stale_serve, speculate_debounce_schedule, speculate_schedule,
+    SPECULATE_STEPS, SpecOp, SpecReport, SpecSession, SpecViolation, SpeculationRecord,
+    drive_speculate, planted_rebuild, planted_stale_serve, speculate_debounce_schedule,
+    speculate_schedule, speculation_head_decode, speculation_head_encode, speculation_head_key,
     speculation_key,
 };
 pub use testsel::{CodeId, Postings, Select, select};
 pub use vfs::{CasFileLoader, FileLoader};
 pub use watch::{
     Certificate, EV_ADD, EV_CLEAR, EV_ENABLE, EV_ERROR, EVFILT_VNODE, KqueueDecision,
-    KqueueRegistration, NOTE_DELETE, NOTE_RENAME, NOTE_WRITE, O_EVTONLY, Watcher, decode_kevent,
-    no_op,
+    KqueueRegistration, NOTE_DELETE, NOTE_RENAME, NOTE_WRITE, O_EVTONLY, SweepFile, SweepReport,
+    SweepVerdict, SweepViolation, Watcher, decode_kevent, drive_sweep, no_op, planted_sweep_miss,
+    sweep_schedule,
 };
 pub use why::{Group, GroupDiff, ReadList, Why, WhyReport, explain};
