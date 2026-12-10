@@ -58,9 +58,18 @@ fn dispatch(argv: &[OsString]) -> i32 {
             print!("{}", help());
             0
         }
-        Command::Du { dir } => match DuReport::new(dir.clone()) {
+        Command::Du { dir, json } => match DuReport::new(dir.clone()) {
             Ok(report) => {
-                print!("{}", report.to_text());
+                // §2.1: "--json on du/why/build emits one JSON object";
+                // the text answer is the same numbers otherwise.
+                print!(
+                    "{}",
+                    if *json {
+                        format!("{}\n", report.to_json())
+                    } else {
+                        report.to_text()
+                    }
+                );
                 0
             }
             Err(error) => {
@@ -68,9 +77,30 @@ fn dispatch(argv: &[OsString]) -> i32 {
                 1
             }
         },
-        Command::Build { release: false } => exit_for(build::run(), false),
-        Command::Build { release: true } => exit_for(release::run(), false),
-        Command::Why { package } => exit_for(why::run(package.as_deref()), false),
+        Command::Build {
+            release: false,
+            json: false,
+        } => exit_for(build::run(), false),
+        Command::Build {
+            release: false,
+            json: true,
+        } => exit_for(build::run_json(), false),
+        Command::Build {
+            release: true,
+            json: false,
+        } => exit_for(release::run(), false),
+        Command::Build {
+            release: true,
+            json: true,
+        } => exit_for(release::run_json(), false),
+        Command::Why {
+            package,
+            json: false,
+        } => exit_for(why::run(package.as_deref()), false),
+        Command::Why {
+            package,
+            json: true,
+        } => exit_for(why::run_json(package.as_deref()), false),
         Command::Run => exit_for(run::run(), false),
         Command::Gc => {
             let report = gc::run();
@@ -122,6 +152,10 @@ fn help() -> String {
     let mut text = String::new();
     let _ = writeln!(text, "smelt — SMELT-CORE CLI (docs/ARCHITECTURE.md §1.1)");
     let _ = writeln!(text, "commands: build run test watch why du gc");
+    let _ = writeln!(
+        text,
+        "  --json (du, why, build)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)"
+    );
     let _ = writeln!(
         text,
         "  du [dir]     walk a directory tree; report logical vs on-disk bytes and dedup savings (real, M1)"
