@@ -24,7 +24,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use xtask::bounds::{BenchRow, RowStatus, RunnerContext, cas_bench_names, check_rows, report_json};
+use xtask::bounds::{
+    BenchRow, RowStatus, RunnerContext, cas_bench_names, check_rows, launch_section, report_json,
+};
 use xtask::corpus::{CorpusSpec, Package, generate, planted_nondeterminism, tree_key, write};
 
 const XTASK_BIN: &str = env!("CARGO_BIN_EXE_xtask");
@@ -237,9 +239,12 @@ fn the_bounds_report_carries_the_inv_12_tuple() {
         smelt_cas::Metric::ALL.len(),
         "every §4.1 µs row is recorded as a target"
     );
+    // The W31 launch half rides in the same report; a fixture probe keeps
+    // this test's recording off the real seam.
+    let launch = launch_section(Path::new("w02-report-fixture"), None, true);
 
-    let json = report_json(&context, &rows, &budgets);
-    let again = report_json(&context, &rows, &budgets);
+    let json = report_json(&context, &rows, &budgets, &launch);
+    let again = report_json(&context, &rows, &budgets, &launch);
     assert_eq!(json, again, "the recording is deterministic");
     for needle in [
         "\"commit\": \"d6e46ab3103d687e933311dd61c1f9f883000ed2\"",
@@ -261,7 +266,7 @@ fn the_bounds_report_carries_the_inv_12_tuple() {
         status: RowStatus::Fail("a budget asserted in the bench tripped".to_owned()),
         duration_us: 1_234,
     }];
-    let failed_json = report_json(&context, &failed, &budgets);
+    let failed_json = report_json(&context, &failed, &budgets, &launch);
     assert!(
         failed_json.contains("\"status\": \"fail\""),
         "a failed row records its diagnostic"
