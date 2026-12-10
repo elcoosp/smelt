@@ -118,8 +118,9 @@ mod watch;
 mod why;
 
 pub use bounds::{
-    BLAZE_TOLERANCE_PCT, BoundsReport, BoundsViolation, Measurement, Metric, bounds_fixture,
-    bounds_key, drive_bounds, planted_over_budget,
+    BLAZE_TOLERANCE_PCT, BoundsReport, BoundsViolation, LaunchGateReport, LaunchGateVerdict,
+    Measurement, Metric, RunnerClass, bounds_fixture, bounds_key, drive_bounds, drive_launch_gate,
+    planted_dev_green, planted_over_budget,
 };
 pub use chunk::{CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, Chunk, cut};
 pub use cold::{
