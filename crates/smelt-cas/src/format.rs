@@ -111,7 +111,7 @@ pub enum Tag {
     Ingot = 3,
     /// Front-end metadata bytes.
     Metadata = 4,
-    /// A `-Zincremental` session image.
+    /// A `-Cincremental` session image.
     Incremental = 5,
     /// A stored test verdict.
     TestResult = 6,
