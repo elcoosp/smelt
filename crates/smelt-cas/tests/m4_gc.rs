@@ -208,17 +208,17 @@ fn tiered_merge_folds_g_per_tier_up_to_k() {
     // for the next collection.
     let base = u64::try_from(GC_BASE_BYTES).expect("1 MiB fits u64");
     assert_eq!(
-        tiered_merge(&[base; 8]),
+        tiered_merge(&[base; 8]).expect("the fold merges"),
         vec![4 * base, 4 * base],
         "8 base batches fold into two tier-1 segments"
     );
     assert_eq!(
-        tiered_merge(&[base; 16]),
+        tiered_merge(&[base; 16]).expect("the fold merges"),
         vec![16 * base],
         "16 base batches fold through three tiers into one segment"
     );
     assert_eq!(
-        tiered_merge(&[base; 3]),
+        tiered_merge(&[base; 3]).expect("the fold merges"),
         vec![base, base, base],
         "fewer than G batches never fold"
     );
