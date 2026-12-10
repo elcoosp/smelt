@@ -188,12 +188,45 @@ pub fn run() -> Result<String, ReleaseError> {
 ///
 /// Returns the failing lifecycle step's [`ReleaseError`].
 pub fn run_at(root: &Path) -> Result<String, ReleaseError> {
+    let export = execute_at(root)?;
+    Ok(export.render())
+}
+
+/// Run `smelt build --release --json` over an explicit root: the same
+/// lifecycle, answered as the §2.1 contract's one schema'd JSON object —
+/// the build shape at the release profile, with the export's fields.
+///
+/// # Errors
+///
+/// Returns the failing lifecycle step's [`ReleaseError`].
+pub fn run_json_at(root: &Path) -> Result<String, ReleaseError> {
+    let export = execute_at(root)?;
+    let mut object = crate::json::release_object(root, &export).to_string();
+    object.push('\n');
+    Ok(object)
+}
+
+/// Run `smelt build --release --json` over the working directory.
+///
+/// # Errors
+///
+/// Returns the failing lifecycle step's [`ReleaseError`].
+pub fn run_json() -> Result<String, ReleaseError> {
+    let root = std::env::current_dir().map_err(|error| {
+        ReleaseError::Io(format!("the working directory is unreadable: {error}"))
+    })?;
+    run_json_at(&root)
+}
+
+/// The engine both answers share: the release lifecycle plus the answer's
+/// §2.2.6 lease.
+fn execute_at(root: &Path) -> Result<ReleaseExport, ReleaseError> {
     let export = release_at(root)?;
     // §2.2.6: the command leases its answer at answer time; the guard's
     // drop at exit removes the file.
     let _lease = crate::gc::LeaseGuard::hold_answer(root)
         .map_err(|error| ReleaseError::Io(error.to_string()))?;
-    Ok(export.render())
+    Ok(export)
 }
 
 /// The §5 W22 release lifecycle: build at the release profile, fetch the
