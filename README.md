@@ -21,7 +21,7 @@ stable seams on stable Rust.
 | §2.3.3–2.3.5 | FileLoader VFS, MetadataLoader bridge, `-Cincremental` on RAM | `CasFileLoader`, `CasMetadataLoader`, `CasIncrSession` |
 | §2.4.2–2.4.3 | Compile identity, Forge SSA `-O0` emit, `-O2` pass pipeline | `compile_key`, `drive_forge`, `drive_pipeline` |
 | §2.4.5 | Per-crate LLVM fallback record | `drive_fallback` |
-| §2.5 | Image runtime: layout, dual-map W^X, encoders, publish ordering, §2.5.5 slot-overflow relayout, unwind/stackmap registration | `Image`, `ImagePlan`, `drive_image`, `drive_relayout`, `relayout_schedule` |
+| §2.5 | Image runtime: layout, dual-map W^X, encoders, publish ordering, §2.5.5 slot-overflow relayout, unwind/stackmap registration through the D-08 two-leg hand-off (`__register_frame` on Linux; the Apple compact unwind v1 `__unwind_info` section on macOS, round-tripped and resolved host-neutrally) | `Image`, `ImagePlan`, `drive_image`, `drive_relayout`, `relayout_schedule`, `register_image_unwind` |
 | §2.5.4 | Sync-core membarrier publish step (Linux) | `sync_core_pipelines`, `Image::publish_journal` |
 | §2.5.6 | Ingot record (code, relocs, rodata, unwind, stackmap) + release export + incremental `clonefile(prev)` + changed pages | `Ingot`, `IngotBuilder`, `Reloc`, `Release`, `Link`, `export_cold`, `ingots_of`, `incremental_export` |
 | §3.1–3.3 | Proc-macro sandbox, build-script rerun, native `cc` keying contracts | `drive_sandbox`, `drive_rerun`, `drive_native` |
@@ -39,8 +39,10 @@ since W18, the macOS `mach_vm_remap` RW alias with its `sys_icache_invalidate`
 clean and ad-hoc signing steps, and since W29 the macOS `kqueue`
 `EVFILT_VNODE` watcher leg) live beside their cores and
 degrade honestly where the kernel or platform refuses them; each module's
-doc names its deferrals — the §2.5.2 macOS legs (`__unwind_info`, the
-dual-map alias on hosts without the seam) stay platform-honest, and the
+doc names its deferrals — the §2.5.2 macOS legs stay platform-honest (the
+dual-map alias on hosts without the seam; the `__unwind_info` section the
+W21 D-08 hand-off composes is the macOS lane's registered artifact, its
+OS-consumed path riding the macos-14 lane exactly like the alias), and the
 W30 deferral named in the watch module landed: the speculation records'
 integration into the scheduler's reuse gate — the arriving build probes
 the head pointer, vouches the record against its current inputs
@@ -166,10 +168,15 @@ the head pointer, vouches the record against its current inputs
   (`reload_crate_ingots` partitions the replaced derivation: new symbols
   link, changed compile keys hot-patch through their stable symbol's GOT
   entry, callers of moved callees re-publish against the new slots), and
-  since W21 the §2.5.5 relayout follow-through and the D-08 host edge
-  (`unwind` registers the image's `.eh_frame` FDE chains with the host
-  unwinder — `__register_frame` on Linux — so a backtrace through a
-  patched frame resolves; `relayout_demo` walks the whole loop). Since
+since W21 the §2.5.5 relayout follow-through and the D-08 host edge
+(`unwind` registers the image's `.eh_frame` FDE chains with the host
+unwinder — `__register_frame` on Linux — so a backtrace through a
+patched frame resolves; since the W21 completion the same hand-off
+composes the macOS leg's Apple compact unwind v1 `__unwind_info`
+section over the registered ranges — `unwind_info_section`,
+`parse_unwind_info_section`, `resolve_unwind_info`,
+`register_image_unwind`; `unwind_info_demo` walks the hand-off,
+`relayout_demo` walks the whole loop). Since
   W22 the crate owns the release artifact's execution edge
   (`link_release`): the §2.5.6 release image the cold export wrote is
   parsed record by record, vouched for by the compile key each header
@@ -188,6 +195,7 @@ cargo run -p smelt-cas --example release_incremental_demo  # §2.5.6 export demo
 cargo run -p smelt-image --example real_link_demo          # the W16 link demo
 cargo run -p smelt-image --example x86_64_link_demo        # the W19 dialect demo
 cargo run -p smelt-image --example macos_alias_demo        # the W18 macOS alias demo
+cargo run -p smelt-image --example unwind_info_demo        # the W21 D-08 hand-off: both legs register the publish's ranges
 
 cargo run -p smelt -- du <dir>          # §1.4 filesystem accounting (M1)
 cargo run -p smelt -- build             # compile the unit graph through the worker pool (M2 slice 1)
