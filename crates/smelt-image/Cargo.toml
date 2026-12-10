@@ -29,5 +29,9 @@ harness = false
 name = "macos"
 harness = false
 
+[[bench]]
+name = "unwind_info"
+harness = false
+
 [lints]
 workspace = true
