@@ -1,0 +1,60 @@
+{
+  "schema": "cli.v1",
+  "version": 1,
+  "commands": {
+    "du": {
+      "fields": [
+        {"name": "command", "type": "string"},
+        {"name": "dir", "type": "string"},
+        {"name": "files", "type": "u64"},
+        {"name": "logical", "type": "u64"},
+        {"name": "on_disk", "type": "u64"},
+        {"name": "shared", "type": "u64"},
+        {"name": "sparse", "type": "u64"},
+        {"name": "shared_extents", "type": "u64"},
+        {"name": "savings_tenths", "type": "u64"}
+      ]
+    },
+    "why": {
+      "fields": [
+        {"name": "command", "type": "string"},
+        {"name": "root", "type": "string"},
+        {"name": "package", "type": "string", "nullable": true},
+        {"name": "scoped", "type": "u64", "nullable": true},
+        {"name": "units", "type": "array<object>", "item_fields": [
+          {"name": "package", "type": "string"},
+          {"name": "name", "type": "string"},
+          {"name": "unit_key", "type": "string"},
+          {"name": "reran", "type": "bool"},
+          {"name": "changed", "type": "array<object>", "item_fields": [
+            {"name": "group", "type": "string"},
+            {"name": "added", "type": "array<string>"},
+            {"name": "removed", "type": "array<string>"}
+          ]}
+        ]}
+      ]
+    },
+    "build": {
+      "fields": [
+        {"name": "command", "type": "string"},
+        {"name": "profile", "type": "string"},
+        {"name": "root", "type": "string"},
+        {"name": "generation", "type": "u64"},
+        {"name": "already_built", "type": "bool"},
+        {"name": "units", "type": "array<object>", "item_fields": [
+          {"name": "package", "type": "string"},
+          {"name": "name", "type": "string"},
+          {"name": "profile", "type": "string"},
+          {"name": "rebuilt", "type": "bool"},
+          {"name": "rlib", "type": "string"},
+          {"name": "output_key", "type": "string"}
+        ]},
+        {"name": "artifact", "type": "string", "nullable": true},
+        {"name": "uuid", "type": "string", "nullable": true},
+        {"name": "ingots", "type": "u64", "nullable": true},
+        {"name": "bytes", "type": "u64", "nullable": true},
+        {"name": "export_mode", "type": "string", "nullable": true}
+      ]
+    }
+  }
+}
