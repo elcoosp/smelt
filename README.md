@@ -28,16 +28,21 @@ stable seams on stable Rust.
 | §4.2 | Launch-gate bounds harness | `drive_bounds`, `BoundsReport` |
 | §2.4.2, §1.4 step 2 | Behaviour identity from live MIR + code→tests postings + selection: per-body compile-key→`CodeId` bindings, the `#[test]` items' entered sets (the harness's inert `rustc_test_marker`), cross-crate callees resolved from the dependency's record | `CodeId`, `Postings`, `SelectionRecord`, `select`, `selection_key`, `crate_selection` |
 | §1.4 steps 3–4 | Fork-server test execution: resident server processes, one forked child per attempt (`fork`/`execv`/`waitpid`/`kill`), parallel pool width, deadline kills + retries, step-4 verdict records under `Tag::TestResult` | `smelt test`, `drive_exec`, `exec_schedule`, `ForkServerPool`, `AttemptRequest`, `AttemptReport`, `result_key` |
+| §1.4 steps 2a–3 | Speculate-on-save (W30): the watcher delivers the save, the cached path→crate table maps it, the edited crate's front-end session runs on a real idle worker (`smelt-driver worker`, stock FE attempt), the record commits under the core's `speculation_key`, an arriving command serves it warm or computes its own front-end, a newer save cancels in-flight — its record never stages | `smelt watch`, `WatchSession`, `speculate_unit`, `SpeculationRecord`, `drive_speculate`, `speculation_key` |
 
 Every concurrent or durable component is a sans-IO decision core driven by a
 deterministic oracle (`drive_*`) with a planted-bug control (`planted_*`)
 proving the checks have teeth (§3.7). Real syscall seams (`memfd`, `inotify`,
 `FICLONERANGE`, `membarrier`, dual-map W^X — the Linux memfd two-mmap and,
 since W18, the macOS `mach_vm_remap` RW alias with its `sys_icache_invalidate`
-clean and ad-hoc signing steps) live beside their cores and
+clean and ad-hoc signing steps, and since W29 the macOS `kqueue`
+`EVFILT_VNODE` watcher leg) live beside their cores and
 degrade honestly where the kernel or platform refuses them; each module's
-doc names the deferrals (the nightly engine's worker
-processes and Chase-Lev deques, `kqueue`).
+doc names its deferrals — the watcher's history-lost sweep for a host
+without a backend, and the speculation records' integration into the
+scheduler's reuse gate (the W30 record-level hand-off is the seam the
+lifecycle ships; the arriving build's own FE scheduling consults the
+generation chain, not yet the speculation records).
 
 ## Layout
 
@@ -86,9 +91,17 @@ processes and Chase-Lev deques, `kqueue`).
   executes through the fork-server — resident server processes, one
   forked child per attempt, deadline kills and retries — storing the
   step-4 verdict records; unchanged tests serve their stored verdicts)
+  and `smelt watch` (row M6, W30: the §1.4 watch lifecycle — the real
+  watcher delivers the save, the cached path→crate table maps it, the
+  edited crate's front-end session runs on a real idle worker
+  (`crates/smelt-driver/src/speculate.rs`, the stock FE attempt), the
+  record commits under the cas core's `speculation_key`, an arriving
+  command serves it warm or computes its own front-end, and a newer save
+  cancels the in-flight session — its record never stages, the §1.4 3
+  txn abort — with the loop's own ops replaying clean through the §3.7
+  oracle)
   over the
-  `smelt-cas` and `smelt-image` seams; the pending commands name their
-  roadmap row.
+  `smelt-cas` and `smelt-image` seams; all seven §1.1 commands are real.
 - `crates/smelt/fixtures/two_crate/` — the 2-crate fixture the M2 slice-1
   acceptance compiles through real workers.
 - `crates/smelt-codegen/` — the one backend (§2.4, orders W11/W08/W10b/
@@ -169,11 +182,13 @@ cargo run -p smelt -- build --release   # the release lifecycle: build, export t
 cargo run -p smelt -- why [crate]       # explain a rerun from recorded reads (M2 slice 1)
 cargo run -p smelt -- run               # §1.4 run lifecycle: build → image → execute, hot-reload per save (M3, W20)
 cargo run -p smelt -- gc                # collect the records store from live leases + the answer of record (M4, W24)
+cargo run -p smelt -- watch             # the §1.4 watch lifecycle: speculate-on-save, warm hand-off, cancel (M6, W30)
 cargo run -p smelt --example du_command_demo      # the du command surface demo
 cargo run -p smelt --example run_demo             # the W20 cold path + one hot-reload cycle
 cargo run -p smelt --example release_export_demo  # the W22 cold export + the W23 incremental cycle
 cargo run -p smelt --example gc_command_demo      # the W24 collection with live and stale leases
 cargo run -p smelt --example test_command_demo    # the W27 selection + fork-server execution cycle
+cargo run -p smelt --example watch_demo           # the W30 speculate-on-save cycle: cold start → save → settle → warm serve → cancel
 
 cargo run -p xtask -- corpus gen --crates 50 --loc 10000 --fanin 3  # §4.3 CORPUS-50 (W02)
 cargo run -p xtask -- bounds --check          # run the cas benches, record perf/bounds.json (W02)
