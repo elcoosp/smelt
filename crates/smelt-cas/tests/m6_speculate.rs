@@ -315,3 +315,70 @@ fn reports_carry_the_schedule_shape() {
         "one metadata record per speculated crate"
     );
 }
+
+#[test]
+fn the_record_round_trips_with_the_evidence_the_gate_vouches() {
+    // The reuse gate's freshness vouch (§1.4 2c) reads the record's own
+    // evidence: the outputs' content keys, the source reads, the
+    // dependency metadata keys it compiled against, and the session shape
+    // (profile + flags). Encoding and decoding must preserve all of it —
+    // a record that lost a field would vouch on partial evidence.
+    use std::path::PathBuf;
+
+    use smelt_cas::{Key, Profile, SpeculationRecord};
+
+    let record = SpeculationRecord {
+        package: "liba".to_owned(),
+        generation: 42,
+        profile: Profile::Dev,
+        flags: vec!["-Cdebug-assertions=no".to_owned()],
+        outputs: vec![(
+            PathBuf::from("/tmp/smelt-out/liba.rmeta"),
+            Key::domain("smelt speculate test", &[b"rmeta"]),
+        )],
+        source_reads: vec![
+            Key::domain("smelt speculate test", &[b"lib.rs"]),
+            Key::domain("smelt speculate test", &[b"util.rs"]),
+        ],
+        dep_metadata: vec![(
+            "libz".to_owned(),
+            Key::domain("smelt speculate test", &[b"dep"]),
+        )],
+    };
+    let bytes = record.encode();
+    let decoded = SpeculationRecord::decode(&bytes).expect("the record decodes");
+    assert_eq!(decoded, record, "the record round-trips field for field");
+    assert_eq!(decoded.key(), record.key(), "the record key is stable");
+
+    // A wrong magic or a truncated buffer is a decode error, never a
+    // partial record (INV-05: torn bytes are reported, never served).
+    assert!(SpeculationRecord::decode(b"XXXX").is_err());
+    assert!(SpeculationRecord::decode(&bytes[..bytes.len() - 8]).is_err());
+}
+
+#[test]
+fn the_head_names_the_freshest_record_under_its_own_domain() {
+    // The head pointer is what an arriving build probes (§1.4 2c): one key
+    // per package, naming the freshest record's CAS key. The head key is
+    // domain-separated from the record keys, and the pointer round-trips.
+    use smelt_cas::{speculation_head_decode, speculation_head_encode, speculation_head_key};
+
+    let head_key = speculation_head_key("liba");
+    let record_key = speculation_key(3, 12);
+    assert_ne!(
+        head_key, record_key,
+        "a head pointer can never alias a record key"
+    );
+    assert_ne!(
+        speculation_head_key("libb"),
+        head_key,
+        "heads are per-package"
+    );
+    let bytes = speculation_head_encode(&record_key);
+    assert_eq!(
+        speculation_head_decode(&bytes).expect("the head decodes"),
+        record_key,
+        "the head round-trips to the record key"
+    );
+    assert!(speculation_head_decode(b"XXXXtruncated").is_err());
+}
