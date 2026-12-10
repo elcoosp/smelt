@@ -1,9 +1,9 @@
 //! `smelt-driver` — SMELT-CORE's resident compile driver (`docs/
 //! ARCHITECTURE.md` §2.3):
 //!
-//! > "`smelt-driver` — persistent worker pool (`run_compiler` loop),
-//! >  FileLoader VFS, MetadataLoader CAS bridge, `-Zincremental` memfd,
-//! >  FE/CG DAG scheduler"
+//! > "`smelt-driver` — persistent worker pool (`compiler_entrypoint`
+//! >  loop), FileLoader VFS, MetadataLoader CAS bridge, `-Cincremental`
+//! >  RAM, FE/CG DAG scheduler"
 //!
 //! The crate's pieces, each quoting its plan section:
 //!
