@@ -21,6 +21,9 @@ pub enum Command {
         /// profile and the emitted ingots are exported as the §2.5.6
         /// release image (M4, real since W22).
         release: bool,
+        /// `--json` was given: the answer is one schema'd JSON object
+        /// instead of the text report (§2.1's CLI contract).
+        json: bool,
     },
     /// `smelt run` — the §1.4 run lifecycle: cold path + hot-reload loop
     /// over the in-memory image (M3, real since W20).
@@ -37,11 +40,17 @@ pub enum Command {
     Why {
         /// The optional package scope; omitted means the whole workspace.
         package: Option<String>,
+        /// `--json` was given: the answer is one schema'd JSON object
+        /// instead of the text report (§2.1's CLI contract).
+        json: bool,
     },
     /// `smelt du [dir]` — §1.4 filesystem private-byte accounting (M1).
     Du {
         /// The directory to walk; omitted means the working directory.
         dir: PathBuf,
+        /// `--json` was given: the answer is one schema'd JSON object
+        /// instead of the text report (§2.1's CLI contract).
+        json: bool,
     },
     /// `smelt gc` — collect the records store from live roots (M4, real
     /// since W24).
@@ -147,13 +156,20 @@ pub fn parse(argv: &[OsString]) -> Result<Command, ParseError> {
 /// The first positional is the command name; anything else is unknown.
 fn head_command(arg: &str) -> Result<Command, ParseError> {
     match arg {
-        "build" => Ok(Command::Build { release: false }),
+        "build" => Ok(Command::Build {
+            release: false,
+            json: false,
+        }),
         "run" => Ok(Command::Run),
         "test" => Ok(Command::Test),
         "watch" => Ok(Command::Watch),
-        "why" => Ok(Command::Why { package: None }),
+        "why" => Ok(Command::Why {
+            package: None,
+            json: false,
+        }),
         "du" => Ok(Command::Du {
             dir: PathBuf::from("."),
+            json: false,
         }),
         "gc" => Ok(Command::Gc),
         other => Err(ParseError::UnknownCommand(other.to_owned())),
@@ -162,18 +178,50 @@ fn head_command(arg: &str) -> Result<Command, ParseError> {
 
 /// Fold a trailing argument into the parsed command. Only the commands whose
 /// §1.4 signature ends in an optional positional accept one (`du [dir]`,
-/// `why [crate]`); `build` takes exactly one flag, the release profile's
-/// `--release` (§5 W22's lifecycle owns the export); everything else refuses
-/// the surplus argument.
+/// `why [crate]`), and a dash-prefixed argument is never one of them — it is
+/// an unknown flag, a usage mistake (§2.1's exit-2 class), not a directory
+/// named `--something`. `build` takes exactly the two profile flags the
+/// §2.1 contract admits (`--release`, §5 W22's lifecycle owns the export;
+/// `--json`). The contract's `--json` belongs to exactly three commands —
+/// `du`, `why`, `build` — and is a usage mistake everywhere else; a repeat
+/// is a mistake too, never a guess.
 fn attach(command: Command, arg: String) -> Result<Command, ParseError> {
     match command {
-        Command::Du { dir } if dir.as_os_str() == "." => Ok(Command::Du {
-            dir: PathBuf::from(arg),
+        Command::Build {
+            release,
+            json: false,
+        } if arg == "--json" => Ok(Command::Build {
+            release,
+            json: true,
         }),
-        Command::Why { package: None } => Ok(Command::Why { package: Some(arg) }),
-        Command::Build { release: false } if arg == "--release" => {
-            Ok(Command::Build { release: true })
+        Command::Build {
+            release: false,
+            json,
+        } if arg == "--release" => Ok(Command::Build {
+            release: true,
+            json,
+        }),
+        Command::Du { dir, json: false } if arg == "--json" => Ok(Command::Du { dir, json: true }),
+        Command::Why {
+            package,
+            json: false,
+        } if arg == "--json" => Ok(Command::Why {
+            package,
+            json: true,
+        }),
+        Command::Du { dir, json } if dir.as_os_str() == "." && !arg.starts_with('-') => {
+            Ok(Command::Du {
+                dir: PathBuf::from(arg),
+                json,
+            })
         }
+        Command::Why {
+            package: None,
+            json,
+        } if !arg.starts_with('-') => Ok(Command::Why {
+            package: Some(arg),
+            json,
+        }),
         other => Err(ParseError::TooManyArguments {
             command: other.name(),
             unexpected: arg,
@@ -199,13 +247,15 @@ mod tests {
         assert_eq!(
             parse(&argv(&["du"])),
             Ok(Command::Du {
-                dir: PathBuf::from(".")
+                dir: PathBuf::from("."),
+                json: false
             })
         );
         assert_eq!(
             parse(&argv(&["du", "target/debug"])),
             Ok(Command::Du {
-                dir: PathBuf::from("target/debug")
+                dir: PathBuf::from("target/debug"),
+                json: false
             })
         );
     }
@@ -226,7 +276,8 @@ mod tests {
         assert_eq!(
             parse(&argv(&["why", "smelt-cas"])),
             Ok(Command::Why {
-                package: Some("smelt-cas".to_owned())
+                package: Some("smelt-cas".to_owned()),
+                json: false
             })
         );
     }
@@ -246,11 +297,17 @@ mod tests {
     fn build_takes_exactly_the_release_flag() {
         assert_eq!(
             parse(&argv(&["build"])),
-            Ok(Command::Build { release: false })
+            Ok(Command::Build {
+                release: false,
+                json: false
+            })
         );
         assert_eq!(
             parse(&argv(&["build", "--release"])),
-            Ok(Command::Build { release: true })
+            Ok(Command::Build {
+                release: true,
+                json: false
+            })
         );
         assert_eq!(
             parse(&argv(&["build", "--release", "--release"])),
@@ -284,6 +341,74 @@ mod tests {
     }
 
     #[test]
+    fn json_parses_on_the_contract_s_three_commands() {
+        // §2.1: "`--json` on `du`/`why`/`build`". Flag and positional order
+        // are independent.
+        assert_eq!(
+            parse(&argv(&["du", "--json", "a"])),
+            Ok(Command::Du {
+                dir: PathBuf::from("a"),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["du", "a", "--json"])),
+            Ok(Command::Du {
+                dir: PathBuf::from("a"),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["build", "--release", "--json"])),
+            Ok(Command::Build {
+                release: true,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["why", "--json", "smelt-cas"])),
+            Ok(Command::Why {
+                package: Some("smelt-cas".to_owned()),
+                json: true,
+            })
+        );
+    }
+
+    #[test]
+    fn json_refuses_off_the_contract_surface_and_on_a_repeat() {
+        // §2.1 names exactly three commands; everywhere else the flag is a
+        // usage mistake (exit 2 at the edge), and a repeat is one too.
+        assert_eq!(
+            parse(&argv(&["gc", "--json"])),
+            Err(ParseError::TooManyArguments {
+                command: "gc",
+                unexpected: "--json".to_owned()
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["run", "--json"])),
+            Err(ParseError::TooManyArguments {
+                command: "run",
+                unexpected: "--json".to_owned()
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["du", "--json", "--json"])),
+            Err(ParseError::TooManyArguments {
+                command: "du",
+                unexpected: "--json".to_owned()
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["build", "--json", "--release", "--release"])),
+            Err(ParseError::TooManyArguments {
+                command: "build",
+                unexpected: "--release".to_owned()
+            })
+        );
+    }
+
+    #[test]
     fn roadmap_rows_match_the_4_2_table() {
         // §4.2: the M2 driver slice landed (`build`/`why` are real, like
         // `du` on M1), W20 landed the M3 run lifecycle (`run` is real
@@ -294,12 +419,20 @@ mod tests {
         // pending row.
         assert_eq!(
             Command::Du {
-                dir: PathBuf::new()
+                dir: PathBuf::new(),
+                json: false,
             }
             .roadmap_row(),
             None
         );
-        assert_eq!(Command::Build { release: false }.roadmap_row(), None);
+        assert_eq!(
+            Command::Build {
+                release: false,
+                json: false
+            }
+            .roadmap_row(),
+            None
+        );
         assert_eq!(Command::Run.roadmap_row(), None);
         assert_eq!(Command::Gc.roadmap_row(), None);
         assert_eq!(Command::Test.roadmap_row(), None);
