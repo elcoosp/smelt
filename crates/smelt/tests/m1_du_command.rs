@@ -201,17 +201,21 @@ fn du_on_a_missing_dir_fails_with_an_error_line() {
 }
 
 #[test]
-fn unimplemented_commands_name_their_roadmap_row() {
+fn every_command_is_real_no_refusal_remains() {
     // §1.1 gives the CLI seven commands; M1 landed `du`, M2 slice 1 landed
-    // `build` and `why`, W20 landed `run` (M3), W24 landed `gc` (M4), and
-    // W27 landed `test` (M5). The still-pending one must refuse honestly
-    // and name the milestone that owns it, never pretend to run.
-    let (_, stderr, code) = run(&["watch"]);
-    assert_ne!(code, Some(0), "watch must not pretend to succeed");
-    assert!(
-        stderr.contains("M6"),
-        "watch names its roadmap row: {stderr}"
-    );
+    // `build` and `why`, W20 landed `run` (M3), W24 landed `gc` (M4), W27
+    // landed `test` (M5), and W30 landed `watch` (M6). No command is
+    // pending any more: none names a roadmap row, so none can refuse
+    // instead of running.
+    for name in ["build", "run", "test", "watch", "why", "du", "gc"] {
+        let command = smelt::cli::parse(&[std::ffi::OsString::from("smelt"), name.into()])
+            .unwrap_or_else(|error| panic!("`{name}` parses: {error}"));
+        assert_eq!(
+            command.roadmap_row(),
+            None,
+            "{name} is real: it does not name a pending row"
+        );
+    }
 }
 
 #[test]
