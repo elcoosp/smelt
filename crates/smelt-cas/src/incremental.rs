@@ -1,10 +1,19 @@
-//! `-Zincremental` on memfd: the dep-graph session that lives in the arena.
+//! `-Cincremental=<dir>` over a RAM-backed directory: the dep-graph
+//! session that lives in the arena.
 //!
-//! §2.3.5 "`-Zincremental` on memfd" of `docs/ARCHITECTURE.md`:
+//! §2.3.5 "Incremental on RAM" of `docs/ARCHITECTURE.md` — v2.0's
+//! correction of v1.0's `-Zincremental`-memfd spelling (D-07: a memfd
+//! cannot back the *directory* interface rustc's incremental store
+//! writes):
 //!
-//! > "rustc's red-green dep-graph [[72]] lives on a `memfd` (RAM), not
-//! >  disk. Source comes from the `FileLoader`; metadata from the
-//! >  `MetadataLoader`. Session warm (resident process)."
+//! > "rustc's red-green dep-graph lives in a per-session RAM directory,
+//! >  not disk. **Correction to v1.0:** the flag is `-Cincremental=<dir>`
+//! >  on the pinned nightly, and a memfd cannot back the *directory*
+//! >  interface rustc's incremental store writes — the session uses a
+//! >  RAM-backed directory (`IncrementalRamDir`, tmpfs/ramdisk where
+//! >  available, dropped after the session). Source comes from the
+//! >  `FileLoader`; metadata from the `MetadataLoader`. Session warm
+//! >  (resident process)."
 //!
 //! [`CasIncrSession`] is that clause as a stable seam. The session's
 //! working data — the dep-graph image a warm session re-opens — is one
@@ -75,11 +84,11 @@ pub fn incr_key(unit: usize, generation: u64) -> Key {
     Key::domain(LABEL, &[&parts])
 }
 
-/// The dep-graph session a warm `-Zincremental` session re-opens (§2.3.5):
-/// the image plus the input keys it is valid against — the sources the
-/// `FileLoader` served and the dependency metadata the `MetadataLoader`
-/// served (§3.6 invariant 1: "a value is valid by its key _or_ its
-/// read-list").
+/// The dep-graph session a warm `-Cincremental` session re-opens
+/// (§2.3.5): the image plus the input keys it is valid against — the
+/// sources the `FileLoader` served and the dependency metadata the
+/// `MetadataLoader` served (§3.6 invariant 1: "a value is valid by its
+/// key _or_ its read-list").
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionRecord {
     /// The dep-graph image bytes the session re-opens.
@@ -172,7 +181,7 @@ fn decode_keys(bytes: &[u8], at: &mut usize) -> Result<Vec<Key>, Error> {
     Ok(keys)
 }
 
-/// The resident `-Zincremental` session over a [`Store`]: register a
+/// The resident `-Cincremental` session over a [`Store`]: register a
 /// generation's dep-graph images, re-open them warm, and never serve a
 /// session whose inputs left the committed generation.
 pub struct CasIncrSession<S: Store> {
