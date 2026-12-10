@@ -3,8 +3,10 @@
 //!
 //! §2.3.1 of `docs/ARCHITECTURE.md`:
 //!
-//! > "**Fix: `Command::spawn` × N once at startup; each worker loops
-//! >  `run_compiler(args, &mut callbacks)`, one session at a time.**"
+//! > "**Fix: `Command::spawn` × N once at startup; each worker loops one
+//! >  compile at a time.**" (v1.0's `run_compiler(args, &mut callbacks)`
+//! >  spelling names the same seam; the pinned nightly's driving form is
+//! >  `rustc_driver_impl::compiler_entrypoint(args, callbacks)`.)
 //!
 //! Each spawned worker is a `smelt-driver worker` process; this module is the
 //! one language both sides of that pipe speak. The wire is deliberately
