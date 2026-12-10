@@ -20,6 +20,8 @@ use std::path::PathBuf;
 
 use smelt_cas::Usage;
 
+use crate::json::{self, JsonValue};
+
 /// One KiB, the ladder's first step.
 const KIB: u64 = 1024;
 /// One MiB.
@@ -59,6 +61,14 @@ impl DuReport {
             return 0;
         }
         self.usage.shared * 1_000 / logical
+    }
+
+    /// The report as the §2.1 contract's `--json` answer: one schema'd
+    /// JSON object (`schema/cli.v1.json`) carrying the same numbers the
+    /// text report prints, rendered by [`json::du_object`].
+    #[must_use]
+    pub fn to_json(&self) -> JsonValue {
+        json::du_object(self)
     }
 
     /// The report as the CLI prints it: one `label: value` line per number
