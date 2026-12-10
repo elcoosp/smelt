@@ -45,7 +45,7 @@ fn main() {
     let encoded = scheduled_list.encode();
     let decoded = ReadList::decode(&encoded).expect("the 100k-key record must decode");
     let base = u64::try_from(GC_BASE_BYTES).unwrap_or(u64::MAX);
-    let fold = tiered_merge(&[base; GC_FANOUT * 2]);
+    let fold = tiered_merge(&[base; GC_FANOUT * 2]).expect("the bench fold merges");
     let schedule = start.elapsed();
     assert_eq!(
         decoded.group(Group::Deps),
