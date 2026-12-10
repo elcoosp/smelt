@@ -42,5 +42,9 @@ harness = false
 name = "test"
 harness = false
 
+[[bench]]
+name = "watch"
+harness = false
+
 [lints]
 workspace = true
