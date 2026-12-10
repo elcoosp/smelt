@@ -34,7 +34,7 @@ use smelt_cas::{Error, Key, ReadList, Store, Tag};
 /// (§3.6 invariant 1: a value is valid by its key _or_ its read-list).
 /// A new session materializes a new arena with a new sink, honoring the
 /// §2.3.1 session-recycling invariant: nothing session-scoped outlives
-/// `run_compiler`.
+/// the `compiler_entrypoint` session.
 #[derive(Clone, Debug, Default)]
 pub struct RamVfs {
     files: Arc<SourceTable>,
