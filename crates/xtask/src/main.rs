@@ -1,10 +1,12 @@
 //! The `xtask` binary: the argv edge of the §4.3 task runner (§5 W02,
-//! §5 W15, §5 W20, §5 W25). `corpus gen` writes a §4.3 corpus; `bounds
-//! [--check]` runs the cas benches and records `perf/bounds.json` with
-//! the INV-12 tuple; `gate g2`, `gate g3`, and `gate g4` run the row-M2
-//! (§5 W15), row-M3 (§5 W20), and row-M4 (§5 W25) gate harnesses and
-//! answer the plan's acceptances. All logic lives in the `xtask` library
-//! so the acceptance tests drive the same surface both ways.
+//! §5 W15, §5 W20, §5 W25, §5 W31). `corpus gen` writes a §4.3 corpus;
+//! `bounds [--check]` runs the cas benches, probes the real no-op seam,
+//! and records `perf/bounds.json` with the INV-12 tuple, the measured µs
+//! rows, the §4.3 launch verdict, and the W31 checklist; `gate g2`,
+//! `gate g3`, and `gate g4` run the row-M2 (§5 W15), row-M3 (§5 W20), and
+//! row-M4 (§5 W25) gate harnesses and answer the plan's acceptances. All
+//! logic lives in the `xtask` library so the acceptance tests drive the
+//! same surface both ways.
 //!
 //! Exit codes follow the CLI contract's shape (§2.1): `0` success, `1`
 //! command failure, `2` usage error.
@@ -14,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use xtask::bounds::{
-    PERF_JSON, RowStatus, RunnerContext, budget_rows, cas_bench_names, check_rows, run_benches,
-    write_report,
+    PERF_JSON, RowStatus, RunnerContext, budget_rows, cas_bench_names, check_rows, launch_section,
+    probe_no_op, run_benches, write_report,
 };
 use xtask::corpus::{CorpusSpec, generate, tree_key, write};
 use xtask::gate::{
@@ -127,7 +129,8 @@ fn corpus_command(args: &[&str]) -> Result<(), Failure> {
 }
 
 /// `xtask bounds [--check] [--bench NAME]… [--corpus NAME] [--root DIR]
-/// [--perf DIR]`: run the cas benches, record `perf/bounds.json`, exit by
+/// [--perf DIR]`: run the cas benches, probe the real §2.1 no-op seam,
+/// rule the §4.3 launch verdict, and record `perf/bounds.json`; exit by
 /// the `--check` verdict.
 fn bounds_command(args: &[&str]) -> Result<(), Failure> {
     let mut check = false;
@@ -179,12 +182,39 @@ fn bounds_command(args: &[&str]) -> Result<(), Failure> {
             ),
         }
     }
+    let benches_green = rows.iter().all(|row| matches!(row.status, RowStatus::Pass));
+    // The W31 launch half: time the real §2.1 no-op seam (§4.3 protocol)
+    // and rule the class-gated launch verdict over the recorded rows.
+    let probe = match probe_no_op() {
+        Ok(reading) => {
+            println!(
+                "probe: no-op p50 {} µs / p99 {} µs over {} reps ({} warmups discarded) — the §2.1 seam",
+                reading.p50_us, reading.p99_us, reading.reps, reading.warmups_discarded
+            );
+            Some(reading)
+        }
+        Err(error) => {
+            println!("probe: unavailable ({error})");
+            None
+        }
+    };
+    let launch = launch_section(&root, probe.as_ref(), benches_green);
+    println!(
+        "launch: {} on {} (§4.3: the G6 claim requires REF-MAC)",
+        launch.verdict, launch.runner_class
+    );
+    for row in &launch.checklist {
+        match row.state.reason() {
+            Some(reason) => println!("checklist: {} — {} ({reason})", row.name, row.state.label()),
+            None => println!("checklist: {} — {}", row.name, row.state.label()),
+        }
+    }
     let mut context = RunnerContext::detect(&root);
     if let Some(corpus) = corpus {
         context.corpus = corpus;
     }
     let report_dir = perf.unwrap_or_else(|| root.join("perf"));
-    let report = write_report(&report_dir, &context, &rows, &budget_rows())
+    let report = write_report(&report_dir, &context, &rows, &budget_rows(), &launch)
         .map_err(|error| Failure::Run(error.to_string()))?;
     println!("report: {}", report.display());
     let (honest, planted) = xtask::bounds::oracle_reports();
@@ -308,7 +338,7 @@ fn usage() -> String {
     );
     let _ = writeln!(
         text,
-        "      run the cas benches, record {PERF_JSON} with the INV-12 tuple, exit nonzero on a budget breach"
+        "      run the cas benches, probe the real no-op seam, record {PERF_JSON} with the INV-12 tuple, the measured µs rows, the §4.3 launch verdict, and the W31 checklist; exit nonzero on a budget breach"
     );
     let _ = writeln!(text, "  gate g2 | gate g3 | gate g4");
     let _ = writeln!(
