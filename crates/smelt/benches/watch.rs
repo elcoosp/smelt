@@ -35,8 +35,11 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use smelt::watch::{SpeculationRecord, records_store_path};
-use smelt_cas::{FileStore, Key, Store, Tag, speculation_key};
+use smelt::watch::{
+    SpeculationRecord, records_store_path, speculation_head_decode, speculation_head_encode,
+    speculation_head_key,
+};
+use smelt_cas::{FileStore, Key, Profile, Store, Tag, speculation_key};
 
 /// The workspace's edited-crate set (CORPUS-50's width).
 const CRATES: u64 = 50;
@@ -44,22 +47,33 @@ const CRATES: u64 = 50;
 const GENERATIONS: u64 = 10;
 
 /// One speculation record for `crate_id` at `generation`, the shape
-/// `settle` publishes.
+/// `settle` publishes: the session's shape (profile + flags), the outputs
+/// vouched by content key, the VFS source reads, and the dep metadata
+/// keys — the evidence the arriving build's reuse gate vouches (§1.4 2c).
 fn record(crate_id: u64, generation: u64) -> SpeculationRecord {
     SpeculationRecord {
         package: format!("crate_{crate_id:02}"),
         generation,
-        outputs: vec![PathBuf::from(format!(
-            "target/smelt/out/libcrate_{crate_id:02}.rmeta"
-        ))],
-        source_reads: vec![
+        profile: Profile::Dev,
+        flags: vec!["-Cdebug-assertions=no".to_owned()],
+        outputs: vec![(
+            PathBuf::from(format!("target/smelt/out/libcrate_{crate_id:02}.rmeta")),
             Key::domain(
-                "smelt watch bench read",
+                "smelt watch bench output",
                 &[&crate_id.to_le_bytes(), &generation.to_le_bytes()],
-            )
-            .as_bytes()
-            .to_owned(),
-        ],
+            ),
+        )],
+        source_reads: vec![Key::domain(
+            "smelt watch bench read",
+            &[&crate_id.to_le_bytes(), &generation.to_le_bytes()],
+        )],
+        dep_metadata: vec![(
+            format!("dep_{crate_id:02}"),
+            Key::domain(
+                "smelt watch bench dep",
+                &[&crate_id.to_le_bytes(), &generation.to_le_bytes()],
+            ),
+        )],
     }
 }
 
@@ -91,7 +105,21 @@ fn main() {
             store
                 .insert(key, Tag::Metadata.pack(false), &record.encode())
                 .expect("the record stages");
+            // The head pointer rides the same commit as the record — the
+            // commit work `settle` does per completion (§1.4 2c).
+            let head = speculation_head_key(&record.package);
+            store
+                .insert(
+                    head,
+                    Tag::Metadata.pack(false),
+                    &speculation_head_encode(&key),
+                )
+                .expect("the head stages");
             store.commit().expect("the record commits");
+            // The heads join the live set: a head is the freshest record's
+            // pointer — the next generation replaces it, and the previous
+            // generation's head is exactly the collectable stale bytes.
+            latest.insert(head);
             latest.insert(key);
         }
         if generation > 1 {
@@ -101,13 +129,25 @@ fn main() {
     let publish_us = started.elapsed().as_micros();
     let publishes = usize::try_from(CRATES * GENERATIONS).unwrap_or(usize::MAX);
 
-    // The arrival side: the §1.4 2c probe — one CAS probe per edited
-    // crate plus the decode, against the store as the session left it.
+    // The arrival side: the §1.4 2c decision the arriving build's reuse
+    // gate runs — one head probe per edited crate, the record fetch the
+    // head names, the record decode — against the store as the session
+    // left it.
     let started = Instant::now();
     for crate_id in 0..CRATES {
         let generation = GENERATIONS;
         let key = speculation_key(usize::try_from(crate_id).unwrap_or(0), generation);
         let record = record(crate_id, generation);
+        let head = speculation_head_key(&record.package);
+        let (_, head_bytes) = store
+            .get(&head)
+            .expect("the head probe reads")
+            .expect("the head is present: a warm serve finds what the publish committed");
+        assert_eq!(
+            speculation_head_decode(&head_bytes).expect("the head decodes"),
+            key,
+            "the head names the freshest record"
+        );
         let (tag, bytes) = store.get(&key).expect("the probe reads").expect(
             "the fresh record is present: a warm serve finds what the \
              publish committed",
