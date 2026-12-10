@@ -23,10 +23,11 @@ extern crate rustc_metadata;
 extern crate rustc_span;
 extern crate rustc_target;
 
+use std::hint::black_box;
 use std::time::Instant;
 
-use smelt_cas::{Phase, ReadList, explain};
-use smelt_driver::{SchedRun, SchedTrace};
+use smelt_cas::{Key, Phase, Profile, ReadList, SpeculationRecord, explain};
+use smelt_driver::{SchedRun, SchedTrace, speculation_fresh};
 
 /// The plan's budget line, quoted for the INV-12 record.
 const BUDGET_LINE: &str = "50-crate cascade ≤8 ms (derived target, recorded on REF class)";
@@ -101,9 +102,12 @@ fn main() {
         "the pipelined cascade carries A.CG ∥ B.FE overlaps"
     );
 
+    let (vouches, vouch_wall) = vouch_decision(&packages, &index_of);
+
     println!(
         "W14 decision-cost bench: {decisions} warm reuse decisions in {decision_wall:?}; \
-         {} runs audited in {audit_wall:?} ({} overlaps found) | budget: {BUDGET_LINE} | \
+         {} runs audited in {audit_wall:?} ({} overlaps found); {vouches} warm-serve vouches in \
+         {vouch_wall:?} (W30 §1.4 2c) | budget: {BUDGET_LINE} | \
          commit local (uncommitted) | runner class dev (2-core linux-x86_64 sandbox) | \
          corpus CORPUS-50 shape (50 units, fanin 3) | command cargo test -p smelt-driver \
          --bench sched | dev-class numbers gate nothing (INV-12)",
@@ -112,16 +116,110 @@ fn main() {
     );
 }
 
+/// The §1.4 2c warm-serve vouch (W30's reuse-gate slice): one edited
+/// unit's speculation record vouched against the arriving build's inputs,
+/// at cascade scale — every unit of the 50-crate cascade probed as if the
+/// watch session had speculated it. The honest vouch must accept the
+/// fresh record and refuse the stale one.
+fn vouch_decision(
+    packages: &[xtask::corpus::Package],
+    index_of: &std::collections::BTreeMap<&str, usize>,
+) -> (usize, std::time::Duration) {
+    // The §1.4 2c warm-serve vouch (W30's reuse-gate slice): one edited
+    // unit's speculation record vouched against the arriving build's
+    // inputs, at cascade scale — every unit of the 50-crate cascade
+    // probed as if the watch session had speculated it. The honest vouch
+    // must accept the fresh record and refuse the stale one.
+    let flags = vec!["-Cdebug-assertions=no".to_owned()];
+    let record = SpeculationRecord {
+        package: "corpus-0".to_owned(),
+        generation: 1,
+        profile: Profile::Dev,
+        flags: flags.clone(),
+        outputs: Vec::new(),
+        source_reads: (0..50_usize)
+            .map(|source| Key::of(&source.to_le_bytes()))
+            .collect(),
+        dep_metadata: packages
+            .iter()
+            .enumerate()
+            .map(|(index, package)| (package.name.clone(), Key::of(&index.to_le_bytes())))
+            .collect(),
+    };
+    let started = Instant::now();
+    let mut vouches = 0_usize;
+    for package in packages {
+        let sources: Vec<Key> = (0..50_usize)
+            .map(|source| Key::of(&source.to_le_bytes()))
+            .collect();
+        let deps: Vec<(String, Key)> = package
+            .deps
+            .iter()
+            .filter_map(|dep| {
+                index_of
+                    .get(dep.as_str())
+                    .map(|&dep_index| (dep.clone(), Key::of(&dep_index.to_le_bytes())))
+            })
+            .collect();
+        assert!(
+            speculation_fresh(
+                black_box(&record),
+                Profile::Dev,
+                black_box(&flags),
+                black_box(&sources),
+                black_box(&deps),
+            ),
+            "the fresh record's vouch accepts"
+        );
+        vouches += 1;
+    }
+    let stale = SpeculationRecord {
+        source_reads: vec![Key::of(&9_999_usize.to_le_bytes())],
+        ..record.clone()
+    };
+    assert!(
+        !speculation_fresh(
+            &stale,
+            Profile::Dev,
+            &flags,
+            &[Key::of(&0_usize.to_le_bytes())],
+            &[]
+        ),
+        "the stale record's vouch refuses"
+    );
+    (vouches, started.elapsed())
+}
+
 /// The synthesized pipelined cascade (§2.3.6): every FE starts one step
 /// after its dependencies' metadata committed, every CG one step after its
 /// own FE — the schedule shape the audit must accept cleanly, with the
 /// overlaps the acceptance requires visible.
 fn synthesized_cascade(fe_deps: &[Vec<usize>], packages: &[xtask::corpus::Package]) -> SchedTrace {
+    // The FE token budget (§2.1): the jobserver caps the concurrent FE
+    // windows at the core count, so the synthesized schedule models the
+    // cap — a window starts only when a token is free, the way the
+    // coordinator's dispatch actually behaves. Without it a fanin-3
+    // cascade would start three dep-free front-ends on one step and the
+    // audit would rightly flag the over-cap instant.
+    const FE_TOKENS: usize = 2;
     let mut runs = Vec::new();
     let mut commit_of: Vec<(u64, u64)> = vec![(0, 0); fe_deps.len()];
+    let mut in_flight: Vec<u64> = Vec::new();
     for (unit, deps) in fe_deps.iter().enumerate() {
-        let fe_start = deps.iter().map(|&dep| commit_of[dep].1).max().unwrap_or(0) + 1;
+        // §2.3.6's edge rule: a dependent's FE may start AT its
+        // dependencies' metadata commit — the overlap the acceptance
+        // requires (A.CG ∥ B.FE) lives in that instant, before the dep's
+        // CG commits one tick later.
+        let gate_ready = deps.iter().map(|&dep| commit_of[dep].1).max().unwrap_or(0);
+        let fe_start = if in_flight.len() < FE_TOKENS {
+            gate_ready
+        } else {
+            let freed = *in_flight.iter().min().expect("the token set is bounded");
+            in_flight.retain(|commit| *commit != freed);
+            gate_ready.max(freed)
+        };
         let fe_commit = fe_start + 1;
+        in_flight.push(fe_commit);
         commit_of[unit] = (fe_start, fe_commit);
         runs.push(SchedRun {
             unit,
@@ -133,8 +231,8 @@ fn synthesized_cascade(fe_deps: &[Vec<usize>], packages: &[xtask::corpus::Packag
             start_us: fe_start,
             commit_us: fe_commit,
             dispatched: true,
-            reused: false,
             joint: false,
+            speculated: false,
         });
     }
     for (unit, _) in fe_deps.iter().enumerate() {
@@ -149,8 +247,8 @@ fn synthesized_cascade(fe_deps: &[Vec<usize>], packages: &[xtask::corpus::Packag
             start_us: fe_commit,
             commit_us: fe_commit + 1,
             dispatched: true,
-            reused: false,
             joint: false,
+            speculated: false,
         });
         let _ = fe_start;
     }
