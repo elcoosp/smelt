@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     argv.push(std::ffi::OsString::from("du"));
     argv.extend(std::env::args_os().skip(1));
     let dir = match cli::parse(&argv) {
-        Ok(Command::Du { dir }) => dir,
+        Ok(Command::Du { dir, .. }) => dir,
         Ok(_) | Err(cli::ParseError::NoCommand) => std::env::current_dir()?,
         Err(error) => {
             eprintln!("error: {error}");
