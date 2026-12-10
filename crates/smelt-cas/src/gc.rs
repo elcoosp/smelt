@@ -144,8 +144,12 @@ pub fn reap(retired: &mut Vec<Retired>, now: u64, grace: u64) -> usize {
 /// are base-tier segments (each at most [`GC_BASE_BYTES`]); the output is the
 /// folded segment sizes a multi-segment CAS would write. Remainders wait for
 /// the next collection; the fold stops early at one segment.
-#[must_use]
-pub fn tiered_merge(batches: &[u64]) -> Vec<u64> {
+///
+/// # Errors
+///
+/// Returns [`Error::Overflow`] when a fold's sizes overflow the u64
+/// accumulator — reported, never folded into a sentinel size.
+pub fn tiered_merge(batches: &[u64]) -> Result<Vec<u64>, Error> {
     let mut current: Vec<u64> = batches.to_vec();
     for _tier in 0..GC_TIERS {
         if current.len() < GC_FANOUT || current.len() == 1 {
@@ -157,14 +161,14 @@ pub fn tiered_merge(batches: &[u64]) -> Vec<u64> {
                 let merged = group.iter().try_fold(0_u64, |sum, size| {
                     sum.checked_add(*size).ok_or(Error::Overflow)
                 });
-                next.push(merged.unwrap_or(u64::MAX));
+                next.push(merged?);
             } else {
                 next.extend_from_slice(group);
             }
         }
         current = next;
     }
-    current
+    Ok(current)
 }
 
 /// Every key a collection must keep: the roots plus everything they reach.
