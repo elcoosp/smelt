@@ -120,13 +120,16 @@ fn main() {
     );
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
+        // Bindings land in the link's deterministic key order (INV-03),
+        // not symbol order — the sampled body must answer its own
+        // symbol, whatever position it holds in the link order.
         let sampled = &link.bindings[usize::try_from(N / 2).expect("the bench count fits usize")];
         let handle = image
             .entry_handle(sampled.binding.symbol)
             .expect("the sampled binding published");
         assert_eq!(
             handle.call_x86_64(),
-            u32::try_from(N / 2).expect("the bench count fits u32"),
+            u32::try_from(sampled.binding.symbol).expect("the bench symbols fit u32"),
             "the sampled body executes its own code"
         );
     }
