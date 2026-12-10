@@ -1113,7 +1113,7 @@ fn load_record(
 /// Locate the `-Zcodegen-backend` plugin beside the driver binary: the
 /// workspace layout puts `libsmelt_codegen.so` where the other targets
 /// land, so a build that produced the backend attempts it (§2.4.1).
-fn plugin_beside(driver: &Path) -> Option<PathBuf> {
+pub(crate) fn plugin_beside(driver: &Path) -> Option<PathBuf> {
     let beside = driver
         .parent()
         .unwrap_or(Path::new("."))
