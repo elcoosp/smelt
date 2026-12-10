@@ -15,9 +15,11 @@
 //!   `CORPUS-300`: a pure function from spec to tree ([`generate`]),
 //!   content-keyed by [`tree_key`], with the planted nondeterminism
 //!   control that proves the byte-for-byte gate has teeth.
-//! * [`bounds`] — the §4.3 bounds harness skeleton: the real `cargo bench`
-//!   edge over the cas benches, the INV-12 recording, and the `--check`
-//!   verdict; the cas [`drive_bounds`] oracle stays the decision core.
+//! * [`bounds`] — the §4.3 bounds harness: the real `cargo bench` edge
+//!   over the cas benches, the INV-12 recording, the `--check` verdict,
+//!   and the W31 launch half — the no-op probe over the real §2.1 seam,
+//!   the measured µs rows, the class-gated [`drive_launch_gate`] verdict,
+//!   and the launch checklist; the cas oracle cores stay the decisions.
 //! * [`gate`] — the row gate harnesses: the fixed registry of the plan's
 //!   three G2 stages (§5 W15) and two G3 stages (§5 W20), the harness
 //!   audits over them, and the why stage's decision core; the real
