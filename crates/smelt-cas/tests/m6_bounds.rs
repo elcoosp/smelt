@@ -25,8 +25,8 @@
 //! control proves the check has teeth.
 
 use smelt_cas::{
-    BLAZE_TOLERANCE_PCT, BoundsViolation, Measurement, Metric, bounds_fixture, drive_bounds,
-    planted_over_budget,
+    BLAZE_TOLERANCE_PCT, BoundsViolation, LaunchGateVerdict, Measurement, Metric, RunnerClass,
+    bounds_fixture, drive_bounds, drive_launch_gate, planted_dev_green, planted_over_budget,
 };
 
 /// Every metric measured exactly at its §4.1 bound.
@@ -250,4 +250,123 @@ fn duplicate_measurements_resolve_to_the_last_one() {
         "the last reading (500 µs) must be the one checked: {:?}",
         report.violations
     );
+}
+
+// ---------------------------------------------------------------------------
+// W31 — the §4.3 runner-class launch gate. Quoted from
+// `docs/ARCHITECTURE.md` §4.3 (the acceptance W31 pins):
+//
+// > "3 warmup runs discarded; 20 measured reps; report p50 and p99; gate
+// >  tolerance ±10% (blaze rule)."
+// > "**Hardware classes.** … `REF-MAC`: Apple Silicon … Sandbox-class
+// >  runners may produce *development* numbers, but every launch gate
+// >  (G6) requires REF-MAC."
+//
+// §5 order W31 ("Bounds harness full + launch checklist") closes with the
+// G6 gate: "**G6 gate (launch):** every bound measured within 10% on
+// REF-MAC". The W02 skeleton recorded bench pass/fail rows; W31 wires the
+// measured µs rows and the runner-class launch verdict into the same
+// harness (`crates/xtask/src/bounds.rs` names the gap in its own doc).
+// The decision core stays here, beside [`drive_bounds`], per the
+// workspace's core-plus-real-edge pattern.
+// ---------------------------------------------------------------------------
+
+/// The launch gate refuses to claim green on a sandbox runner, even with a
+/// perfectly clean report: §4.3 reserves G6 for REF-MAC, and a
+/// runner-class-blind checker — the planted bug — would call this green.
+#[test]
+fn a_dev_sandbox_run_never_claims_launch_green() {
+    let clean = bounds_fixture();
+    let dev = drive_launch_gate(RunnerClass::DevSandbox, &clean);
+    assert_eq!(
+        dev.verdict,
+        LaunchGateVerdict::PendingRefMac,
+        "a DEV-SANDBOX run is recorded, never launch-claiming: {:?}",
+        dev.verdict
+    );
+    assert_ne!(
+        dev.verdict,
+        planted_dev_green(),
+        "the forged verdict a runner-class-blind checker emits must not survive"
+    );
+    assert!(
+        dev.violations.is_empty() && dev.within_budget.len() == Metric::ALL.len(),
+        "the row facts ride along even when the claim is withheld"
+    );
+}
+
+/// On REF-MAC the gate binds both ways: a clean report claims green, a
+/// breached report names the launch dead — the class gate never softens a
+/// real violation.
+#[test]
+fn the_ref_mac_class_binds_the_gate() {
+    let clean = bounds_fixture();
+    let green = drive_launch_gate(RunnerClass::RefMac, &clean);
+    assert_eq!(green.verdict, LaunchGateVerdict::Green);
+    assert_eq!(green.violations, Vec::<BoundsViolation>::new());
+
+    let planted = planted_over_budget();
+    let breached = drive_launch_gate(RunnerClass::RefMac, &planted);
+    assert_eq!(breached.verdict, LaunchGateVerdict::Breached);
+    assert_eq!(
+        breached.violations, planted.violations,
+        "violations carried"
+    );
+}
+
+/// A sandbox runner with breached rows stays `PendingRefMac` — the claim is
+/// structurally unavailable — but the report still carries every violation,
+/// so the development numbers are recorded, never laundered.
+#[test]
+fn the_dev_verdict_still_carries_the_row_facts() {
+    let planted = planted_over_budget();
+    let dev = drive_launch_gate(RunnerClass::DevSandbox, &planted);
+    assert_eq!(dev.verdict, LaunchGateVerdict::PendingRefMac);
+    assert_eq!(
+        dev.violations, planted.violations,
+        "breached rows are recorded on a DEV runner, not dropped"
+    );
+    assert!(dev.within_budget.len() < Metric::ALL.len());
+}
+
+/// The class labels are the plan's hardware-class names (§4.3), and only
+/// REF-MAC gates a launch.
+#[test]
+fn runner_classes_match_the_plan_names_and_gate_rule() {
+    assert_eq!(RunnerClass::RefMac.label(), "REF-MAC");
+    assert_eq!(RunnerClass::DevSandbox.label(), "DEV-SANDBOX");
+    assert!(
+        RunnerClass::RefMac.gates_launch(),
+        "§4.3: G6 requires REF-MAC"
+    );
+    assert!(
+        !RunnerClass::DevSandbox.gates_launch(),
+        "§4.3: sandbox runners record development numbers only"
+    );
+}
+
+/// The verdict labels are stable report tokens, and the gate report keeps
+/// [`BoundsReport`]'s shape — `drive_bounds` stays the row oracle,
+/// `drive_launch_gate` only rules on the claim.
+#[test]
+fn the_launch_gate_composes_over_drive_bounds() {
+    assert_eq!(LaunchGateVerdict::Green.label(), "green");
+    assert_eq!(LaunchGateVerdict::PendingRefMac.label(), "pending-ref-mac");
+    assert_eq!(LaunchGateVerdict::Breached.label(), "breached");
+    let measurements = bounds_fixture_measurements();
+    let report = drive_bounds(&measurements);
+    let dev = drive_launch_gate(RunnerClass::DevSandbox, &report);
+    assert_eq!(dev.violations, Vec::<BoundsViolation>::new());
+    assert_eq!(dev.within_budget, report.within_budget);
+}
+
+/// At-budget measurements, as [`bounds_fixture`] would produce them.
+fn bounds_fixture_measurements() -> Vec<Measurement> {
+    Metric::ALL
+        .iter()
+        .map(|&metric| Measurement {
+            metric,
+            measured_us: metric.budget_us(),
+        })
+        .collect()
 }
