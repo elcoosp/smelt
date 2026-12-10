@@ -68,8 +68,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_deque::Steal;
 use smelt_cas::{
-    Class, FileStore, Grant, Group, Jobserver, Key, MappedStore, Phase, Profile, ReadList, Store,
-    Tag, explain, metadata_key,
+    Class, FileStore, Grant, Group, Jobserver, Key, MappedStore, Phase, Profile, ReadList,
+    SpeculationRecord, Store, Tag, explain, metadata_key, speculation_head_decode,
+    speculation_head_key,
 };
 
 use crate::pool::{
@@ -117,13 +118,26 @@ pub struct SchedRun {
     /// Microseconds to the node's commit: metadata into the arena for FE,
     /// the harvested rlib for CG.
     pub commit_us: u64,
-    /// Whether a worker process ran the node (`false` = reuse-resolved).
+    /// Whether a worker process ran the node (`false` = reuse-resolved or
+    /// warm-served from a speculation record).
     pub dispatched: bool,
-    /// Whether the node answered from the prior generation.
-    pub reused: bool,
     /// Whether FE and CG shared one worker session (the no-plugin mode, or
     /// a future Forge that compiles the whole unit in its attempt).
     pub joint: bool,
+    /// Whether the FE answered from a watch session's speculation record
+    /// (§1.4 2c, W30's warm hand-off): the reuse gate vouched the record's
+    /// evidence against the build's current inputs and adopted the
+    /// speculated `.rmeta` instead of dispatching a worker.
+    pub speculated: bool,
+}
+
+impl SchedRun {
+    /// The node answered from the prior generation: no worker ran and no
+    /// speculation record served it — the reuse decision's resolution.
+    #[must_use]
+    pub fn reused(&self) -> bool {
+        !self.dispatched && !self.speculated
+    }
 }
 
 /// The scheduler's observed run of the build: every node's window, the
@@ -469,7 +483,7 @@ pub(crate) fn drive_two_phase(
         while progressed {
             progressed = false;
             for position in 0..slice.len() {
-                progressed |= advance_unit(pass, &mut slice, position, &mut state);
+                progressed |= advance_unit(pass, records, arena, &mut slice, position, &mut state)?;
             }
         }
         dispatch_ready(pass, &mut pool, &jobserver, &mut slice, &mut state)?;
@@ -715,10 +729,12 @@ fn build_slice(pass: &BuildPass<'_>) -> Vec<SliceUnit> {
 /// caller can cascade.
 fn advance_unit(
     pass: &BuildPass<'_>,
+    records: &mut FileStore,
+    arena: &mut MappedStore,
     slice: &mut [SliceUnit],
     position: usize,
     state: &mut RunState,
-) -> bool {
+) -> Result<bool, DriverError> {
     let fe_open = slice[position]
         .fe_deps
         .iter()
@@ -739,37 +755,48 @@ fn advance_unit(
     match slice[position].stage {
         Stage::Waiting => {
             if !(fe_open && cg_open) || slice[position].fe_queued {
-                return false;
+                return Ok(false);
             }
             if let Some(prior) = prior {
                 let current = assemble_current(pass, slice, position);
                 if reuse_is_clean(pass, prior, &slice[position], &current) {
                     resolve_reuse(pass, slice, position, prior, current, &state.base);
-                    return true;
+                    return Ok(true);
                 }
+            }
+            // §1.4 2c: "if a build/run command arrives, its front-end is
+            // already done." The reuse gate consults the speculation
+            // records before it dispatches a front-end — the record the
+            // watch session committed beside its head pointer, vouched
+            // against the build's current inputs.
+            if serve_speculated_fe(pass, records, arena, slice, position, &state.base)? {
+                return Ok(true);
             }
             // The unit is stale: its prior outputs must never answer again.
             // Removing them before the FE attempt also anchors the
             // mid-flight `.rmeta` stability probe at absence — a probe
             // that compared against the prior build's file would commit
-            // its stale bytes (the INV-02 under-invalidation trap).
+            // its stale bytes (the INV-02 under-invalidation trap). The
+            // warm serve above never reaches this removal: the bytes it
+            // adopts are the speculated session's, vouched by the record's
+            // content keys, not the prior build's.
             let rlib = slice[position].rlib_path(pass.out_dir);
             let rmeta = rmeta_of(&rlib);
             let _ = fs::remove_file(&rlib);
             let _ = fs::remove_file(&rmeta);
             slice[position].fe_queued = true;
             state.ready_fe.push_back(position);
-            true
+            Ok(true)
         }
         Stage::FeCommitted => {
             if !cg_open || slice[position].cg_queued {
-                return false;
+                return Ok(false);
             }
             slice[position].cg_queued = true;
             state.ready_cg.push_back(position);
-            true
+            Ok(true)
         }
-        Stage::Done => false,
+        Stage::Done => Ok(false),
     }
 }
 
@@ -850,8 +877,8 @@ fn resolve_reuse(
         start_us: now_us,
         commit_us: now_us,
         dispatched: false,
-        reused: true,
         joint: false,
+        speculated: false,
     });
     unit.cg_run = Some(SchedRun {
         unit: position,
@@ -863,8 +890,8 @@ fn resolve_reuse(
         start_us: now_us,
         commit_us: now_us,
         dispatched: false,
-        reused: true,
         joint: false,
+        speculated: false,
     });
 }
 
@@ -1064,13 +1091,148 @@ fn record_dispatch(
         start_us: now_us,
         commit_us: now_us,
         dispatched: true,
-        reused: false,
         joint: false,
+        speculated: false,
     };
     match phase {
         NodePhase::Fe => unit.fe_run = Some(run),
         NodePhase::Cg => unit.cg_run = Some(run),
     }
+}
+
+/// The freshness vouch the reuse gate runs over a speculation record
+/// (§1.4 2c): the session's shape must be the front-end this build would
+/// run (profile and flags fold into unit identity, §2.1), every current
+/// source key must be among the reads the session's VFS recorded (INV-01:
+/// the record explains the inputs it vouches), and every dependency's
+/// committed metadata key must be the one the session compiled against —
+/// a dependency that rebuilt since the speculation invalidates the
+/// speculated front-end the same way it invalidates any stale record.
+#[must_use]
+pub fn speculation_fresh(
+    record: &SpeculationRecord,
+    profile: Profile,
+    flags: &[String],
+    sources: &[Key],
+    deps: &[(String, Key)],
+) -> bool {
+    if record.profile != profile || record.flags != flags {
+        return false;
+    }
+    for source in sources {
+        if !record.source_reads.contains(source) {
+            return false;
+        }
+    }
+    for (name, key) in deps {
+        if !record
+            .dep_metadata
+            .iter()
+            .any(|(record_name, record_key)| record_name == name && record_key == key)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// The §1.4 2c warm serve at the reuse gate: probe the package's
+/// speculation head, vouch the record the head names against the build's
+/// current inputs, and — when the vouch holds — adopt the speculated
+/// `.rmeta` as the FE node's committed metadata instead of dispatching a
+/// worker. The bytes are read from the record's own output entry and
+/// verified by their content key before the arena commit (INV-01: never
+/// serve unverified bytes); a vouch that fails, or a head that is simply
+/// absent, leaves the unit on the dispatch path.
+fn serve_speculated_fe(
+    pass: &BuildPass<'_>,
+    records: &mut FileStore,
+    arena: &mut MappedStore,
+    slice: &mut [SliceUnit],
+    position: usize,
+    base: &Instant,
+) -> Result<bool, DriverError> {
+    let unit = &slice[position];
+    let head_key = speculation_head_key(&unit.package);
+    let Some((_, head_bytes)) = records.get(&head_key).map_err(DriverError::from)? else {
+        return Ok(false);
+    };
+    let record_key = speculation_head_decode(&head_bytes)
+        .map_err(|error| DriverError::Io(format!("the speculation head is unreadable: {error}")))?;
+    let Some((_, record_bytes)) = records.get(&record_key).map_err(DriverError::from)? else {
+        return Err(DriverError::Io(format!(
+            "the speculation head of `{}` names a record that is not committed",
+            unit.package
+        )));
+    };
+    let record = SpeculationRecord::decode(&record_bytes).map_err(|error| {
+        DriverError::Io(format!("the speculation record is unreadable: {error}"))
+    })?;
+
+    // The vouch: the build's current inputs against the record's evidence.
+    let sources: Vec<Key> = pass.unit_sources[&unit.graph_index]
+        .iter()
+        .map(|(_, key)| *key)
+        .collect();
+    let deps: Vec<(String, Key)> = unit
+        .fe_deps
+        .iter()
+        .filter_map(|&dep| {
+            slice[dep]
+                .metadata
+                .as_ref()
+                .map(|(_, key)| (slice[dep].name.clone(), *key))
+        })
+        .collect();
+    if !speculation_fresh(&record, unit.profile, &pass.request.flags, &sources, &deps) {
+        return Ok(false);
+    }
+
+    // The record's own output entry, read back and vouched by key. The
+    // speculated session's standalone `.rmeta` sits at the same canonical
+    // path the FE phase boundary reads (the §1.4 2b attempt's out dir is
+    // the build's own).
+    let rmeta_path = unit.rmeta_path(pass.out_dir);
+    let Some((record_path, record_key)) = record
+        .outputs
+        .iter()
+        .find(|(path, _)| path == &rmeta_path)
+        .map(|(path, key)| (path.clone(), *key))
+    else {
+        return Ok(false);
+    };
+    let Ok(bytes) = fs::read(&record_path) else {
+        return Ok(false);
+    };
+    if bytes.first_chunk::<4>() != Some(&RMETA_MAGIC) || Key::of(&bytes) != record_key {
+        // The speculated bytes are gone or no longer what the record
+        // vouched: the gate computes its own front-end.
+        return Ok(false);
+    }
+    let rlib = unit.rlib_path(pass.out_dir);
+    arena
+        .insert(metadata_key(&rlib), Tag::Metadata.pack(false), &bytes)
+        .map_err(DriverError::from)?;
+    arena.commit().map_err(DriverError::from)?;
+    materialize_metadata_container(&rlib, &bytes)?;
+    let now_us = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let unit = &mut slice[position];
+    unit.metadata = Some((rmeta_path, record_key));
+    unit.fe_run = Some(SchedRun {
+        unit: position,
+        graph_index: unit.graph_index,
+        package: unit.package.clone(),
+        name: unit.name.clone(),
+        phase: Phase::Fe,
+        class: Class::P,
+        start_us: now_us,
+        commit_us: now_us,
+        dispatched: false,
+        joint: false,
+        speculated: true,
+    });
+    unit.stage = Stage::FeCommitted;
+    Ok(true)
 }
 
 /// Commit an in-flight FE's metadata when its `.rmeta` reads stable: same
@@ -1278,8 +1440,8 @@ fn process_outcome(
                 start_us: unit.fe_run.as_ref().map_or(now_us, |run| run.start_us),
                 commit_us: now_us,
                 dispatched: true,
-                reused: false,
                 joint: true,
+                speculated: false,
             });
             unit.record = Some(record);
             unit.outcome = Some(outcome);
@@ -1324,8 +1486,15 @@ fn commit_attempt_metadata(
     base: &Instant,
 ) -> Result<(), DriverError> {
     let path = unit.rmeta_path(pass.out_dir);
-    let bytes = fs::read(&path)
-        .map_err(|error| io_error("the attempt's .rmeta could not be read", &error))?;
+    let bytes = fs::read(&path).map_err(|error| {
+        io_error(
+            &format!(
+                "the attempt's .rmeta at {} could not be read",
+                path.display()
+            ),
+            &error,
+        )
+    })?;
     if bytes.first_chunk::<4>() != Some(&RMETA_MAGIC) {
         return Err(DriverError::Io(
             "the attempt's .rmeta is not a metadata file".to_owned(),
