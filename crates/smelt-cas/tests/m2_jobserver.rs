@@ -116,9 +116,15 @@ fn live_semaphore_caps_concurrent_holders() {
                 peak.fetch_max(*held, Ordering::Relaxed);
                 drop(held);
                 std::thread::yield_now();
-                drop(grant);
+                // The counter's slot is released BEFORE the token: a
+                // decrement that lagged the grant's drop let a fast
+                // successor's increment overcount the peak — the window
+                // this test's own comment warns about, hit under a loaded
+                // `cargo test --workspace` run.
                 let mut held = concurrent.lock().expect("counter lock");
                 *held -= 1;
+                drop(held);
+                drop(grant);
             })
         })
         .collect();
