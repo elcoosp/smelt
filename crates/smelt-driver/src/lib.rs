@@ -19,6 +19,10 @@
 //!   directory (§2.3.1, §2.3.5).
 //! * [`pool`] — the coordinator engine: ingest by content, explain-driven
 //!   no-op path, schedule, harvest, commit (§1.4, §2.3.2).
+//! * [`speculate`] — the idle-worker front-end session the §1.4 `smelt
+//!   watch` lifecycle speculates the edited item on (§1.4 2b, W30): one
+//!   real worker process, one stock FE attempt, the session's read-list
+//!   returned for the warm hand-off.
 //!
 //! Toolchain honesty: the crate is nightly-only by the plan's own header
 //! ("pinned nightly, zero rustc source patches") and `rust-toolchain.toml`
@@ -31,6 +35,7 @@
 //! [`metadata`]: crate::metadata
 //! [`worker`]: crate::worker
 //! [`pool`]: crate::pool
+//! [`speculate`]: crate::speculate
 
 #![feature(rustc_private)]
 
@@ -46,6 +51,7 @@ pub mod metadata;
 pub mod pool;
 pub mod proto;
 pub mod sched;
+pub mod speculate;
 pub mod vfs;
 pub mod worker;
 
@@ -55,3 +61,4 @@ pub use pool::{
     incremental_root, run_build, run_why,
 };
 pub use sched::{SchedAudit, SchedRun, SchedTrace, SchedViolation};
+pub use speculate::{SpeculationOutcome, speculate_unit};
