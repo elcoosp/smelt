@@ -15,7 +15,7 @@ stable seams on stable Rust.
 | §2.2.4 | CoW restore ladder (FICLONE/clonefile → hardlink → copy) | `restore_record`, `Method` |
 | §2.2.6 | Leases + GC roots: `run/leases/<pid>.lease`, `kill(pid,0)` stale reaping, retired-segment grace | `Lease`, `scan`, `unify`, `collect`, `smelt gc` |
 | §2.2.5 | Remote CAS: D-06 ed25519 statements (server signs, clients verify the public key), signed expiry + shard digest + index range, sampled recompute, machine-path scan | `drive_remote`, `Statement`, `SigningKey`, `VerifyKey`, `ServerId` |
-| §2.1 | Jobserver, watcher + generation certificate, Cargo graph ingestion — the watcher's two platform legs are real: `inotify` `IN_CLOSE_WRITE` (Linux) and, since W29, `kqueue` `EVFILT_VNODE` (macOS) | `Jobserver`, `Watcher`, `Certificate`, `KqueueRegistration`, `decode_kevent`, `Graph` |
+| §2.1 | Jobserver, watcher + generation certificate, Cargo graph ingestion — the watcher's two platform legs are real: `inotify` `IN_CLOSE_WRITE` (Linux) and, since W29, `kqueue` `EVFILT_VNODE` (macOS); since W29's full-sweep rule, a history-lost watcher's delta is owned by the §2.1 full stat sweep (the git racy-clean content check, the degraded backend's poll re-deriving the save set from the filesystem) | `Jobserver`, `Watcher`, `Certificate`, `KqueueRegistration`, `decode_kevent`, `drive_sweep`, `Graph` |
 | §2.3.6 | Two-phase FE/CG DAG scheduler | `drive_sched`, `dag_schedule` |
 | §2.3.3–2.3.5 | FileLoader VFS, MetadataLoader bridge, `-Zincremental` on RAM | `CasFileLoader`, `CasMetadataLoader`, `CasIncrSession` |
 | §2.4.2–2.4.3 | Compile identity, Forge SSA `-O0` emit, `-O2` pass pipeline | `compile_key`, `drive_forge`, `drive_pipeline` |
@@ -28,7 +28,7 @@ stable seams on stable Rust.
 | §4.2 | Launch-gate bounds harness | `drive_bounds`, `BoundsReport` |
 | §2.4.2, §1.4 step 2 | Behaviour identity from live MIR + code→tests postings + selection: per-body compile-key→`CodeId` bindings, the `#[test]` items' entered sets (the harness's inert `rustc_test_marker`), cross-crate callees resolved from the dependency's record | `CodeId`, `Postings`, `SelectionRecord`, `select`, `selection_key`, `crate_selection` |
 | §1.4 steps 3–4 | Fork-server test execution: resident server processes, one forked child per attempt (`fork`/`execv`/`waitpid`/`kill`), parallel pool width, deadline kills + retries, step-4 verdict records under `Tag::TestResult` | `smelt test`, `drive_exec`, `exec_schedule`, `ForkServerPool`, `AttemptRequest`, `AttemptReport`, `result_key` |
-| §1.4 steps 2a–3 | Speculate-on-save (W30): the watcher delivers the save, the cached path→crate table maps it, the edited crate's front-end session runs on a real idle worker (`smelt-driver worker`, stock FE attempt), the record commits under the core's `speculation_key`, an arriving command serves it warm or computes its own front-end, a newer save cancels in-flight — its record never stages | `smelt watch`, `WatchSession`, `speculate_unit`, `SpeculationRecord`, `drive_speculate`, `speculation_key` |
+| §1.4 steps 2a–3 | Speculate-on-save (W30): the watcher delivers the save, the cached path→crate table maps it, the edited crate's front-end session runs on a real idle worker (`smelt-driver worker`, the build's own FE attempt), the record commits under the core's `speculation_key` beside the head pointer an arriving build probes, and the arrival serves it warm — the scheduler's reuse gate vouches the record's evidence (outputs by content key, VFS source reads, dep metadata keys, session shape) and adopts the speculated `.rmeta` (`SchedRun.speculated`) instead of dispatching a worker — or computes its own front-end; a newer save cancels in-flight, its record never stages | `smelt watch`, `WatchSession`, `speculate_unit`, `SpeculationRecord`, `speculation_head_key`, `speculation_fresh`, `drive_speculate`, `speculation_key` |
 
 Every concurrent or durable component is a sans-IO decision core driven by a
 deterministic oracle (`drive_*`) with a planted-bug control (`planted_*`)
@@ -38,11 +38,12 @@ since W18, the macOS `mach_vm_remap` RW alias with its `sys_icache_invalidate`
 clean and ad-hoc signing steps, and since W29 the macOS `kqueue`
 `EVFILT_VNODE` watcher leg) live beside their cores and
 degrade honestly where the kernel or platform refuses them; each module's
-doc names its deferrals — the watcher's history-lost sweep for a host
-without a backend, and the speculation records' integration into the
-scheduler's reuse gate (the W30 record-level hand-off is the seam the
-lifecycle ships; the arriving build's own FE scheduling consults the
-generation chain, not yet the speculation records).
+doc names its deferrals — the §2.5.2 macOS legs (`__unwind_info`, the
+dual-map alias on hosts without the seam) stay platform-honest, and the
+W30 deferral named in the watch module landed: the speculation records'
+integration into the scheduler's reuse gate — the arriving build probes
+the head pointer, vouches the record against its current inputs
+(`speculation_fresh`), and serves the front-end warm (§1.4 2c).
 
 ## Layout
 
@@ -95,11 +96,17 @@ generation chain, not yet the speculation records).
   watcher delivers the save, the cached path→crate table maps it, the
   edited crate's front-end session runs on a real idle worker
   (`crates/smelt-driver/src/speculate.rs`, the stock FE attempt), the
-  record commits under the cas core's `speculation_key`, an arriving
-  command serves it warm or computes its own front-end, and a newer save
-  cancels the in-flight session — its record never stages, the §1.4 3
-  txn abort — with the loop's own ops replaying clean through the §3.7
-  oracle)
+  record commits under the cas core's `speculation_key` beside the head
+  pointer an arriving build probes, an arriving command serves it warm —
+  the two-phase scheduler's reuse gate vouches the record (`crates/smelt-
+  driver/src/sched.rs`, `speculation_fresh`) and adopts the speculated
+  `.rmeta` instead of dispatching a worker (`SchedRun.speculated`) — or
+  computes its own front-end, and a newer save cancels the in-flight
+  session — its record never stages, the §1.4 3 txn abort — with the
+  loop's own ops replaying clean through the §3.7 oracle; since W29's
+  full-sweep rule, a history-lost watcher's idle polls own the delta: the
+  §2.1 full stat sweep re-derives the save set from the filesystem and
+  feeds it through the same 2a–3 path)
   over the
   `smelt-cas` and `smelt-image` seams; all seven §1.1 commands are real.
 - `crates/smelt/fixtures/two_crate/` — the 2-crate fixture the M2 slice-1
@@ -171,6 +178,7 @@ generation chain, not yet the speculation records).
 cargo test --workspace --all-features   # acceptance tests (also: --benches)
 cargo bench                             # per-seam benches with budget assertions
 cargo run -p smelt-cas --example sync_core_demo   # §2.5.4 publish step demo
+cargo run -p smelt-cas --example sweep_demo       # the §2.1 history-lost full stat sweep demo
 cargo run -p smelt-cas --example release_incremental_demo  # §2.5.6 export demo
 cargo run -p smelt-image --example real_link_demo          # the W16 link demo
 cargo run -p smelt-image --example x86_64_link_demo        # the W19 dialect demo
@@ -188,7 +196,7 @@ cargo run -p smelt --example run_demo             # the W20 cold path + one hot-
 cargo run -p smelt --example release_export_demo  # the W22 cold export + the W23 incremental cycle
 cargo run -p smelt --example gc_command_demo      # the W24 collection with live and stale leases
 cargo run -p smelt --example test_command_demo    # the W27 selection + fork-server execution cycle
-cargo run -p smelt --example watch_demo           # the W30 speculate-on-save cycle: cold start → save → settle → warm serve → cancel
+cargo run -p smelt --example watch_demo           # the W30 speculate-on-save cycle: cold start → save → settle → warm serve (record + reuse gate) → cancel
 
 cargo run -p xtask -- corpus gen --crates 50 --loc 10000 --fanin 3  # §4.3 CORPUS-50 (W02)
 cargo run -p xtask -- bounds --check          # run the cas benches, record perf/bounds.json (W02)
