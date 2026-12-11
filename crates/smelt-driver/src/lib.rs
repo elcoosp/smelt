@@ -47,6 +47,7 @@ extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_target;
 
+pub mod build_script;
 pub mod metadata;
 pub mod pool;
 pub mod proto;
@@ -56,9 +57,9 @@ pub mod vfs;
 pub mod worker;
 
 pub use pool::{
-    BuildReport, BuildRequest, Certificate, DriverError, GenerationRecord, Pool, UnitOutcome,
-    UnitRecord, UnitWhy, WhySummary, generation_certificate, generation_certificate_key,
-    incremental_root, run_build, run_why,
+    BuildReport, BuildRequest, BuildScriptLine, Certificate, DriverError, GenerationRecord, Pool,
+    UnitOutcome, UnitRecord, UnitWhy, WhySummary, generation_certificate,
+    generation_certificate_key, incremental_root, run_build, run_why,
 };
 pub use sched::{SchedAudit, SchedRun, SchedTrace, SchedViolation, speculation_fresh};
 pub use speculate::{SpeculationOutcome, speculate_unit};
