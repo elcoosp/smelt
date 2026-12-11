@@ -26,8 +26,11 @@ use smelt_cas::{Key, ReadList};
 /// The wire version the two sides handshake before the first request
 /// (§2.3.1: "The protocol is dependency-free and versioned by a
 /// `proto_version` handshake byte; bump it on any framing change"). v2
-/// adds the per-job plugin path and the `fallback` reply (§2.4.5, W11).
-pub const PROTO_VERSION: u32 = 2;
+/// added the per-job plugin path and the `fallback` reply (§2.4.5, W11).
+/// v3 adds the per-job environment map (§3.2 W32: a reader crate whose
+/// `build.rs` wrote `$OUT_DIR/gen.rs` compiles with `OUT_DIR` set to the
+/// canonical VFS path the generated file is served from).
+pub const PROTO_VERSION: u32 = 3;
 
 /// One compile job the coordinator hands a worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +50,13 @@ pub struct Job {
     /// coordinator wants the plugin tried (§2.4.1). `None` is the
     /// stock-LLVM path (§2.4.5's re-invocation target).
     pub plugin: Option<String>,
+    /// The per-job environment the session applies before it drives
+    /// `compiler_entrypoint` (§3.2 W32): a reader crate whose `build.rs`
+    /// wrote `$OUT_DIR/gen.rs` compiles with `OUT_DIR` set to the canonical
+    /// VFS path the generated file is served from, so `env!("OUT_DIR")` and
+    /// `include!(concat!(env!("OUT_DIR"), …))` resolve through the CAS
+    /// arena, not the disk. Empty for units without a build script.
+    pub env: BTreeMap<String, String>,
 }
 
 /// What a worker reports after one job.
@@ -115,6 +125,15 @@ pub fn write_request(pipe: &mut impl Write, request: &Request) -> std::io::Resul
                 }
                 None => pipe.write_all(b"0\n")?,
             }
+            // v3: the per-job environment (§3.2 W32). `OUT_DIR` and the
+            // other names a build script's reader compile needs ride the
+            // wire in declaration order, so the worker sets them before the
+            // session and rustc's `env!`/`include!` resolve through the CAS.
+            write_string_len(pipe, job.env.len())?;
+            for (name, value) in &job.env {
+                write_string(pipe, name)?;
+                write_string(pipe, value)?;
+            }
             Ok(())
         }
     }
@@ -175,11 +194,20 @@ pub fn read_request(pipe: &mut impl BufRead) -> std::io::Result<Request> {
             } else {
                 None
             };
+            // v3: the per-job environment (§3.2 W32).
+            let env_count = read_count(pipe)?;
+            let mut env = BTreeMap::new();
+            for _ in 0..env_count {
+                let name = read_string(pipe)?;
+                let value = read_string(pipe)?;
+                env.insert(name, value);
+            }
             Ok(Request::Run(Job {
                 args,
                 sources,
                 outputs,
                 plugin,
+                env,
             }))
         }
         other => Err(bad(&format!("unknown request `{other}`"))),
@@ -341,7 +369,13 @@ mod tests {
             Key::of(b"pub fn anchor() -> i32 { 17 }"),
         );
         // An arg and a path containing spaces and newlines: framing must
-        // carry them verbatim.
+        // carry them verbatim. v3 also carries an env entry whose value has
+        // a newline, so the per-job environment survives the pipe too.
+        let mut env = BTreeMap::new();
+        env.insert(
+            "OUT_DIR".to_owned(),
+            "/smelt/out/liba\nwith a newline".to_owned(),
+        );
         let job = Job {
             args: vec![
                 "--crate-name".to_owned(),
@@ -350,6 +384,7 @@ mod tests {
             sources,
             outputs: vec![PathBuf::from("target/smelt/out/libliba.rlib")],
             plugin: Some("libsmelt_codegen.so".to_owned()),
+            env,
         };
         assert_eq!(
             roundtrip_request(&Request::Run(job.clone())),
@@ -362,6 +397,13 @@ mod tests {
             roundtrip_request(&Request::Run(plain.clone())),
             Request::Run(plain)
         );
+        // A job with an empty env roundtrips the empty map.
+        let mut no_env = job.clone();
+        no_env.env = BTreeMap::new();
+        assert_eq!(
+            roundtrip_request(&Request::Run(no_env.clone())),
+            Request::Run(no_env)
+        );
     }
 
     #[test]
@@ -369,8 +411,10 @@ mod tests {
         let mut wire = Vec::new();
         write_handshake(&mut wire).unwrap();
         assert!(read_handshake(&mut Cursor::new(wire.clone())).is_ok());
+        // v2 is the prior framing: a v2 worker's handshake is refused by a
+        // v3 coordinator (the env map would mis-frame otherwise).
         let mut wrong = Vec::new();
-        wrong.extend_from_slice(b"version 1\n");
+        wrong.extend_from_slice(b"version 2\n");
         assert!(read_handshake(&mut Cursor::new(wrong)).is_err());
     }
 
