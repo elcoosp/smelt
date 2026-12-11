@@ -20,14 +20,26 @@
 //! > "Sandbox-class runners may produce *development* numbers, but every
 //! >  launch gate (G6) requires REF-MAC."
 
+// The load-bearing `extern crate` block every target that links
+// `smelt-driver` needs: the driver drives the pinned nightly's
+// `rustc_private` libraries, and the linkage must reach every final
+// binary the crate graph produces.
+#![feature(rustc_private)]
+extern crate rustc_data_structures;
+extern crate rustc_driver as rustc_driver_impl;
+extern crate rustc_interface;
+extern crate rustc_metadata;
+extern crate rustc_span;
+extern crate rustc_target;
+
 use std::fs;
 use std::path::PathBuf;
 
 use smelt_cas::{Measurement, Metric};
 use xtask::bounds::{
-    ChecklistState, PERF_JSON, RunnerContext, budget_rows, checklist_complete, launch_checklist,
-    launch_section, measurement_rows, planted_ready_checklist, probe_no_op, report_json,
-    write_report,
+    ChecklistState, CorpusProbe, PERF_JSON, RunnerContext, budget_rows, checklist_complete,
+    launch_checklist, launch_section, measurement_rows, planted_ready_checklist, probe_no_op,
+    report_json, write_report,
 };
 
 /// At-budget readings for every §4.1 row.
@@ -185,7 +197,7 @@ fn the_launch_checklist_probes_the_real_surface() {
     // Every W31 deliverable clause is a checkable row: the release
     // workflow and the command demos are probed on the real filesystem.
     let root = fixture_root();
-    let rows = launch_checklist(&root, true, true);
+    let rows = launch_checklist(&root, true, true, &CorpusProbe::default());
     let state = |name: &str| -> ChecklistState {
         rows.iter().find(|row| row.name == name).map_or_else(
             || panic!("row {name} missing: {rows:?}"),
@@ -224,7 +236,7 @@ fn the_launch_checklist_probes_the_real_surface() {
     let bare = std::env::temp_dir().join(format!("smelt-xtask-w31-bare-{}", std::process::id()));
     let _ = fs::remove_dir_all(&bare);
     fs::create_dir_all(&bare).expect("bare root lays out");
-    let rows = launch_checklist(&bare, false, false);
+    let rows = launch_checklist(&bare, false, false, &CorpusProbe::default());
     let state = |name: &str| -> ChecklistState {
         rows.iter().find(|row| row.name == name).map_or_else(
             || panic!("row {name} missing: {rows:?}"),
@@ -255,7 +267,7 @@ fn planted_ready_checklist_is_the_forged_complete_list() {
     // forgery must differ from the honest surface in exactly the rows the
     // honest one refuses to close.
     let root = fixture_root();
-    let honest = launch_checklist(&root, true, true);
+    let honest = launch_checklist(&root, true, true, &CorpusProbe::default());
     assert!(
         !checklist_complete(&honest),
         "the honest DEV-SANDBOX checklist is not complete"
