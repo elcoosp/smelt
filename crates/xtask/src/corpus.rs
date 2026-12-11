@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use smelt_cas::Key;
 
@@ -386,4 +387,205 @@ fn join_lines(lines: &[String]) -> Vec<u8> {
         let _ = writeln!(text, "{line}");
     }
     text.into_bytes()
+}
+
+/// The §4.3 CORPUS-RG's upstream: "ripgrep at a pinned git revision".
+pub const RG_SOURCE: &str = "https://github.com/BurntSushi/ripgrep";
+
+/// The pinned revision: the peeled commit of the real `14.1.1` tag,
+/// resolved once via `git ls-remote` and carried verbatim — a tag moves, a
+/// commit sha does not.
+pub const RG_PIN: &str = "4649aa9700619f94cf9c66876e9549d83420e16c";
+
+/// The ref the fetch rides: a depth-1 fetch by raw sha is not universally
+/// served, but the tag ref carries the pinned commit, which the checkout
+/// then verifies byte-exactly.
+pub const RG_FETCH_REF: &str = "refs/tags/14.1.1";
+
+/// The receipt [`materialize`] writes beside the checkout, for the bounds
+/// harness to read back (`--rg-dir`) without re-walking the tree.
+pub const RECEIPT_NAME: &str = "smelt-corpus.json";
+
+/// An upstream source pinned to a revision: the URL the `git` edge
+/// fetches, the ref it fetches, and the commit the checkout must land on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceRef {
+    /// The repository (an https URL or a local path — the edge is the
+    /// same real `git` either way).
+    pub url: String,
+    /// The refspec the fetch pulls (`refs/tags/v…` for a tag pin).
+    pub fetch_ref: String,
+    /// The commit sha the checkout verifies against (`git rev-parse HEAD`).
+    pub pin: String,
+}
+
+/// The plan's warm-edit gate corpus: ripgrep at the pinned revision.
+#[must_use]
+pub fn rg_source() -> SourceRef {
+    SourceRef {
+        url: RG_SOURCE.to_owned(),
+        fetch_ref: RG_FETCH_REF.to_owned(),
+        pin: RG_PIN.to_owned(),
+    }
+}
+
+/// What one pinned materialization recorded: the commit the checkout was
+/// verified against, the checked-out tree's content key (INV-03), and how
+/// many files the tree carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Materialization {
+    /// The commit `git rev-parse HEAD` resolved to after the checkout.
+    pub commit: String,
+    /// The tree's content key, the same [`tree_key`] domain the generated
+    /// corpora use.
+    pub tree_key: Key,
+    /// The number of files under the checkout (`.git` excluded).
+    pub files: usize,
+}
+
+/// Materialize a [`SourceRef`] at its pinned revision into `out` through
+/// the real `git` edge: fetch the ref (depth 1), check out the pin
+/// detached, verify `HEAD` equals the pin, hash the tree, and write the
+/// receipt beside it. A pin the source does not carry is refused — the
+/// recorded commit is never allowed to drift from the pin.
+///
+/// # Errors
+///
+/// Returns [`CorpusError::Io`] when a git step fails (the message names
+/// the pin or the ref) or a non-git file step fails, with the context
+/// named.
+pub fn materialize(source: &SourceRef, out: &Path) -> Result<Materialization, CorpusError> {
+    if let Ok(entries) = fs::read_dir(out) {
+        let occupied = entries.count() > 0;
+        if occupied {
+            return Err(CorpusError::Io(format!(
+                "{}: the materialization target is not empty",
+                out.display()
+            )));
+        }
+    }
+    fs::create_dir_all(out)
+        .map_err(|error| CorpusError::Io(format!("{}: {error}", out.display())))?;
+    let run = |args: &[&str]| -> Result<String, CorpusError> {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(out)
+            .output()
+            .map_err(|error| CorpusError::Io(format!("git {}: {error}", args.join(" "))))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail = stderr.lines().rev().take(2).collect::<Vec<_>>().join(" | ");
+            return Err(CorpusError::Io(format!("git {}: {}", args.join(" "), tail)));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    run(&["init", "-q"])?;
+    run(&["remote", "add", "origin", &source.url])?;
+    run(&["fetch", "--depth", "1", "origin", &source.fetch_ref])?;
+    let checked_out = run(&["checkout", "-q", "--detach", &source.pin]);
+    if let Err(error) = checked_out {
+        return Err(CorpusError::Io(format!("pin {}: {error}", source.pin)));
+    }
+    let commit = run(&["rev-parse", "HEAD"])?;
+    if commit != source.pin {
+        return Err(CorpusError::Io(format!(
+            "pin {}: the checkout landed on {commit}",
+            source.pin
+        )));
+    }
+    let files = walk_tree(out)?;
+    let key = tree_key(&files);
+    let receipt = format!(
+        "{{\"pin\": \"{}\", \"commit\": \"{}\", \"tree_key\": \"{key}\", \"files\": {}}}\n",
+        source.pin,
+        commit,
+        files.len()
+    );
+    let receipt_path = out.join(RECEIPT_NAME);
+    fs::write(&receipt_path, receipt)
+        .map_err(|error| CorpusError::Io(format!("{}: {error}", receipt_path.display())))?;
+    Ok(Materialization {
+        commit,
+        tree_key: key,
+        files: files.len(),
+    })
+}
+
+/// Read a [`materialize`] receipt back: the commit and tree key the
+/// materialization recorded, keyed by the receipt's own field names.
+#[must_use]
+pub fn receipt_commit(text: &str) -> Option<&str> {
+    receipt_field(text, "commit")
+}
+
+/// The receipt's tree key, as the hex string [`Key`]'s display spells.
+#[must_use]
+pub fn receipt_tree_key(text: &str) -> Option<&str> {
+    receipt_field(text, "tree_key")
+}
+
+/// One `"field": "value"` string from the receipt's fixed JSON shape.
+fn receipt_field<'a>(text: &'a str, field: &str) -> Option<&'a str> {
+    let needle = format!("\"{field}\": \"");
+    let start = text.find(&needle)? + needle.len();
+    let rest = &text[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+/// Walk the checked-out tree: every file's bytes, keyed by its
+/// checkout-relative path, `.git` excluded — the input [`tree_key`] hashes.
+fn walk_tree(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, CorpusError> {
+    let mut files = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|error| CorpusError::Io(format!("{}: {error}", dir.display())))?;
+        for entry in entries {
+            let path = entry
+                .map_err(|error| CorpusError::Io(format!("{}: {error}", dir.display())))?
+                .path();
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            if name == ".git" {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let bytes = fs::read(&path)
+                    .map_err(|error| CorpusError::Io(format!("{}: {error}", path.display())))?;
+                let relative = path
+                    .strip_prefix(root)
+                    .map_err(|error| CorpusError::Io(format!("{}: {error}", path.display())))?;
+                files.insert(relative.to_path_buf(), bytes);
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// The workspace member list from a manifest's content, in written order —
+/// the probe targets the first member (the DAG root) and the last (the
+/// leaf the §4.3 warm edit lands on). The generator's own manifest shape
+/// (`members = ["c000", …]`) is the contract; nothing else parses.
+#[must_use]
+pub fn workspace_members(manifest: &str) -> Vec<String> {
+    let Some(line) = manifest
+        .lines()
+        .find(|line| line.trim().starts_with("members"))
+    else {
+        return Vec::new();
+    };
+    let start = line.find('[');
+    let end = line.find(']');
+    match (start, end) {
+        (Some(start), Some(end)) if end > start => line[start + 1..end]
+            .split(',')
+            .map(|member| member.trim().trim_matches('"').to_owned())
+            .filter(|member| !member.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
 }
