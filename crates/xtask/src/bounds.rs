@@ -40,10 +40,11 @@ use std::process::Command;
 use std::time::Instant;
 
 use smelt_cas::{
-    BLAZE_TOLERANCE_PCT, BoundsReport, Certificate, Key, Measurement, MemoryStore, Metric,
+    BLAZE_TOLERANCE_PCT, BoundsReport, Certificate, Key, Measurement, MemoryStore, Metric, Profile,
     RunnerClass, Store, Tag, Watcher, bounds_fixture, drive_bounds, drive_launch_gate, no_op,
     planted_over_budget,
 };
+use smelt_driver::{BuildReport, BuildRequest, run_build};
 
 /// The runner class this sandbox produces (§4.3: "Sandbox-class runners
 /// may produce *development* numbers"; launch gates require `REF-MAC`).
@@ -475,17 +476,20 @@ const COMMAND_DEMOS: [&str; 6] = [
 /// Walk W31's deliverable clauses (§5: "every §4.1 row measured …; forge
 /// baseline re-measured (D-09); README/demo/release workflow complete;
 /// `perf/bounds.json` published") as checklist rows over the real
-/// filesystem in `root`, the bench verdict, and the probe's presence.
+/// filesystem in `root`, the bench verdict, the probe's presence, and the
+/// corpus-tier probe's readings.
 ///
-/// Two clauses cannot close on this runner, whatever it measures: the
-/// §4.3 `REF-MAC`-gated bound rows and the D-09 forge baseline (an
-/// external engine the harness does not install). The checklist is never
-/// complete on a development-class runner — that honesty is the point.
+/// Several clauses cannot close on this runner, whatever it measures: the
+/// §4.3 `REF-MAC`-gated bound rows, the D-09 forge baseline (an external
+/// engine the harness does not install), and the corpus-tier rows when no
+/// corpus probe ran. The checklist is never complete on a
+/// development-class runner — that honesty is the point.
 #[must_use]
 pub fn launch_checklist(
     root: &Path,
     benches_green: bool,
     probe_measured: bool,
+    corpus: &CorpusProbe,
 ) -> Vec<ChecklistRow> {
     let workflow_present = root.join(".github/workflows/release.yml").is_file();
     let mut missing_demo = None;
@@ -539,6 +543,38 @@ pub fn launch_checklist(
                 "forge is an external engine; the D-09 re-measure needs it pinned",
             ),
         },
+        ChecklistRow {
+            name: "warm-edit row (corpus tier)",
+            state: if corpus.warm_edit.is_some() {
+                ChecklistState::Ready
+            } else if corpus.corpus_notes.is_empty() {
+                ChecklistState::NotRun("no corpus-tier warm-edit reading on this run")
+            } else {
+                ChecklistState::NotRun(
+                    "the warm cycle reran past the edited unit (see corpus_notes)",
+                )
+            },
+        },
+        ChecklistRow {
+            name: "cascade row (corpus tier)",
+            state: if corpus.cascade.is_some() {
+                ChecklistState::Ready
+            } else {
+                ChecklistState::NotRun("no corpus-tier cascade reading on this run")
+            },
+        },
+        ChecklistRow {
+            name: "CORPUS-RG materialized",
+            state: if corpus
+                .corpora
+                .iter()
+                .any(|status| status.name == RG_CORPUS_NAME && !status.commit.is_empty())
+            {
+                ChecklistState::Ready
+            } else {
+                ChecklistState::NotRun("`xtask corpus rg` has not been run on this runner")
+            },
+        },
     ]
 }
 
@@ -566,6 +602,9 @@ pub fn planted_ready_checklist() -> Vec<ChecklistRow> {
         "command demos present",
         "REF-MAC bound rows",
         "forge baseline (D-09)",
+        "warm-edit row (corpus tier)",
+        "cascade row (corpus tier)",
+        "CORPUS-RG materialized",
     ]
     .iter()
     .map(|&name| ChecklistRow {
@@ -576,8 +615,9 @@ pub fn planted_ready_checklist() -> Vec<ChecklistRow> {
 }
 
 /// The report's launch half: the runner class the numbers were recorded
-/// on, the §4.3 launch verdict, the measured µs rows, and the W31
-/// checklist.
+/// on, the §4.3 launch verdict, the measured µs rows, the W31 checklist,
+/// and the §4.3 corpora the run recorded (materialized corpora carry their
+/// pin commit, tree key, and the honest warm-edit ruling).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchSection {
     /// The §4.3 hardware class label (INV-12).
@@ -588,26 +628,47 @@ pub struct LaunchSection {
     pub measurements: Vec<MeasurementRow>,
     /// The W31 deliverable checklist.
     pub checklist: Vec<ChecklistRow>,
+    /// The §4.3 corpora this run recorded (a materialized CORPUS-RG, and
+    /// any corpus-tier ruling the run carries).
+    pub corpora: Vec<CorpusStatus>,
+    /// The corpus probe's honest refusals (a warm cycle that reran past
+    /// the edited unit names its reran set — never a number).
+    pub corpus_notes: Vec<String>,
 }
 
-/// Build the launch section for this run: the probe's reading becomes the
-/// no-op row (p50 judged by the blaze rule, p99 recorded), every other
-/// §4.1 row stays honestly unmeasured on this class, and the verdict is
-/// the class-gated [`drive_launch_gate`] ruling — `DEV-SANDBOX` never
-/// claims green.
+/// Build the launch section for a run that carries corpus-tier readings:
+/// the probe's reading becomes the no-op row, the corpus probe's reading
+/// fills the warm-edit row (p50 judged by the blaze rule, p99 recorded),
+/// every other §4.1 row stays honestly unmeasured on this class, the
+/// checklist gains the corpus-tier clauses, and the verdict is the
+/// class-gated [`drive_launch_gate`] ruling — `DEV-SANDBOX` never claims
+/// green.
 #[must_use]
-pub fn launch_section(
+pub fn launch_section_with_corpus(
     root: &Path,
     probe: Option<&ProbeReading>,
+    corpus: &CorpusProbe,
     benches_green: bool,
 ) -> LaunchSection {
-    let readings: Vec<Measurement> = probe
+    let mut readings: Vec<Measurement> = probe
         .map(|reading| Measurement {
             metric: Metric::NoOpRebuild,
             measured_us: reading.p50_us,
         })
         .into_iter()
         .collect();
+    if let Some(reading) = corpus.warm_edit.as_ref() {
+        readings.push(Measurement {
+            metric: Metric::WarmEdit,
+            measured_us: reading.p50_us,
+        });
+    }
+    if let Some(reading) = corpus.cascade.as_ref() {
+        readings.push(Measurement {
+            metric: Metric::Cascade50,
+            measured_us: reading.p50_us,
+        });
+    }
     let mut measurements = measurement_rows(&readings);
     if let (Some(row), Some(reading)) = (
         measurements
@@ -617,14 +678,50 @@ pub fn launch_section(
     ) {
         row.p99_us = Some(reading.p99_us);
     }
+    if let (Some(row), Some(reading)) = (
+        measurements
+            .iter_mut()
+            .find(|row| row.metric == Metric::WarmEdit.label()),
+        corpus.warm_edit.as_ref(),
+    ) {
+        row.p99_us = Some(reading.p99_us);
+    }
+    if let (Some(row), Some(reading)) = (
+        measurements
+            .iter_mut()
+            .find(|row| row.metric == Metric::Cascade50.label()),
+        corpus.cascade.as_ref(),
+    ) {
+        row.p99_us = Some(reading.p99_us);
+    }
     let report = drive_bounds(&readings);
     let gate = drive_launch_gate(RunnerClass::DevSandbox, &report);
+    let mut notes = corpus.corpus_notes.clone();
+    if let Some(reading) = corpus.cascade.as_ref() {
+        notes.push(format!(
+            "cascade: {}/{} units rebuilt per cycle ({} reps)",
+            reading.units_rebuilt, reading.units_total, reading.reps
+        ));
+    }
     LaunchSection {
         runner_class: RunnerClass::DevSandbox.label(),
         verdict: gate.verdict.label(),
+        checklist: launch_checklist(root, benches_green, probe.is_some(), corpus),
         measurements,
-        checklist: launch_checklist(root, benches_green, probe.is_some()),
+        corpora: corpus.corpora.clone(),
+        corpus_notes: notes,
     }
+}
+
+/// Build the launch section for a run without corpus-tier readings: every
+/// corpus clause stays honestly not-run and the warm-edit row unmeasured.
+#[must_use]
+pub fn launch_section(
+    root: &Path,
+    probe: Option<&ProbeReading>,
+    benches_green: bool,
+) -> LaunchSection {
+    launch_section_with_corpus(root, probe, &CorpusProbe::default(), benches_green)
 }
 
 /// Render the report: deterministic JSON — rows in the order recorded,
@@ -683,6 +780,16 @@ pub fn report_json(
         );
     }
     let _ = writeln!(text, "  ],");
+    push_launch_json(&mut text, launch);
+    let _ = writeln!(text, "}}");
+    text
+}
+
+/// The launch half of the report: the measured µs rows, the class-gated
+/// verdict, the W31 checklist, the recorded corpora, and the corpus
+/// probe's refusals — one helper so the renderer stays under its lint
+/// line budget and each section reads in order.
+fn push_launch_json(text: &mut String, launch: &LaunchSection) {
     let _ = writeln!(text, "  \"measurements\": [");
     for (index, row) in launch.measurements.iter().enumerate() {
         let comma = if index + 1 == launch.measurements.len() {
@@ -727,9 +834,35 @@ pub fn report_json(
             }
         );
     }
+    let _ = writeln!(text, "  ],");
+    let _ = writeln!(text, "  \"corpora\": [");
+    for (index, corpus) in launch.corpora.iter().enumerate() {
+        let comma = if index + 1 == launch.corpora.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = writeln!(
+            text,
+            "    {{\"name\": \"{}\", \"commit\": \"{}\", \"tree_key\": \"{}\", \"warm_edit\": \"{}\", \"reason\": \"{}\"}}{comma}",
+            escape(&corpus.name),
+            escape(&corpus.commit),
+            escape(&corpus.tree_key),
+            escape(corpus.warm_edit),
+            escape(corpus.reason),
+        );
+    }
     let _ = writeln!(text, "  ]");
-    let _ = writeln!(text, "}}");
-    text
+    let _ = writeln!(text, "  \"corpus_notes\": [");
+    for (index, note) in launch.corpus_notes.iter().enumerate() {
+        let comma = if index + 1 == launch.corpus_notes.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = writeln!(text, "    \"{}\"{comma}", escape(note));
+    }
+    let _ = writeln!(text, "  ]");
 }
 
 /// An optional number as the JSON reports it: digits or `null`.
@@ -766,7 +899,6 @@ pub enum BoundsError {
     /// A filesystem or process failure; the string names the context.
     Io(String),
 }
-
 impl std::fmt::Display for BoundsError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -776,6 +908,488 @@ impl std::fmt::Display for BoundsError {
 }
 
 impl std::error::Error for BoundsError {}
+
+/// The corpus tier the corpus probe measures against, as the INV-12 tuple
+/// records it. The §4.3 protocol constants ride with it: "3 warmup runs
+/// discarded; 20 measured reps".
+pub const CORPUS_WARMUPS: usize = 3;
+
+/// The §4.3 measured-rep count the corpus probes default to.
+pub const CORPUS_REPS: usize = 20;
+
+/// The corpus label the plan pins for the warm-edit gate (§4.3:
+/// "`CORPUS-RG`: ripgrep at a pinned git revision; the launch warm-edit
+/// gate corpus").
+pub const RG_CORPUS_NAME: &str = "CORPUS-RG";
+
+/// One corpus-tier measurement: the §4.3 protocol over real driver builds
+/// of a materialized corpus, with the INV-12 corpus label and command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorpusReading {
+    /// The INV-12 corpus label (`CORPUS-9-DEV`, `CORPUS-50`, …).
+    pub corpus: String,
+    /// The p50 wall across the measured reps, in microseconds.
+    pub p50_us: u64,
+    /// The p99 wall across the measured reps, in microseconds.
+    pub p99_us: u64,
+    /// The measured reps (§4.3: 20).
+    pub reps: usize,
+    /// The warmup cycles discarded before them (§4.3: 3).
+    pub warmups_discarded: usize,
+    /// The units one warm cycle rebuilt — the granularity INV-04 pins at
+    /// unit level ("a behaviour edit changes exactly the reaching roots").
+    /// For the cascade row this is the whole DAG (the root edit reaches
+    /// every unit).
+    pub units_rebuilt: usize,
+    /// The corpus's total unit count — the cascade row's denominator
+    /// (rebuilt/total is the shape the report carries).
+    pub units_total: usize,
+    /// Warmup cycles whose rebuild set exceeded the edited unit — the
+    /// driver's first-cycle noise (the W09 shared incremental store shows
+    /// spurious same-layer reds at corpus scale), counted honestly per the
+    /// §4.3 warmup rule instead of silently discarded. Measured cycles
+    /// hard-assert the granularity; an anomaly there is a refusal, never a
+    /// number.
+    pub warmup_anomalies: usize,
+    /// The exact command the reading belongs to (INV-12).
+    pub command: String,
+}
+
+/// One §4.3 corpus the run recorded: a materialized corpus's identity and
+/// the honest warm-edit ruling for it. A corpus whose workspace carries a
+/// registry closure records `not-run` with the reason — never a fake row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorpusStatus {
+    /// The plan's corpus name (`CORPUS-RG`).
+    pub name: String,
+    /// The pinned commit the checkout was verified against; empty when the
+    /// corpus is a generated one.
+    pub commit: String,
+    /// The tree key the materialization recorded (hex), or empty.
+    pub tree_key: String,
+    /// The warm-edit row's stable verdict token (`measured` | `not-run`).
+    pub warm_edit: &'static str,
+    /// The reason the row stands as it does.
+    pub reason: &'static str,
+}
+
+/// The corpus-tier readings one run carries, into
+/// [`launch_section_with_corpus`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CorpusProbe {
+    /// The warm-edit reading, when the corpus probe measured one.
+    pub warm_edit: Option<CorpusReading>,
+    /// The cascade reading, when the corpus probe measured one.
+    pub cascade: Option<CorpusReading>,
+    /// The corpora the run recorded (a materialized CORPUS-RG, …).
+    pub corpora: Vec<CorpusStatus>,
+    /// The corpus probe's honest refusals — a warm cycle that reran past
+    /// the edited unit names its reran set here instead of a number
+    /// (INV-04's teeth at the seam; the W09 fold transient is the
+    /// reported trigger).
+    pub corpus_notes: Vec<String>,
+}
+
+/// How the corpus-tier cascade probe is pointed at its corpus.
+#[derive(Clone, Debug)]
+pub struct CascadeOpts {
+    /// The materialized corpus's workspace root.
+    pub root: std::path::PathBuf,
+    /// The members the cascade edit touches — the DAG's roots ([`corpus_roots`]):
+    /// every unit reaches them, so a body edit across the roots reaches the
+    /// whole DAG, which is the row's measurement surface.
+    pub touched: Vec<String>,
+    /// The `smelt-driver` binary; `None` lets the driver locate itself
+    /// beside this process, then on `PATH`.
+    pub driver: Option<std::path::PathBuf>,
+    /// How many workers the build pool holds.
+    pub workers: usize,
+    /// Warmup cycles discarded before the measured reps (§4.3: 3).
+    pub warmups: usize,
+    /// Measured reps (§4.3: 20).
+    pub reps: usize,
+    /// The INV-12 corpus label the reading records.
+    pub corpus: String,
+}
+
+/// The corpus's DAG roots: the workspace members whose manifest names no
+/// `[dependencies]` — the generated corpora's layer 0, which every other
+/// unit reaches. The cascade edit touches exactly these, so the rebuild
+/// reaches the whole DAG.
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when a manifest cannot be read, with the
+/// path named.
+pub fn corpus_roots(corpus_root: &Path) -> Result<Vec<String>, BoundsError> {
+    let manifest = fs::read_to_string(corpus_root.join("Cargo.toml")).map_err(|error| {
+        BoundsError::Io(format!(
+            "{}: {error}",
+            corpus_root.join("Cargo.toml").display()
+        ))
+    })?;
+    let mut roots = Vec::new();
+    for member in crate::corpus::workspace_members(&manifest) {
+        let path = corpus_root.join(&member).join("Cargo.toml");
+        let text = fs::read_to_string(&path)
+            .map_err(|error| BoundsError::Io(format!("{}: {error}", path.display())))?;
+        if !text.contains("[dependencies]") {
+            roots.push(member);
+        }
+    }
+    Ok(roots)
+}
+
+/// How the corpus-tier warm-edit probe is pointed at its corpus.
+#[derive(Clone, Debug)]
+pub struct WarmEditOpts {
+    /// The materialized corpus's workspace root.
+    pub root: std::path::PathBuf,
+    /// The member the §4.3 leaf edit lands on (the last workspace member
+    /// of a generated corpus: nobody depends on it).
+    pub leaf: String,
+    /// The `smelt-driver` binary; `None` lets the driver locate itself
+    /// beside this process, then on `PATH`.
+    pub driver: Option<std::path::PathBuf>,
+    /// How many workers the build pool holds.
+    pub workers: usize,
+    /// Warmup cycles discarded before the measured reps (§4.3: 3).
+    pub warmups: usize,
+    /// Measured reps (§4.3: 20).
+    pub reps: usize,
+    /// The INV-12 corpus label the reading records.
+    pub corpus: String,
+}
+
+/// Whether a corpus's lockfile carries a registry closure the driver
+/// cannot build (§3.1's honesty boundary: the driver vendors nothing).
+/// `Some(reason)` rules the corpus-tier row not-run; a generated corpus's
+/// path-only lock is `None` — runnable.
+#[must_use]
+pub fn corpus_external_closure(lock: &str) -> Option<&'static str> {
+    let registry = lock
+        .lines()
+        .any(|line| line.trim_start().starts_with("source = \"registry"));
+    registry.then_some("the workspace carries a registry closure the driver does not vendor")
+}
+
+/// Build the workspace's `smelt-driver` binary through the real cargo
+/// edge and return its path — the corpus probes' compile seam. `cargo` is
+/// a no-op when fresh.
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when the build fails or the binary does not
+/// land, with the diagnostic tail named.
+pub fn ensure_driver(workspace_root: &Path) -> Result<PathBuf, BoundsError> {
+    let bin = workspace_root.join("target/debug/smelt-driver");
+    if bin.is_file() {
+        return Ok(bin);
+    }
+    let output = Command::new("cargo")
+        .args(["build", "-p", "smelt-driver"])
+        .current_dir(workspace_root)
+        .output()
+        .map_err(|error| BoundsError::Io(format!("cargo build -p smelt-driver: {error}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail = stderr.lines().rev().take(3).collect::<Vec<_>>().join(" | ");
+        return Err(BoundsError::Io(format!(
+            "cargo build -p smelt-driver failed: {tail}"
+        )));
+    }
+    if bin.is_file() {
+        Ok(bin)
+    } else {
+        Err(BoundsError::Io(format!(
+            "{}: the driver binary did not land",
+            bin.display()
+        )))
+    }
+}
+
+/// The corpus-tier warm-edit probe: the §4.3 protocol over the real
+/// driver build of the materialized corpus. One cold build primes the
+/// stores (its wall is discarded), then `warmups + reps` cycles each
+/// append a fresh probe function to the leaf's body and rebuild — every
+/// cycle must rebuild exactly the leaf (INV-04 at unit granularity: "a
+/// behaviour edit changes exactly the reaching roots"), and only the
+/// measured cycles' walls enter the p50/p99. A cycle that rebuilds past
+/// the leaf is refused, never recorded — the planted control below proves
+/// the refusal has teeth.
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when a build fails or a cycle's rebuild
+/// granularity breaches INV-04, with the units named.
+pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError> {
+    let request = |root: &Path| BuildRequest {
+        root: root.to_path_buf(),
+        workers: opts.workers,
+        driver: opts.driver.clone(),
+        plugin: None,
+        flags: Vec::new(),
+        profile: Profile::Dev,
+    };
+    // The cold build primes the per-root stores; a fresh corpus rebuilds
+    // every unit — the premise every warm cycle stands on.
+    let cold = run_build(&request(&opts.root))
+        .map_err(|error| BoundsError::Io(format!("warm-edit cold build: {error}")))?;
+    if cold.already_built {
+        return Err(BoundsError::Io(
+            "warm-edit cold build: the corpus answered already-built".to_owned(),
+        ));
+    }
+    let rebuilt = cold.units.iter().filter(|unit| unit.rebuilt).count();
+    if rebuilt != cold.units.len() {
+        return Err(BoundsError::Io(format!(
+            "warm-edit cold build: {rebuilt} of {} units rebuilt",
+            cold.units.len()
+        )));
+    }
+    let mut walls_us = Vec::with_capacity(opts.reps);
+    let mut units_rebuilt = 0_usize;
+    let mut warmup_anomalies = 0_usize;
+    for cycle in 0..(opts.warmups + opts.reps) {
+        edit_member_body(&opts.root, &opts.leaf, cycle)?;
+        let started = Instant::now();
+        let report = run_build(&request(&opts.root))
+            .map_err(|error| BoundsError::Io(format!("warm-edit cycle {cycle}: {error}")))?;
+        let wall = started.elapsed();
+        let measured = cycle >= opts.warmups;
+        match assert_rebuilt_exactly(&report, &opts.leaf) {
+            Ok(rebuilt) => units_rebuilt = rebuilt,
+            // The §4.3 warmup rule: a warmup cycle's first-session noise
+            // (a spurious same-layer red) is counted and discarded, never
+            // measured. A measured cycle's breach is a refusal — the row
+            // never records a granularity violation as a number.
+            Err(error) if !measured => {
+                warmup_anomalies += 1;
+                let _ = error;
+            }
+            Err(error) => return Err(error),
+        }
+        if measured {
+            walls_us.push(u64::try_from(wall.as_micros()).unwrap_or(u64::MAX).max(1));
+        }
+    }
+    walls_us.sort_unstable();
+    let p50 = walls_us
+        .get(walls_us.len() / 2)
+        .copied()
+        .ok_or_else(|| BoundsError::Io("no warm-edit reps measured".to_owned()))?;
+    let p99 = walls_us.last().copied().unwrap_or(p50);
+    Ok(CorpusReading {
+        corpus: opts.corpus.clone(),
+        p50_us: p50,
+        p99_us: p99,
+        reps: opts.reps,
+        warmups_discarded: opts.warmups,
+        units_rebuilt,
+        units_total: cold.units.len(),
+        warmup_anomalies,
+        command: format!(
+            "xtask bounds --warm-edit --corpus {} --workers {}",
+            opts.corpus, opts.workers
+        ),
+    })
+}
+
+/// The corpus-tier cascade probe (§4.1's "50-crate cascade" row): one
+/// root body edit reaches the whole unit DAG, and the probe times the
+/// full-DAG rebuild through the real driver — the reaching shape §1.4
+/// names, measured per the §4.3 protocol. Unlike the warm-edit row, the
+/// cascade is reaching by definition, so the row is measurable whether or
+/// not the W09 fold transient is settled: a cycle that rebuilds fewer
+/// units than the DAG holds is a refusal, never a number.
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when a build fails or a cycle's rebuild
+/// set stops short of the DAG, with the units named.
+pub fn probe_cascade(opts: &CascadeOpts) -> Result<CorpusReading, BoundsError> {
+    let request = |root: &Path| BuildRequest {
+        root: root.to_path_buf(),
+        workers: opts.workers,
+        driver: opts.driver.clone(),
+        plugin: None,
+        flags: Vec::new(),
+        profile: Profile::Dev,
+    };
+    // The cold build primes the stores; a fresh corpus rebuilds every
+    // unit — the premise every cascade cycle stands on.
+    let cold = run_build(&request(&opts.root))
+        .map_err(|error| BoundsError::Io(format!("cascade cold build: {error}")))?;
+    if cold.already_built {
+        return Err(BoundsError::Io(
+            "cascade cold build: the corpus answered already-built".to_owned(),
+        ));
+    }
+    let units_total = cold.units.len();
+    let rebuilt = cold.units.iter().filter(|unit| unit.rebuilt).count();
+    if rebuilt != units_total {
+        return Err(BoundsError::Io(format!(
+            "cascade cold build: {rebuilt} of {units_total} units rebuilt"
+        )));
+    }
+    let mut walls_us = Vec::with_capacity(opts.reps);
+    let mut units_rebuilt = 0_usize;
+    let mut warmup_anomalies = 0_usize;
+    for cycle in 0..(opts.warmups + opts.reps) {
+        for member in &opts.touched {
+            edit_member_body(&opts.root, member, cycle)?;
+        }
+        let started = Instant::now();
+        let report = run_build(&request(&opts.root))
+            .map_err(|error| BoundsError::Io(format!("cascade cycle {cycle}: {error}")))?;
+        let wall = started.elapsed();
+        let measured = cycle >= opts.warmups;
+        match assert_rebuilt_everything(&report) {
+            Ok(cascade) => units_rebuilt = cascade,
+            // The §4.3 warmup rule again: a warmup cycle's shortfall is
+            // counted and discarded; a measured cycle's shortfall is a
+            // refusal — the row never records a partial cascade.
+            Err(error) if !measured => {
+                warmup_anomalies += 1;
+                let _ = error;
+            }
+            Err(error) => return Err(error),
+        }
+        if measured {
+            walls_us.push(u64::try_from(wall.as_micros()).unwrap_or(u64::MAX).max(1));
+        }
+    }
+    walls_us.sort_unstable();
+    let p50 = walls_us
+        .get(walls_us.len() / 2)
+        .copied()
+        .ok_or_else(|| BoundsError::Io("no cascade reps measured".to_owned()))?;
+    let p99 = walls_us.last().copied().unwrap_or(p50);
+    Ok(CorpusReading {
+        corpus: opts.corpus.clone(),
+        p50_us: p50,
+        p99_us: p99,
+        reps: opts.reps,
+        warmups_discarded: opts.warmups,
+        units_rebuilt,
+        units_total,
+        warmup_anomalies,
+        command: format!(
+            "xtask bounds --cascade --corpus {} --workers {}",
+            opts.corpus, opts.workers
+        ),
+    })
+}
+
+/// The cascade's own assertion: every unit in the report rebuilt. A cycle
+/// that stops short names the stragglers — the planted control below
+/// proves the refusal has teeth.
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when any unit answered reused.
+pub fn assert_rebuilt_everything(report: &BuildReport) -> Result<usize, BoundsError> {
+    if report.already_built {
+        return Err(BoundsError::Io(
+            "the cascade answered already-built".to_owned(),
+        ));
+    }
+    let idle: Vec<&str> = report
+        .units
+        .iter()
+        .filter(|unit| !unit.rebuilt)
+        .map(|unit| unit.name.as_str())
+        .collect();
+    if !idle.is_empty() {
+        return Err(BoundsError::Io(format!(
+            "the cascade stopped short of the DAG: {idle:?} did not rebuild"
+        )));
+    }
+    Ok(report.units.len())
+}
+
+/// One warm cycle's source edit: append a fresh probe function to the
+/// member's body — deterministic content per cycle, so every cycle's
+/// source key differs and the rebuild is a behaviour edit at unit
+/// granularity.
+fn edit_member_body(root: &Path, member: &str, cycle: usize) -> Result<(), BoundsError> {
+    let source = root.join(member).join("src/lib.rs");
+    let mut text = fs::read_to_string(&source)
+        .map_err(|error| BoundsError::Io(format!("{}: {error}", source.display())))?;
+    let _ = writeln!(
+        text,
+        "pub fn smelt_probe_c{cycle:04}() -> u64 {{ {cycle} }}"
+    );
+    fs::write(&source, text)
+        .map_err(|error| BoundsError::Io(format!("{}: {error}", source.display())))?;
+    Ok(())
+}
+
+/// INV-04's unit-granularity assertion: the report rebuilt exactly one
+/// unit, the named one. Anything wider — the planted root edit below — is
+/// refused with the units named, never recorded as a warm reading.
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when the rebuild set differs from the one
+/// expected unit.
+pub fn assert_rebuilt_exactly(report: &BuildReport, expected: &str) -> Result<usize, BoundsError> {
+    if report.already_built {
+        return Err(BoundsError::Io(format!(
+            "the edited unit {expected} answered already-built"
+        )));
+    }
+    let rebuilt: Vec<&str> = report
+        .units
+        .iter()
+        .filter(|unit| unit.rebuilt)
+        .map(|unit| unit.name.as_str())
+        .collect();
+    if rebuilt.as_slice() != [expected] {
+        return Err(BoundsError::Io(format!(
+            "the edit rebuilt past its unit: {rebuilt:?} (expected exactly [{expected}])"
+        )));
+    }
+    Ok(rebuilt.len())
+}
+
+/// The corpus status a materialized CORPUS-RG records into the report:
+/// the receipt's pin commit and tree key, plus the honest warm-edit
+/// ruling — `not-run` with the registry-closure reason when the tree's
+/// workspace carries external dependencies the driver does not vendor
+/// (§3.1's boundary), which ripgrep's real workspace does.
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when the receipt or the lockfile cannot be
+/// read, with the path named.
+pub fn rg_status(materialized: &Path) -> Result<CorpusStatus, BoundsError> {
+    let receipt = materialized.join(crate::corpus::RECEIPT_NAME);
+    let text = fs::read_to_string(&receipt)
+        .map_err(|error| BoundsError::Io(format!("{}: {error}", receipt.display())))?;
+    let commit = crate::corpus::receipt_commit(&text)
+        .unwrap_or_default()
+        .to_owned();
+    let tree_key = crate::corpus::receipt_tree_key(&text)
+        .unwrap_or_default()
+        .to_owned();
+    let lock_path = materialized.join("Cargo.lock");
+    let reason = if lock_path.is_file() {
+        let lock = fs::read_to_string(&lock_path)
+            .map_err(|error| BoundsError::Io(format!("{}: {error}", lock_path.display())))?;
+        corpus_external_closure(&lock)
+            .unwrap_or("the workspace carries no registry closure; probe it with --warm-edit")
+    } else {
+        "the materialized tree carries no lockfile"
+    };
+    Ok(CorpusStatus {
+        name: RG_CORPUS_NAME.to_owned(),
+        commit,
+        tree_key,
+        warm_edit: "not-run",
+        reason,
+    })
+}
 
 /// The JSON string escaping the report needs: quotes, backslashes, and
 /// control bytes never break the record.
