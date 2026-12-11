@@ -206,10 +206,10 @@ pub use release::{
     ingots_of, planted_incremental_page_skip,
 };
 pub use remote::{
-    EXPIRY_NONE, Hit, MachineScan, Recompute, RemoteOp, RemoteReport, RemoteViolation, ServerId,
-    ShardBuilder, SigningKey, Statement, VerifiedStatement, VerifyKey, drive_remote,
-    open_statement, open_statement_at, planted_remote_recompute, planted_remote_signature,
-    remote_forge_schedule, remote_schedule,
+    EXPIRY_NONE, Hit, MachineScan, RangeRead, Recompute, RemoteOp, RemoteReport, RemoteServer,
+    RemoteShard, RemoteViolation, ServerId, ShardBuilder, SigningKey, Statement, VerifiedStatement,
+    VerifyKey, drive_remote, open_statement, open_statement_at, planted_remote_recompute,
+    planted_remote_signature, remote_forge_schedule, remote_schedule,
 };
 pub use rerun::{
     RerunOp, RerunReport, RerunViolation, drive_rerun, join_out_dir, planted_stale_reuse,
