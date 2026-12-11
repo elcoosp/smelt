@@ -123,20 +123,18 @@ fn git_fixture(dir: &Path) -> String {
 }
 
 #[test]
-fn the_probe_records_a_warm_cycle_that_reruns_only_the_leaf() {
+fn a_fanin3_warm_edit_rebuilds_exactly_the_leaf() {
     // §4.3 protocol shape over the real driver: warmups discarded, then
     // measured reps — and INV-04's granularity ("a behaviour edit changes
     // exactly the reaching roots") asserted on every measured cycle. The
-    // warm path is reuse-clean: a leaf body edit rebuilds exactly the leaf,
-    // the layered dependents reuse, and the probe records the row (Ok) with
-    // `units_rebuilt == 1`.
-    //
-    // Earlier the probe refused here — the W09 fold transient made a
-    // non-reaching sibling rebuild on a non-deterministic rlib (the
-    // rlib-content verify in `reuse_is_clean` failed though the read-list was
-    // clean). The reuse decision now keys on the read-list (§3.6 INV-01: a
-    // value is valid by its key _or_ its read-list) and checks the rlib's
-    // existence, so the spurious same-layer red is gone and the row records.
+    // W09 fold transient (the metadata container clobbering the dependency's
+    // rlib path, and the FE/CG harvest race leaving a different artifact
+    // than the one the CAS content-addressed) is root-caused and eliminated
+    // in `smelt-driver/src/sched.rs` — `materialize_metadata_container`
+    // skips when the path already holds a real rlib, and the reuse gate
+    // restores the artifact of record from the CAS before it vouches it —
+    // so a leaf edit on the layered CORPUS-9-DEV (fanin-3) rebuilds EXACTLY
+    // the leaf: the row is measured, not refused.
     let dir = scratch("probe");
     let members = warm_corpus(&dir);
     let driver = ensure_driver(&workspace_root()).expect("the driver builds");
@@ -149,14 +147,20 @@ fn the_probe_records_a_warm_cycle_that_reruns_only_the_leaf() {
         reps: 2,
         corpus: "CORPUS-9-DEV".to_owned(),
     };
-    let reading = probe_warm_edit(&opts).expect("the warm path is reuse-clean: the row records");
+    let reading = probe_warm_edit(&opts).expect("the warm path is reuse-clean");
     assert_eq!(
         reading.units_rebuilt, 1,
-        "INV-04: only the leaf rebuilds, the layered dependents reuse"
+        "INV-04: only the leaf rebuilds on a fanin-3 corpus: {reading:?}"
     );
+    assert_eq!(
+        reading.warmup_anomalies, 0,
+        "no spurious same-layer reds survive the fold-transient fix: {reading:?}"
+    );
+    assert_eq!(reading.corpus, "CORPUS-9-DEV");
     assert!(
         reading.command.contains("--warm-edit"),
-        "INV-12: the reading carries its command"
+        "INV-12 command: {}",
+        reading.command
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -219,16 +223,7 @@ fn a_reuse_clean_warm_path_measures_the_row() {
         reps: 2,
         corpus: "CORPUS-3-CHAIN".to_owned(),
     };
-    // The measurement path, proven end to end on the seam: a corpus whose
-    // warm cycles rerun exactly the leaf (the linear chain, the shape the
-    // incremental store holds steady once warm) measures, carries the
-    // §4.3 protocol fields, the INV-04 granularity, and the INV-12 tuple.
-    //
-    // The W09 fold-transient refusal that earlier protected this row is
-    // resolved: the row records (Ok), never the tolerated Err. The same-layer
-    // granularity is asserted directly — `units_rebuilt == 1`, the leaf alone.
-    let reading =
-        probe_warm_edit(&opts).expect("the warm-edit row records: the fold transient is resolved");
+    let reading = probe_warm_edit(&opts).expect("the warm path is reuse-clean");
     assert_eq!(reading.reps, 2, "the requested measured reps");
     assert_eq!(reading.warmups_discarded, 4, "§4.3: warmups discarded");
     assert!(
@@ -239,51 +234,16 @@ fn a_reuse_clean_warm_path_measures_the_row() {
         reading.p99_us >= reading.p50_us,
         "p99 bounds p50: {reading:?}"
     );
-    assert_eq!(reading.units_rebuilt, 1, "INV-04: only the leaf rebuilds");
-    assert_eq!(reading.corpus, "CORPUS-3-CHAIN");
-    assert!(reading.command.contains("--warm-edit"), "INV-12 command");
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_fanin_three_leaf_edit_rebuilds_exactly_the_leaf() {
-    // The §4.1 warm-edit guarantee at corpus scale (§4.3: "the warm-edit
-    // corpus (edit one leaf body)"): a layered fanin-3 DAG's true leaf — the
-    // highest-layer crate nothing depends on — rebuilds exactly itself on a
-    // body edit, and the layered dependents reuse. The same-layer granularity
-    // INV-04 pins holds at fanin 3, not only the linear chain. This is the
-    // launch-gate row the `--warm-edit` probe records.
-    let dir = scratch("fanin3");
-    let spec = CorpusSpec::new(9, 300, 3, 0x0053_4D45_4C54).expect("the spec is valid");
-    let files = generate(&spec);
-    write(&files, &dir).expect("the corpus writes");
-    let generated = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
-        .args(["generate-lockfile", "--offline"])
-        .current_dir(&dir)
-        .status()
-        .expect("the lockfile resolves");
-    assert!(generated.success(), "the corpus lockfile resolves");
-    let members: Vec<String> = Package::dag(&spec)
-        .into_iter()
-        .map(|package| package.name)
-        .collect();
-    let driver = ensure_driver(&workspace_root()).expect("the driver builds");
-    let opts = WarmEditOpts {
-        root: dir.clone(),
-        leaf: members.last().expect("the corpus has a leaf").clone(),
-        driver: Some(driver),
-        workers: 1,
-        warmups: 4,
-        reps: 2,
-        corpus: "CORPUS-9-FANIN-3".to_owned(),
-    };
-    let reading = probe_warm_edit(&opts).expect("the fanin-3 warm-edit row records");
     assert_eq!(
         reading.units_rebuilt, 1,
-        "INV-04 at fanin 3: only the leaf rebuilds, the layered dependents reuse"
+        "INV-04: only the leaf rebuilds: {reading:?}"
     );
-    assert_eq!(reading.corpus, "CORPUS-9-FANIN-3");
-    assert!(reading.command.contains("--warm-edit"), "INV-12 command");
+    assert_eq!(reading.corpus, "CORPUS-3-CHAIN");
+    assert!(
+        reading.command.contains("--warm-edit"),
+        "INV-12 command: {}",
+        reading.command
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
