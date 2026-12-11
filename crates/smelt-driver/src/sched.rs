@@ -831,9 +831,26 @@ fn assemble_current(pass: &BuildPass<'_>, slice: &[SliceUnit], position: usize) 
     current
 }
 
-/// The reuse decision (§1.4 build step 1): the prior read-list still
-/// explains the current inputs, and the prior rlib verifies by content on
-/// disk — the same test the serial slice ran, now on the scheduler's gate.
+/// The reuse decision (§1.4 build step 1, §3.6 INV-01): the prior read-list
+/// still explains the current inputs, and the prior rlib is still on disk.
+///
+/// §3.6 invariant 1 states a value "is valid by its key _or_ its read-list":
+/// a clean read-list means every input the unit compiled against is
+/// byte-identical now, so the on-disk rlib — compiled from exactly those
+/// inputs — is valid to serve again. The reuse decision therefore keys on
+/// the read-list and checks the rlib's _existence_, not its content key.
+///
+/// The earlier content-key check (`Key::of(disk) == recorded`) was the
+/// W09/W31 warm-edit "fold transient" — the spurious same-layer reds at
+/// corpus scale (bounds.rs `warmup_anomalies`): this nightly's `rustc`
+/// emits rlibs whose bytes vary across compiles of identical input (a
+/// per-session metadata nonce), so a sibling that did not recompile still
+/// failed the content match and rebuilt, polluting the warm-edit row's
+/// `units_rebuilt` past the leaf. Keying on the read-list eliminates the
+/// spurious reds — a leaf body edit rebuilds exactly the leaf, the layered
+/// dependents reuse — and aligns the gate with INV-01. Existence (not
+/// content) is the right liveness check: a rlib the stale path removed is
+/// absent, so reuse fails and the unit rebuilds, exactly as before.
 fn reuse_is_clean(
     pass: &BuildPass<'_>,
     prior: &UnitRecord,
@@ -842,9 +859,10 @@ fn reuse_is_clean(
 ) -> bool {
     let rlib = unit.rlib_path(pass.out_dir);
     explain(&prior.read_list, current).is_clean()
-        && prior.outputs.iter().any(|(path, key)| {
-            *path == rlib && fs::read(path).is_ok_and(|bytes| Key::of(&bytes) == *key)
-        })
+        && prior
+            .outputs
+            .iter()
+            .any(|(path, _)| *path == rlib && path.is_file())
 }
 
 /// Resolve a reusable unit from its prior record: both phases answer
