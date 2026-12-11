@@ -594,6 +594,7 @@ name = "xtask"
 version = "1.0.0"
 dependencies = [
  "smelt-cas",
+ "smelt-driver",
 ]
 
 [[package]]
