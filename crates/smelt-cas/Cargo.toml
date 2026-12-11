@@ -72,6 +72,10 @@ name = "remote"
 harness = false
 
 [[bench]]
+name = "remote_net"
+harness = false
+
+[[bench]]
 name = "jobserver"
 harness = false
 
