@@ -157,6 +157,7 @@ fn build_bench(schema: &Schema) {
         trace: SchedTrace::default(),
         already_built: false,
         units,
+        build_scripts: Vec::new(),
     };
 
     let start = Instant::now();
