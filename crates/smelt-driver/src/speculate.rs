@@ -162,6 +162,10 @@ pub fn speculate_unit(
             .collect(),
         outputs: vec![rlib, rmeta],
         plugin: plugin_beside(&driver).map(|path| path.display().to_string()),
+        // Speculation is the §1.4 watch path's idle FE attempt; slice 1 does
+        // not speculate build scripts, so the speculated unit carries no
+        // per-job env (§3.2 W32).
+        env: std::collections::BTreeMap::new(),
     };
 
     // One idle slot (§1.4 2b: "on an idle worker, OFF the command's
