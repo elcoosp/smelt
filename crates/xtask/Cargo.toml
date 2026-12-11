@@ -9,6 +9,7 @@ description = "SMELT-CORE's workspace task runner (§4.3): the deterministic cor
 
 [dependencies]
 smelt-cas = { path = "../smelt-cas" }
+smelt-driver = { path = "../smelt-driver" }
 
 [lib]
 name = "xtask"
@@ -24,6 +25,14 @@ harness = false
 
 [[bench]]
 name = "gate"
+harness = false
+
+[[bench]]
+name = "warm_edit"
+harness = false
+
+[[bench]]
+name = "cascade"
 harness = false
 
 [lints]
