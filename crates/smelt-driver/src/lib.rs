@@ -19,6 +19,11 @@
 //!   directory (§2.3.1, §2.3.5).
 //! * [`pool`] — the coordinator engine: ingest by content, explain-driven
 //!   no-op path, schedule, harvest, commit (§1.4, §2.3.2).
+//! * [`build_script`] — the §3.2 build-script execution half: the real
+//!   spawned-process edge the plan defers to the driver, wrapping
+//!   `smelt_cas::drive_rerun` with a compiled host binary, a sandboxed
+//!   spawn, `cargo:` directive parsing, CAS-cached `OUT_DIR`, and the
+//!   reader-key join (W32).
 //! * [`speculate`] — the idle-worker front-end session the §1.4 `smelt
 //!   watch` lifecycle speculates the edited item on (§1.4 2b, W30): one
 //!   real worker process, one stock FE attempt, the session's read-list
@@ -35,6 +40,7 @@
 //! [`metadata`]: crate::metadata
 //! [`worker`]: crate::worker
 //! [`pool`]: crate::pool
+//! [`build_script`]: crate::build_script
 //! [`speculate`]: crate::speculate
 
 #![feature(rustc_private)]
@@ -56,6 +62,7 @@ pub mod speculate;
 pub mod vfs;
 pub mod worker;
 
+pub use build_script::{BuildScriptOutcome, BuildScriptPlan, BuildScriptPrior};
 pub use pool::{
     BuildReport, BuildRequest, BuildScriptLine, Certificate, DriverError, GenerationRecord, Pool,
     UnitOutcome, UnitRecord, UnitWhy, WhySummary, generation_certificate,
