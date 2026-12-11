@@ -7,6 +7,18 @@
 //! sans-IO decision layer (the real `cargo test` edges the registry pins
 //! are what the gate command itself runs; see `src/gate.rs`).
 
+// The load-bearing `extern crate` block every target that links
+// `smelt-driver` needs: the driver drives the pinned nightly's
+// `rustc_private` libraries, and the linkage must reach every final
+// binary the crate graph produces.
+#![feature(rustc_private)]
+extern crate rustc_data_structures;
+extern crate rustc_driver as rustc_driver_impl;
+extern crate rustc_interface;
+extern crate rustc_metadata;
+extern crate rustc_span;
+extern crate rustc_target;
+
 use xtask::gate::{
     GateUnitWhy, STAGES, WhyVerdict, audit_stages, planted_missing_stage,
     planted_unexplained_rerun, render_stages, render_verdict, why_explains_every_rerun,
