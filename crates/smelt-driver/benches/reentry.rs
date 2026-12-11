@@ -87,6 +87,7 @@ fn main() {
         sources: BTreeMap::from([(source_path, source_key)]),
         outputs: vec![rlib.clone(), rmeta.clone()],
         plugin: None,
+        env: BTreeMap::new(),
     };
     let env = WorkerEnv {
         arena: arena_path,
