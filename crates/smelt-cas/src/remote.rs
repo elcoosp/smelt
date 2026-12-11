@@ -46,7 +46,10 @@
 //! deterministically (RFC 8032) keeps INV-03: the same entries and header
 //! fields encode to the same wire bytes twice.
 
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
+use std::time::Duration;
 
 use bytemuck::pod_read_unaligned;
 use ed25519_dalek::{Signer, Verifier};
@@ -81,6 +84,12 @@ const ENTRY_LEN: usize = 48;
 
 /// Bytes in one signature: the ed25519 form (D-06).
 const SIGNATURE_LEN: usize = 64;
+
+/// The shard header length: magic (4) + version (4) + count (4) + reserved
+/// (4) = 16 bytes. The server serves it once at connect; the client caches it
+/// so each payload lookup is one range read over the wire (§2.2.5 "one ~64 KiB
+/// read per lookup").
+const HEADER_LEN: usize = 16;
 
 /// Bytes in the publisher identity the statement carries.
 const SERVER_ID_LEN: usize = 16;
@@ -715,6 +724,35 @@ impl Recompute {
     }
 }
 
+/// The shard byte source: an in-memory slice or a network range reader.
+///
+/// §2.2.5: "index served by range (one ~64 KiB read per lookup in a 1M-key
+/// shard)." A fetch asks the source for exactly the payload range it needs —
+/// the 16-byte header once, then one range per lookup — never a shard scan.
+/// The in-memory impl backs the sans-IO core and [`VerifiedStatement::fetch`];
+/// the network impl ([`RemoteShard`]) is the REAL noun the §0 protocol assigns
+/// the remote CAS, carrying the range reads over a `TcpStream`.
+pub trait RangeRead {
+    /// Read `len` bytes starting at `offset` from the shard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] when the range lies outside the shard,
+    /// [`Error::Overflow`] when the offset or length do not fit the host
+    /// pointer width, and the transport's errors otherwise.
+    fn read_range(&self, offset: u64, len: u32) -> Result<Vec<u8>, Error>;
+}
+
+impl RangeRead for [u8] {
+    fn read_range(&self, offset: u64, len: u32) -> Result<Vec<u8>, Error> {
+        let offset = usize::try_from(offset).map_err(|_| Error::Overflow)?;
+        let len = usize::try_from(len).map_err(|_| Error::Overflow)?;
+        self.get(offset..offset + len)
+            .map(Vec::from)
+            .ok_or(Error::Truncated)
+    }
+}
+
 /// A statement whose signature verified. The plan's ordering is structural:
 /// there is no fetch that does not run through a verified statement.
 #[derive(Clone, Debug)]
@@ -794,29 +832,33 @@ impl VerifiedStatement {
         }
     }
 
-    /// Fetch `key` from `shard`: one range read for the payload, checks in
-    /// the plan's order — the served range must lie inside the signed
-    /// index range, then the record checksum over the wire bytes, then
-    /// (for a cold-tier record, marked by [`crate::COLD_BIT`] in the
-    /// entry's place) the decompression, then the sampled recompute over
-    /// the decompressed payload.
+    /// Fetch `key` from any shard byte source — an in-memory slice or a
+    /// network range reader — with the plan's trust checks running over the
+    /// served bytes. The header is read once (range `0..HEADER_LEN`), the key
+    /// looked up in the signed index, the served range checked against the
+    /// signed `index_range`, then one range read fetches the payload, the
+    /// record checksum is verified, the cold tier is decompressed, and a
+    /// sampled share is recomputed against the content key. This is the single
+    /// trust-check implementation: [`fetch`](Self::fetch) and the network
+    /// [`RemoteShard::fetch`] both run through it.
     ///
     /// # Errors
     ///
     /// Returns [`Error::BadMagic`] when the shard header is wrong,
     /// [`Error::Integrity`] when the shard's record count disagrees with the
-    /// statement, the record checksum fails, or the served range escapes
-    /// the signed index range, [`Error::Truncated`] when the payload range
-    /// is short, [`Error::Cold`] when a cold frame does not decompress, and
-    /// [`Error::Recompute`] when a sampled hit's payload does not hash to
-    /// its key.
-    pub fn fetch(
+    /// statement, the record checksum fails, or the served range escapes the
+    /// signed index range, [`Error::Truncated`] when the payload range is
+    /// short, [`Error::Cold`] when a cold frame does not decompress, and
+    /// [`Error::Recompute`] when a sampled hit's payload does not hash to its
+    /// key.
+    pub fn fetch_over<R: RangeRead + ?Sized>(
         &self,
-        shard: &[u8],
+        reader: &R,
         key: &Key,
         recompute: &Recompute,
     ) -> Result<Option<Hit>, Error> {
-        let header = shard.get(..16).ok_or(Error::Truncated)?;
+        let header =
+            reader.read_range(0, u32::try_from(HEADER_LEN).map_err(|_| Error::Overflow)?)?;
         if &header[..4] != SHARD_MAGIC {
             return Err(Error::BadMagic);
         }
@@ -836,8 +878,6 @@ impl VerifiedStatement {
         let entry = &self.statement.entries[index];
         let (offset, tag) = unpack_place(entry.place);
         let offset_u64 = offset;
-        let offset = usize::try_from(offset).map_err(|_| Error::Overflow)?;
-        let len = usize::try_from(entry.len).map_err(|_| Error::Overflow)?;
         // The signed index range bounds every served range: the client
         // never reads past the span the publisher signed (D-06).
         let (base, span) = self.statement.index_range();
@@ -845,18 +885,18 @@ impl VerifiedStatement {
         if offset_u64 < base || end > u128::from(base) + u128::from(span) {
             return Err(Error::Integrity);
         }
-        // The plan's range read: one bounded slice, never a shard scan.
-        let payload = shard.get(offset..offset + len).ok_or(Error::Truncated)?;
+        // The plan's range read: one bounded read, never a shard scan.
+        let payload = reader.read_range(offset_u64, entry.len)?;
         let record_key = Key::from_bytes(entry.key);
-        if entry_crc(&record_key, tag, payload) != entry.crc {
+        if entry_crc(&record_key, tag, &payload) != entry.crc {
             return Err(Error::Integrity);
         }
         // The cold tier's compressed frame is not what the key names: the
         // trust checks run over the decompressed payload (§2.2.5).
         let bytes = if crate::format::place_is_cold(entry.place) {
-            crate::cold::cold_decompress(payload)?
+            crate::cold::cold_decompress(&payload)?
         } else {
-            payload.to_vec()
+            payload
         };
         let content_addressed = Tag::unpack(tag).is_some_and(|(kind, _)| kind.content_addressed());
         let sampled = recompute.samples(key);
@@ -867,6 +907,22 @@ impl VerifiedStatement {
             bytes,
             recomputed: sampled && content_addressed,
         }))
+    }
+
+    /// Fetch `key` from an in-memory shard slice — a thin delegate over
+    /// [`fetch_over`](Self::fetch_over) so the slice path and the network path
+    /// share one trust-check implementation.
+    ///
+    /// # Errors
+    ///
+    /// See [`fetch_over`](Self::fetch_over).
+    pub fn fetch(
+        &self,
+        shard: &[u8],
+        key: &Key,
+        recompute: &Recompute,
+    ) -> Result<Option<Hit>, Error> {
+        self.fetch_over::<[u8]>(shard, key, recompute)
     }
 }
 
@@ -1143,6 +1199,264 @@ fn forge_entry_on_wire(wire: &mut [u8], at: usize, shard: &[u8]) {
     forged[40..44].copy_from_slice(&first_len.to_le_bytes());
     forged[44..48].copy_from_slice(&crc.to_le_bytes());
     wire[entry_at..entry_at + ENTRY_LEN].copy_from_slice(&forged);
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// The REAL remote-CAS noun: a server binding a `TcpListener` and a client
+// connecting over a `TcpStream`. The sans-IO trust core above is gate
+// evidence; this is the external interface §0 requires the remote CAS to
+// exercise — the signed statement served once and verified over the wire
+// before any payload byte is addressed, then each lookup one range read over
+// the socket (§2.2.5 "index served by range (one ~64 KiB read per lookup)").
+// ──────────────────────────────────────────────────────────────────────
+
+/// A range-read request on the wire: `[u64 LE offset][u32 LE len]` = 12 bytes.
+const RANGE_REQUEST_LEN: usize = 12;
+
+/// Range-read reply status: the served range was in bounds and its bytes
+/// follow.
+const RANGE_STATUS_OK: u8 = 0;
+
+/// Range-read reply status: the requested range lay outside the shard; no
+/// bytes follow.
+const RANGE_STATUS_BAD: u8 = 1;
+
+/// The client's read/write timeout: a stuck server must not hang a fetch.
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A bound remote-CAS server: a `TcpListener` serving one signed statement
+/// (sent once, at connect) and the payload shard by range read.
+///
+/// The publisher hands the server the outputs of [`ShardBuilder::finish`]: the
+/// signed [`Statement`] wire bytes and the payload `shard`. Each connection
+/// receives the statement, verifies it against the publisher's public key
+/// before it may address a payload, then drives its own range reads.
+#[derive(Debug)]
+pub struct RemoteServer {
+    listener: TcpListener,
+    statement: Vec<u8>,
+    shard: Vec<u8>,
+}
+
+impl RemoteServer {
+    /// Bind a server at `addr` that serves the signed `statement` and `shard`.
+    /// Bind to port `0` to let the OS assign an ephemeral port; read it back
+    /// with [`local_addr`](Self::local_addr).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when the bind fails.
+    pub fn bind(addr: &SocketAddr, statement: Vec<u8>, shard: Vec<u8>) -> Result<Self, Error> {
+        Ok(Self {
+            listener: TcpListener::bind(addr)?,
+            statement,
+            shard,
+        })
+    }
+
+    /// The address the server bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when the address cannot be read.
+    pub fn local_addr(&self) -> Result<SocketAddr, Error> {
+        Ok(self.listener.local_addr()?)
+    }
+
+    /// Accept one connection, send the signed statement and the 16-byte shard
+    /// header (both verified by the client before it addresses a payload),
+    /// then serve range-read requests until the client closes the connection.
+    /// Returns when the client disconnects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when accept or a framed write fails, and the
+    /// range-serve errors otherwise.
+    pub fn serve_one(&self) -> Result<(), Error> {
+        let (mut stream, _) = self.listener.accept()?;
+        // The statement, served once: [u32 LE len][bytes].
+        write_frame(&mut stream, &self.statement)?;
+        // The shard header, served once: the 16 bytes `fetch_over` re-reads
+        // per lookup over an in-memory slice, here cached by the client.
+        let header = self.shard.get(..HEADER_LEN).ok_or(Error::Truncated)?;
+        write_frame(&mut stream, header)?;
+        // Range-read loop: [u64 LE offset][u32 LE len] -> [u8 status][u32 LE n][bytes].
+        let mut request = [0_u8; RANGE_REQUEST_LEN];
+        loop {
+            match stream.read_exact(&mut request) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+            let mut off = [0_u8; 8];
+            off.copy_from_slice(&request[..8]);
+            let mut len = [0_u8; 4];
+            len.copy_from_slice(&request[8..]);
+            let offset = u64::from_le_bytes(off);
+            let len = u32::from_le_bytes(len);
+            serve_range(&mut stream, &self.shard, offset, len)?;
+        }
+    }
+}
+
+/// Write a length-framed chunk: `[u32 LE len][bytes]`.
+fn write_frame(stream: &mut impl Write, bytes: &[u8]) -> Result<(), Error> {
+    stream.write_all(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_le_bytes())?;
+    stream.write_all(bytes)?;
+    Ok(())
+}
+
+/// Serve one range-read reply: `[u8 status][u32 LE n][n bytes]`, or a bad-range
+/// status with no bytes when the range lies outside `shard`.
+fn serve_range(stream: &mut impl Write, shard: &[u8], offset: u64, len: u32) -> Result<(), Error> {
+    let start = usize::try_from(offset).map_err(|_| Error::Overflow)?;
+    let end = start
+        .checked_add(usize::try_from(len).map_err(|_| Error::Overflow)?)
+        .ok_or(Error::Overflow)?;
+    let Some(payload) = shard.get(start..end) else {
+        stream.write_all(&[RANGE_STATUS_BAD])?;
+        stream.write_all(&0_u32.to_le_bytes())?;
+        return Ok(());
+    };
+    stream.write_all(&[RANGE_STATUS_OK])?;
+    stream.write_all(
+        &u32::try_from(payload.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    )?;
+    stream.write_all(payload)?;
+    Ok(())
+}
+
+/// A remote-CAS client: a `TcpStream` whose statement was verified over the
+/// wire at [`connect`](Self::connect), serving payload ranges one read per
+/// lookup.
+///
+/// The client holds the [`VerifiedStatement`] it opened (the ed25519 signature
+/// and the D-06 `expiry_unix` window checked before any byte was fetched) and
+/// the cached 16-byte shard header, so each [`fetch`](Self::fetch) is a single
+/// payload range read over the socket — the §2.2.5 "one ~64 KiB read per
+/// lookup" property.
+#[derive(Debug)]
+pub struct RemoteShard {
+    stream: TcpStream,
+    statement: VerifiedStatement,
+    header: Vec<u8>,
+}
+
+impl RemoteShard {
+    /// Connect to a [`RemoteServer`] at `addr`, read the signed statement off
+    /// the wire, and verify it against `key` — with the D-06 `expiry_unix`
+    /// window checked at `now_unix` — BEFORE any payload byte is addressed.
+    /// The shard header is read and validated next; only then may a fetch run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when the connect or a framed read fails,
+    /// [`Error::Signature`] when the statement does not verify under `key`,
+    /// [`Error::Expired`] when the signed validity window has closed at
+    /// `now_unix`, [`Error::BadMagic`] when the shard header is wrong, and
+    /// [`Error::Integrity`] when the header's record count disagrees with the
+    /// statement.
+    pub fn connect(addr: &SocketAddr, key: &VerifyKey, now_unix: u64) -> Result<Self, Error> {
+        let mut stream = TcpStream::connect(addr)?;
+        // A stuck server must not hang a client: the reads time out.
+        stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT))?;
+        stream.set_write_timeout(Some(CLIENT_READ_TIMEOUT))?;
+        let statement_wire = read_frame(&mut stream)?;
+        // §2.2.5: "Signed statement verified before a byte is fetched." The
+        // statement is verified here, before the header frame is read and
+        // before any range read can run.
+        let statement = open_statement_at(&statement_wire, key, now_unix)?;
+        let header = read_frame(&mut stream)?;
+        if header.len() != HEADER_LEN {
+            return Err(Error::Truncated);
+        }
+        if &header[..4] != SHARD_MAGIC {
+            return Err(Error::BadMagic);
+        }
+        let mut version = [0_u8; 4];
+        version.copy_from_slice(&header[4..8]);
+        if u32::from_le_bytes(version) != WIRE_VERSION {
+            return Err(Error::BadMagic);
+        }
+        let mut count = [0_u8; 4];
+        count.copy_from_slice(&header[8..12]);
+        if usize::try_from(u32::from_le_bytes(count)).map_err(|_| Error::Overflow)?
+            != statement.len()
+        {
+            return Err(Error::Integrity);
+        }
+        Ok(Self {
+            stream,
+            statement,
+            header,
+        })
+    }
+
+    /// The statement the client opened over the wire — verified before any
+    /// payload byte was addressed.
+    #[must_use]
+    pub fn statement(&self) -> &VerifiedStatement {
+        &self.statement
+    }
+
+    /// Fetch `key` over the wire: one range read for the payload, then the
+    /// trust checks run over the served bytes (the signed range, the record
+    /// checksum, the cold-tier decompression, the sampled recompute). A thin
+    /// delegate over [`VerifiedStatement::fetch_over`].
+    ///
+    /// # Errors
+    ///
+    /// See [`VerifiedStatement::fetch_over`]; additionally [`Error::Io`] when
+    /// the range-read request or reply fails on the wire, and
+    /// [`Error::Truncated`] when the server reports the range out of bounds.
+    pub fn fetch(&self, key: &Key, recompute: &Recompute) -> Result<Option<Hit>, Error> {
+        self.statement.fetch_over(self, key, recompute)
+    }
+}
+
+impl RangeRead for RemoteShard {
+    fn read_range(&self, offset: u64, len: u32) -> Result<Vec<u8>, Error> {
+        // The 16-byte shard header was read and verified at connect; serving
+        // it from the cache keeps each payload lookup to one range read over
+        // the socket (§2.2.5 "one ~64 KiB read per lookup").
+        let len_us = usize::try_from(len).map_err(|_| Error::Overflow)?;
+        if offset == 0 && len_us == HEADER_LEN {
+            return Ok(self.header.clone());
+        }
+        let mut request = [0_u8; RANGE_REQUEST_LEN];
+        request[..8].copy_from_slice(&offset.to_le_bytes());
+        request[8..].copy_from_slice(&len.to_le_bytes());
+        // The read and the write both run over shared references to the
+        // stream: `TcpStream` implements `Read` and `Write` for `&TcpStream`,
+        // so a `&self` reader can drive a request/reply protocol.
+        let mut writer = &self.stream;
+        writer.write_all(&request)?;
+        let mut status = [0_u8; 1];
+        let mut n_bytes = [0_u8; 4];
+        let mut reader = &self.stream;
+        reader.read_exact(&mut status)?;
+        reader.read_exact(&mut n_bytes)?;
+        let n = usize::try_from(u32::from_le_bytes(n_bytes)).map_err(|_| Error::Overflow)?;
+        let mut payload = vec![0_u8; n];
+        reader.read_exact(&mut payload)?;
+        if status[0] == RANGE_STATUS_OK {
+            Ok(payload)
+        } else {
+            Err(Error::Truncated)
+        }
+    }
+}
+
+/// Read a length-framed chunk: `[u32 LE len][bytes]`.
+fn read_frame(stream: &mut impl Read) -> Result<Vec<u8>, Error> {
+    let mut len_bytes = [0_u8; 4];
+    stream.read_exact(&mut len_bytes)?;
+    let len = usize::try_from(u32::from_le_bytes(len_bytes)).map_err(|_| Error::Overflow)?;
+    let mut bytes = vec![0_u8; len];
+    stream.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
