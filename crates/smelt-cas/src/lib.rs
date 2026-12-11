@@ -128,7 +128,7 @@ pub use cold::{
     cold_decompress,
 };
 pub use content_key::{COMPILE_KEY_LABEL, CompileId, Panic, Producer, Target, Tier, compile_key};
-pub use crc::crc32c;
+pub use crc::{CrcPath, crc32c, crc32c_hardware_enabled, crc32c_parts};
 pub use du::{Usage, usage};
 pub use engine::Store;
 pub use error::Error;
