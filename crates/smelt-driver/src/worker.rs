@@ -96,6 +96,37 @@ fn apply_qos() {
 use crate::proto::{Job, Outcome, Report, Request, read_request, write_handshake, write_outcome};
 use crate::vfs::{RamVfs, materialize};
 
+/// Apply the per-job environment (§3.2 W32) the coordinator sent for this
+/// session: set every name in `job.env`, and remove every name a previous
+/// job applied that the current one does not, so one session's `OUT_DIR`
+/// never leaks into the next session's `env!`/`include!` resolution. The
+/// worker loop is single-threaded and the sole writer of these names, so
+/// the edition-2024 `set_var`/`remove_var` calls are confined to it.
+fn apply_job_env(job: &Job, applied: &mut Vec<String>) {
+    let current: std::collections::BTreeSet<&str> = job.env.keys().map(String::as_str).collect();
+    applied.retain(|name| {
+        if current.contains(name.as_str()) {
+            true
+        } else {
+            // SAFETY: the worker loop is the single thread and the sole
+            // writer of the job-applied env names; no concurrent reader.
+            unsafe {
+                std::env::remove_var(name);
+            }
+            false
+        }
+    });
+    for (name, value) in &job.env {
+        // SAFETY: as above — single-threaded, sole writer of these names.
+        unsafe {
+            std::env::set_var(name, value);
+        }
+        if !applied.iter().any(|existing| existing == name) {
+            applied.push(name.clone());
+        }
+    }
+}
+
 /// Where the worker finds the shared CAS mapping and its incremental
 /// store. The coordinator sets these per spawned process (§2.3.1's
 /// canonized wire contract: `WorkerEnv { cas_arena_path, incremental_dir }`).
@@ -167,6 +198,10 @@ pub fn run_worker(input: &mut impl BufRead, output: &mut impl Write, env: &Worke
     if write_handshake(output).is_err() {
         return 1;
     }
+    // §3.2 W32: the per-job environment (OUT_DIR, …) a reader crate's
+    // build script left for it. Applied per session and cleared before the
+    // next, so one job's OUT_DIR never leaks into another's compile.
+    let mut applied_env: Vec<String> = Vec::new();
     loop {
         // EOF or corrupt framing: the coordinator closed or restarted us.
         // Drain successfully.
@@ -175,29 +210,32 @@ pub fn run_worker(input: &mut impl BufRead, output: &mut impl Write, env: &Worke
         };
         match request {
             Request::Quit => return 0,
-            Request::Run(job) => match run_session(env, &job) {
-                Ok(outcome) => {
-                    write_outcome(output, &outcome).unwrap_or_else(|error| {
-                        eprintln!("smelt-driver worker: report write failed: {error}");
-                    });
-                    // The report's binary tail (encoded read-list bytes) has
-                    // no trailing newline: stdout's line buffering would
-                    // hold it forever. The framing requires the flush.
-                    let _ = output.flush();
-                    // A reported fallback ends this worker (§2.3.2: the
-                    // failed attempt recovers like any dead session); the
-                    // coordinator retires the slot and re-invokes.
-                    if matches!(outcome, Outcome::Fallback(_)) {
+            Request::Run(job) => {
+                apply_job_env(&job, &mut applied_env);
+                match run_session(env, &job) {
+                    Ok(outcome) => {
+                        write_outcome(output, &outcome).unwrap_or_else(|error| {
+                            eprintln!("smelt-driver worker: report write failed: {error}");
+                        });
+                        // The report's binary tail (encoded read-list bytes) has
+                        // no trailing newline: stdout's line buffering would
+                        // hold it forever. The framing requires the flush.
+                        let _ = output.flush();
+                        // A reported fallback ends this worker (§2.3.2: the
+                        // failed attempt recovers like any dead session); the
+                        // coordinator retires the slot and re-invokes.
+                        if matches!(outcome, Outcome::Fallback(_)) {
+                            return 1;
+                        }
+                    }
+                    Err(message) => {
+                        let _ = write_outcome(output, &Outcome::Err(message.clone()));
+                        let _ = output.flush();
+                        eprintln!("smelt-driver worker: session failed: {message}");
                         return 1;
                     }
                 }
-                Err(message) => {
-                    let _ = write_outcome(output, &Outcome::Err(message.clone()));
-                    let _ = output.flush();
-                    eprintln!("smelt-driver worker: session failed: {message}");
-                    return 1;
-                }
-            },
+            }
         }
     }
 }
