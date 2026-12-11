@@ -156,9 +156,12 @@ the head pointer, vouches the record against its current inputs
   a materialized corpus (`bounds --warm-edit`, `bounds --cascade`) and
   the CORPUS-RG materializer (`corpus rg` pins ripgrep through the real
   git edge; `bounds --rg-dir` records its status) — the warm-edit probe
-  refuses to record a row whose measured cycle reran past the edited
-  unit (INV-04), which is today's honest answer on the plan's fanin-3
-  shape while the W09 fold transient persists), the row-M2 gate
+  records the §4.1 row when a measured cycle rebuilds exactly the edited
+  unit (INV-04), and refuses (never recording a granularity breach as a
+  number) when one reran past it; the W09 fold transient that once made the
+  fanin-3 shape refuse is resolved (the reuse decision keys on the read-list,
+  §3.6 INV-01, so a non-recompiling sibling no longer rebuilds on a
+  non-deterministic rlib), the row-M2 gate
   harness (W15: `gate g2` audits the stage registry, then runs the three
   §5 W15 acceptance edges — cross-checkout identity, planted-item
   fallback, why-explains-every-rerun on CORPUS-50 edit fixtures), and
