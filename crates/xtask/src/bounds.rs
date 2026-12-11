@@ -945,11 +945,18 @@ pub struct CorpusReading {
     /// (rebuilt/total is the shape the report carries).
     pub units_total: usize,
     /// Warmup cycles whose rebuild set exceeded the edited unit — the
-    /// driver's first-cycle noise (the W09 shared incremental store shows
-    /// spurious same-layer reds at corpus scale), counted honestly per the
-    /// §4.3 warmup rule instead of silently discarded. Measured cycles
-    /// hard-assert the granularity; an anomaly there is a refusal, never a
-    /// number.
+    /// driver's first-cycle noise, counted honestly per the §4.3 warmup rule
+    /// instead of silently discarded. Measured cycles hard-assert the
+    /// granularity; an anomaly there is a refusal, never a number.
+    ///
+    /// The W09/W31 fold transient this once counted — the spurious same-layer
+    /// reds at corpus scale — is resolved: `reuse_is_clean` now keys on the
+    /// read-list (§3.6 INV-01: a value is valid by its key _or_ its read-list)
+    /// and checks the rlib's existence, not its content key, so a sibling that
+    /// did not recompile no longer rebuilds on a non-deterministic rlib. A
+    /// leaf body edit on a fanin-3 corpus rebuilds exactly the leaf
+    /// (`a_fanin_three_leaf_edit_rebuilds_exactly_the_leaf`); this field is
+    /// expected to read 0 on a steady runner.
     pub warmup_anomalies: usize,
     /// The exact command the reading belongs to (INV-12).
     pub command: String,
