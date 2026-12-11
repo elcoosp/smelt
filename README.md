@@ -26,7 +26,7 @@ stable seams on stable Rust.
 | §2.5.6 | Ingot record (code, relocs, rodata, unwind, stackmap) + release export + incremental `clonefile(prev)` + changed pages | `Ingot`, `IngotBuilder`, `Reloc`, `Release`, `Link`, `export_cold`, `ingots_of`, `incremental_export` |
 | §3.1–3.3 | Proc-macro sandbox, build-script rerun, native `cc` keying contracts | `drive_sandbox`, `drive_rerun`, `drive_native` |
 | §3.7 | DST oracles with planted-bug controls | `planted_*` across modules |
-| §4.2 | Launch-gate bounds harness | `drive_bounds`, `BoundsReport` |
+| §4.2 | Launch-gate bounds harness — since W31 the launch half: the real §2.1 no-op probe under the §4.3 protocol, the blaze-rule µs rows, the runner-class launch verdict, the W31 deliverable checklist | `drive_bounds`, `drive_launch_gate`, `BoundsReport`, `RunnerClass` |
 | §2.4.2, §1.4 step 2 | Behaviour identity from live MIR + code→tests postings + selection: per-body compile-key→`CodeId` bindings, the `#[test]` items' entered sets (the harness's inert `rustc_test_marker`), cross-crate callees resolved from the dependency's record | `CodeId`, `Postings`, `SelectionRecord`, `select`, `selection_key`, `crate_selection` |
 | §1.4 steps 3–4 | Fork-server test execution: resident server processes, one forked child per attempt (`fork`/`execv`/`waitpid`/`kill`), parallel pool width, deadline kills + retries, step-4 verdict records under `Tag::TestResult` | `smelt test`, `drive_exec`, `exec_schedule`, `ForkServerPool`, `AttemptRequest`, `AttemptReport`, `result_key` |
 | §1.4 steps 2a–3 | Speculate-on-save (W30): the watcher delivers the save, the cached path→crate table maps it, the edited crate's front-end session runs on a real idle worker (`smelt-driver worker`, the build's own FE attempt), the record commits under the core's `speculation_key` beside the head pointer an arriving build probes, and the arrival serves it warm — the scheduler's reuse gate vouches the record's evidence (outputs by content key, VFS source reads, dep metadata keys, session shape) and adopts the speculated `.rmeta` (`SchedRun.speculated`) instead of dispatching a worker — or computes its own front-end; a newer save cancels in-flight, its record never stages | `smelt watch`, `WatchSession`, `speculate_unit`, `SpeculationRecord`, `speculation_head_key`, `speculation_fresh`, `drive_speculate`, `speculation_key` |
@@ -143,7 +143,15 @@ the head pointer, vouches the record against its current inputs
   (`corpus gen --crates 50 --loc 10000 --fanin 3`, byte-for-byte
   reproducible, layered DAG, no proc-macros), the bounds harness
   skeleton (`bounds [--check]` runs the cas benches and records
-  `perf/bounds.json` with the INV-12 tuple per row), the row-M2 gate
+  `perf/bounds.json` with the INV-12 tuple per row; since W31 the same
+  report carries the launch half — it probes the real §2.1 no-op seam
+  under the §4.3 protocol (3 warmups discarded, 20 measured reps, p50
+  and p99), judges every §4.1 µs row by the blaze rule, rules the
+  §4.3 runner-class launch verdict (`drive_launch_gate`: a DEV-SANDBOX
+  run is recorded, `pending-ref-mac`, never green), and walks the W31
+  deliverable checklist over the real filesystem — the REF-MAC-gated
+  bound rows stay pending and the D-09 forge baseline stays not-run, so
+  a development-class checklist never claims complete), the row-M2 gate
   harness (W15: `gate g2` audits the stage registry, then runs the three
   §5 W15 acceptance edges — cross-checkout identity, planted-item
   fallback, why-explains-every-rerun on CORPUS-50 edit fixtures), and
@@ -213,7 +221,7 @@ cargo run -p smelt --example test_command_demo    # the W27 selection + fork-ser
 cargo run -p smelt --example watch_demo           # the W30 speculate-on-save cycle: cold start → save → settle → warm serve (record + reuse gate) → cancel
 
 cargo run -p xtask -- corpus gen --crates 50 --loc 10000 --fanin 3  # §4.3 CORPUS-50 (W02)
-cargo run -p xtask -- bounds --check          # run the cas benches, record perf/bounds.json (W02)
+cargo run -p xtask -- bounds --check          # run the cas benches, probe the no-op seam, rule the launch verdict, record perf/bounds.json (W02/W31)
 cargo run -p xtask --example corpus_demo      # the corpus generator demo
 cargo run -p xtask -- gate g2                 # the row-M2 gate harness: identity, fallback, why (W15)
 cargo run -p xtask -- gate g3                 # the row-M3 gate harness: run-build, hot-edit (W20)
