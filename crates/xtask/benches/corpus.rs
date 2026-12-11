@@ -9,6 +9,18 @@
 //! the key — so `cargo test --benches` is green only when the
 //! byte-for-byte gate and its plant both hold.
 
+// The load-bearing `extern crate` block every target that links
+// `smelt-driver` needs: the driver drives the pinned nightly's
+// `rustc_private` libraries, and the linkage must reach every final
+// binary the crate graph produces.
+#![feature(rustc_private)]
+extern crate rustc_data_structures;
+extern crate rustc_driver as rustc_driver_impl;
+extern crate rustc_interface;
+extern crate rustc_metadata;
+extern crate rustc_span;
+extern crate rustc_target;
+
 use std::hint::black_box;
 use std::time::Instant;
 
