@@ -39,6 +39,7 @@ use smelt_cas::{
     Tag, TargetKind, Unit, explain,
 };
 
+use crate::build_script::{self, BuildScriptOutcome};
 use crate::proto::{Job, Outcome, Request, read_handshake, read_outcome, write_request};
 
 /// Every way the driver's coordinator can fail.
@@ -580,27 +581,6 @@ fn read_string(bytes: &[u8], cursor: &mut usize) -> Result<String, DriverError> 
         .map_err(|_| DriverError::Io("a record string was not UTF-8".to_owned()))
 }
 
-/// One build script's answer in a [`BuildReport`] (§3.2): whether the script
-/// re-spawned this build, the `OUT_DIR` digest that joins its reader's key,
-/// the canonical joined reader key, and the violations the `drive_rerun`
-/// oracle raised (empty in the honest run; the INV-01 control asserts this).
-/// A cache hit (`reran == false`) reuses the prior `OUT_DIR` from the CAS
-/// without spawning the script.
-#[derive(Clone, Debug)]
-pub struct BuildScriptLine {
-    /// The package whose build script ran.
-    pub package: String,
-    /// Whether the script was re-spawned this build.
-    pub reran: bool,
-    /// The `OUT_DIR` digest — the value that joins the reader's key (§3.2).
-    pub out_dir_digest: Key,
-    /// The canonical joined reader key (`join_out_dir(unit.key, digest)`).
-    pub reader_key: Key,
-    /// The violations `smelt_cas::drive_rerun` raised this run (empty in the
-    /// honest run; a non-empty entry is a §3.6 invariant-1 breach).
-    pub violations: Vec<smelt_cas::RerunViolation>,
-}
-
 /// The build's answer: what ran, what reused, and the generation committed.
 #[derive(Clone, Debug)]
 pub struct BuildReport {
@@ -614,10 +594,12 @@ pub struct BuildReport {
     pub already_built: bool,
     /// One line per workspace lib unit, in schedule order.
     pub units: Vec<UnitOutcome>,
-    /// One line per build script that ran (§3.2, W32): the spawned-process
-    /// execution half, keyed through `smelt_cas::drive_rerun`. Empty when no
-    /// package carries a `build.rs`.
-    pub build_scripts: Vec<BuildScriptLine>,
+    /// The §3.2 build-script execution halves this build drove (W32): one
+    /// entry per package whose `build.rs` ran (or reused from the CAS). The
+    /// reader's key folds the `OUT_DIR` digest in; a reuse carries `ran =
+    /// false`. Not serialized in the §2.1 JSON contract — the build command
+    /// prints generation, units, and artifact paths.
+    pub build_scripts: Vec<BuildScriptOutcome>,
 }
 
 /// One unit's answer in a [`BuildReport`].
@@ -696,42 +678,75 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     // the workers never read a source from disk (§1.4 step 2, §2.3.3).
     let mut arena = open_arena(&arena_path)?;
     let mut unit_sources = ingest_sources(&mut arena, &request.root, &graph, &lib_units)?;
-
-    // §3.2 (W32): the build-script execution half. Each package whose root
-    // carries a `build.rs` is compiled to a host binary by real `rustc` and
-    // spawned as a real sandboxed process; `smelt_cas::drive_rerun` decides
-    // rerun-or-reuse from the declared inputs against the prior run, the
-    // `OUT_DIR` contents land in the arena under their content keys, and the
-    // `OUT_DIR` digest joins the reader's key through the `Source` group. The
-    // records store holds the per-package prior, so the runs reuse across
-    // builds without re-spawning the script.
-    let mut records = open_records(&records_path)?;
-    let build_dir = smelt_dir.join("build-scripts");
-    let build_script_runs = crate::build_script::run_build_scripts(
-        &mut arena,
-        &mut records,
-        &request.root,
-        &graph,
-        &lib_units,
-        &build_dir,
-    )?;
-    fold_build_scripts(&mut arena, &mut unit_sources, &graph, &build_script_runs)?;
+    // §3.2 W32: graph ingestion recognizes a package's `build.rs` — discover
+    // the build scripts the workspace carries and ingest each script into the
+    // shared arena alongside the lib sources, so the worker that compiles a
+    // script to a host binary serves it from the CAS, never the disk.
+    let build_script_plans =
+        build_script::discover(&request.root, graph.units(), &lib_units, &mut arena)?;
     arena.commit()?;
     arena.flush()?;
 
     // The decision layer is the cas read-list core: reconstruct what the
     // last generation recorded, then explain each unit against its current
     // inputs (§1.4 build step 1: "if cert==last_answer ... already built").
+    let mut records = open_records(&records_path)?;
     let cert_key = generation_certificate_key(&request.root);
     let certificate = load_certificate(&mut records, &cert_key)?;
     let prior = load_record(&mut records, certificate.map(|cert| cert.latest))?;
 
     let driver = request.driver.clone().unwrap_or_else(driver_binary);
+    let incremental = incremental_root(&request.root);
+
+    // §3.2 W32: the build-script execution pre-pass. For each plan, decide
+    // rerun-or-reuse through `smelt_cas::drive_rerun`, compile the `build.rs`
+    // to a host binary through a real worker, spawn it as a real sandboxed
+    // process, parse its `cargo:` directives, store the `OUT_DIR` contents
+    // in the CAS, and join the `OUT_DIR` digest into the reader's sources
+    // and env. A reuse (declarations unchanged) serves the cached `OUT_DIR`
+    // from the CAS without re-spawning the script.
+    let mut unit_env: BTreeMap<usize, BTreeMap<String, String>> = BTreeMap::new();
+    let mut build_script_outcomes: Vec<BuildScriptOutcome> = Vec::new();
+    for plan in build_script_plans.values() {
+        let reader_unit_key = graph.units()[plan.reader].key;
+        let prior_record = build_script::load_prior(&mut records, &plan.package)?;
+        let exec = build_script::BuildScriptExec {
+            root: &request.root,
+            arena_path: &arena_path,
+            driver: &driver,
+            smelt_dir: &smelt_dir,
+            incremental: &incremental,
+            worker_count: request.workers,
+        };
+        let run = build_script::execute(
+            plan,
+            prior_record.as_ref(),
+            &exec,
+            &mut arena,
+            reader_unit_key,
+        )?;
+        build_script::store_prior(&mut records, &plan.package, &run.prior)?;
+        // The reader's extra sources (the OUT_DIR files at their canonical
+        // VFS paths) and its per-job env (OUT_DIR) reach the lib compile
+        // through the build pass, so the reader's read-list keys on the
+        // OUT_DIR contents and `env!("OUT_DIR")`/`include!` resolve through
+        // the CAS arena.
+        unit_sources
+            .entry(plan.reader)
+            .or_default()
+            .extend(run.reader_sources);
+        unit_env.insert(plan.reader, run.reader_env);
+        build_script_outcomes.push(run.outcome);
+    }
+    arena.commit()?;
+    arena.flush()?;
+
     let pass = BuildPass {
         request,
         graph: &graph,
         lib_units: &lib_units,
         unit_sources: &unit_sources,
+        unit_env: &unit_env,
         out_dir: &out_dir,
         prior_by_unit: prior_by_unit_of(prior.as_ref()),
         plugin: request.plugin.clone().or_else(|| plugin_beside(&driver)),
@@ -744,53 +759,13 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         .iter()
         .filter_map(|index| answer.outcomes.get(index).cloned())
         .collect();
-    let build_scripts = build_script_runs
-        .iter()
-        .map(|(index, run)| {
-            let unit = &graph.units()[*index];
-            BuildScriptLine {
-                package: unit.package.clone(),
-                reran: run.reran,
-                out_dir_digest: run.out_dir_digest,
-                reader_key: run.reader_key,
-                violations: run.violations.clone(),
-            }
-        })
-        .collect();
     Ok(BuildReport {
         generation,
         trace: answer.trace,
         already_built: answer.already_built,
         units,
-        build_scripts,
+        build_scripts: build_script_outcomes,
     })
-}
-
-/// Fold the build-script runs into the reader units' source tables (§3.2):
-/// each reader gains the `OUT_DIR` files its VFS serves (under
-/// `<package>/OUT_DIR/<name>`, so a reader that `include!`s one compiles
-/// against the real bytes) and the `OUT_DIR`-digest join entry in the
-/// `Source` group — a content-addressed blob whose key is the BLAKE3 of the
-/// digest bytes, so a rebuilt `OUT_DIR` moves the reader's read-list and a
-/// byte-identical one does not. The join blob is inserted into the arena
-/// before the commit so the VFS can serve it if the reader opens it.
-fn fold_build_scripts(
-    arena: &mut MappedStore,
-    unit_sources: &mut BTreeMap<usize, Vec<(PathBuf, Key)>>,
-    graph: &Graph,
-    runs: &BTreeMap<usize, crate::build_script::BuildScriptRun>,
-) -> Result<(), DriverError> {
-    for (index, run) in runs {
-        let unit = &graph.units()[*index];
-        let sources = unit_sources.entry(*index).or_default();
-        sources.extend(run.generated.iter().cloned());
-        let (path, key, bytes) = crate::build_script::out_dir_join(unit, run.out_dir_digest);
-        if !arena.contains(&key)? {
-            arena.insert(key, Tag::Blob.pack(false), &bytes)?;
-        }
-        sources.push((path, key));
-    }
-    Ok(())
 }
 
 /// The context one build pass drives units over: the request, the scheduled
@@ -801,6 +776,11 @@ pub(crate) struct BuildPass<'a> {
     pub graph: &'a Graph,
     pub lib_units: &'a [usize],
     pub unit_sources: &'a BTreeMap<usize, Vec<(PathBuf, Key)>>,
+    /// The §3.2 per-unit env (W32): a reader crate whose `build.rs` wrote
+    /// `$OUT_DIR/gen.rs` compiles with `OUT_DIR` set to the canonical VFS
+    /// path the generated file is served from. Empty for units without a
+    /// build script.
+    pub unit_env: &'a BTreeMap<usize, BTreeMap<String, String>>,
     pub out_dir: &'a Path,
     pub prior_by_unit: BTreeMap<Key, &'a UnitRecord>,
     /// The `-Zcodegen-backend` dylib each stale unit attempts (§2.4.1);
