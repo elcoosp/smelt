@@ -1,0 +1,1 @@
+the declared input — its content moves the OUT_DIR digest via stamp.txt
