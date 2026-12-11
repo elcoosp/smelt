@@ -1,0 +1,3 @@
+[workspace]
+members = ["genreader"]
+resolver = "2"
