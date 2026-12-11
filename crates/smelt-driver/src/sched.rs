@@ -758,6 +758,17 @@ fn advance_unit(
                 return Ok(false);
             }
             if let Some(prior) = prior {
+                // The W09 fold-transient root cause (the "spurious
+                // same-layer reds" the §4.1 warm-edit row refused to
+                // record): the FE/CG harvest race and the mid-flight
+                // metadata container can leave a different artifact at the
+                // rlib path than the one harvest content-addressed into the
+                // CAS, so a content check against the path would fail
+                // spuriously and rebuild a unit whose inputs never moved.
+                // Restore the real rlib from the CAS (it is content-
+                // addressed there at harvest) before the reuse gate vouches
+                // it, so the path always carries the artifact of record.
+                restore_rlib_from_cas(records, prior, &slice[position], pass.out_dir)?;
                 let current = assemble_current(pass, slice, position);
                 if reuse_is_clean(pass, prior, &slice[position], &current) {
                     resolve_reuse(pass, slice, position, prior, current, &state.base);
@@ -831,26 +842,46 @@ fn assemble_current(pass: &BuildPass<'_>, slice: &[SliceUnit], position: usize) 
     current
 }
 
-/// The reuse decision (§1.4 build step 1, §3.6 INV-01): the prior read-list
-/// still explains the current inputs, and the prior rlib is still on disk.
-///
-/// §3.6 invariant 1 states a value "is valid by its key _or_ its read-list":
-/// a clean read-list means every input the unit compiled against is
-/// byte-identical now, so the on-disk rlib — compiled from exactly those
-/// inputs — is valid to serve again. The reuse decision therefore keys on
-/// the read-list and checks the rlib's _existence_, not its content key.
-///
-/// The earlier content-key check (`Key::of(disk) == recorded`) was the
-/// W09/W31 warm-edit "fold transient" — the spurious same-layer reds at
-/// corpus scale (bounds.rs `warmup_anomalies`): this nightly's `rustc`
-/// emits rlibs whose bytes vary across compiles of identical input (a
-/// per-session metadata nonce), so a sibling that did not recompile still
-/// failed the content match and rebuilt, polluting the warm-edit row's
-/// `units_rebuilt` past the leaf. Keying on the read-list eliminates the
-/// spurious reds — a leaf body edit rebuilds exactly the leaf, the layered
-/// dependents reuse — and aligns the gate with INV-01. Existence (not
-/// content) is the right liveness check: a rlib the stale path removed is
-/// absent, so reuse fails and the unit rebuilds, exactly as before.
+/// Restore the unit's real rlib from the CAS before the reuse gate vouches
+/// it (§1.4 build step 1, the W09 fold-transient fix). The FE/CG harvest
+/// race and the mid-flight metadata container can leave a *different*
+/// artifact at the rlib path than the one harvest content-addressed into
+/// the CAS — a dependent's FE may have materialized the container there, or
+/// the FE's `--emit=link,metadata` rlib may sit where the CG's `--emit=link`
+/// rlib was expected — so a content check against a *present but drifted*
+/// path would fail spuriously and rebuild a unit whose inputs never moved
+/// (the "spurious same-layer reds" the §4.1 warm-edit row refused to
+/// record). The CAS holds the artifact of record under the prior rlib key;
+/// restoring it to a *present but drifted* path makes the reuse gate's
+/// content check deterministic. An *absent* rlib is the honest staleness
+/// signal (a deleted output, a generation gap) and is left to force the
+/// rebuild the staleness owes — the restore never masks a missing artifact.
+fn restore_rlib_from_cas(
+    records: &FileStore,
+    prior: &UnitRecord,
+    unit: &SliceUnit,
+    out_dir: &Path,
+) -> Result<(), DriverError> {
+    let rlib = unit.rlib_path(out_dir);
+    let Some(prior_key) = prior
+        .outputs
+        .iter()
+        .find(|(path, _)| path.as_path() == rlib)
+        .map(|(_, key)| *key)
+    else {
+        return Ok(());
+    };
+    let needs_restore =
+        rlib.is_file() && fs::read(&rlib).is_ok_and(|bytes| Key::of(&bytes) != prior_key);
+    if needs_restore && let Some((_, bytes)) = records.get(&prior_key).map_err(DriverError::from)? {
+        fs::write(&rlib, &bytes).map_err(|error| io_error("the rlib restore failed", &error))?;
+    }
+    Ok(())
+}
+
+/// The reuse decision (§1.4 build step 1): the prior read-list still
+/// explains the current inputs, and the prior rlib verifies by content on
+/// disk — the same test the serial slice ran, now on the scheduler's gate.
 fn reuse_is_clean(
     pass: &BuildPass<'_>,
     prior: &UnitRecord,
@@ -859,10 +890,9 @@ fn reuse_is_clean(
 ) -> bool {
     let rlib = unit.rlib_path(pass.out_dir);
     explain(&prior.read_list, current).is_clean()
-        && prior
-            .outputs
-            .iter()
-            .any(|(path, _)| *path == rlib && path.is_file())
+        && prior.outputs.iter().any(|(path, key)| {
+            *path == rlib && fs::read(path).is_ok_and(|bytes| Key::of(&bytes) == *key)
+        })
 }
 
 /// Resolve a reusable unit from its prior record: both phases answer
@@ -960,6 +990,11 @@ fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
                 .collect(),
             outputs: vec![rlib.clone(), rmeta.clone()],
             plugin: pass.plugin.as_ref().map(|path| path.display().to_string()),
+            env: pass
+                .unit_env
+                .get(&pass.lib_units[position])
+                .cloned()
+                .unwrap_or_default(),
         },
         rmeta,
         attempts: 0,
@@ -988,6 +1023,11 @@ fn cg_job(pass: &BuildPass<'_>, position: usize) -> Pending {
                 .collect(),
             outputs: vec![rlib.clone()],
             plugin: None,
+            env: pass
+                .unit_env
+                .get(&pass.lib_units[position])
+                .cloned()
+                .unwrap_or_default(),
         },
         rmeta,
         attempts: 0,
@@ -1312,10 +1352,89 @@ fn try_commit_metadata(
 /// committed record's, so a stock session without the plugin decodes the
 /// same metadata from the same container; the CG re-invocation replaces
 /// the file with the real rlib artifact of record when it lands.
+///
+/// The W09 fold-transient root cause (the "spurious same-layer reds" the
+/// §4.1 warm-edit row refused to record): the front-end emits `link` and
+/// `metadata` together, so the real rlib can land at this path *before* the
+/// mid-flight commit materializes the container. Overwriting the real rlib
+/// with the container would lose the artifact of record and leave the reuse
+/// gate comparing the container's bytes — a dependency whose inputs never
+/// moved would rebuild, and at corpus scale a whole same-layer fan would
+/// redden. The container is written only when the path does not already
+/// hold a real rlib: a path whose bytes differ from the container is a real
+/// rlib the front-end already linked, and the dependent resolves from it
+/// just as well.
+/// The W09 fold-transient root cause (the "spurious same-layer reds" the
+/// §4.1 warm-edit row refused to record): the front-end emits `link` and
+/// `metadata` together, so the real rlib can land at this path *before* the
+/// mid-flight commit materializes the container. Overwriting the real rlib
+/// with the container loses the artifact of record, and the reuse gate then
+/// compares the container's bytes — a dependency whose inputs never moved
+/// rebuilds, and at corpus scale a whole same-layer fan reddens. The
+/// container is written only when the path does not already hold a real
+/// rlib: a real rlib is an `ar` archive with a member beyond the metadata
+/// container's single `lib.rmeta` member (the codegen objects), so a path
+/// that carries one is left untouched and the dependent resolves from it
+/// just as well.
 fn materialize_metadata_container(rlib: &Path, rmeta: &[u8]) -> Result<(), DriverError> {
+    if let Ok(existing) = fs::read(rlib)
+        && has_non_meta_member(&existing)
+    {
+        // The path already holds a real rlib (the front-end's link landed
+        // before this mid-flight commit). Leave it: clobbering it with the
+        // container is the fold transient that reddenened the warm-edit row.
+        return Ok(());
+    }
+    fs::write(rlib, metadata_container_bytes(rmeta)).map_err(|error| {
+        io_error(
+            &format!("the metadata container at {}", rlib.display()),
+            &error,
+        )
+    })
+}
+
+/// Whether `bytes` is a real rlib — an `ar` archive carrying a member beyond
+/// the metadata container's single `lib.rmeta` member. The container holds
+/// only `lib.rmeta`; a real rlib holds the metadata plus the codegen
+/// objects, so any member whose name is not `lib.rmeta` (or a second member)
+/// marks a real rlib the mid-flight commit must not overwrite. A partial or
+/// absent file parses to no such member and so invites the container.
+fn has_non_meta_member(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"!<arch>\n") {
+        return false;
+    }
+    let mut cursor = "!<arch>\n".len();
+    while cursor + 60 <= bytes.len() {
+        let name = &bytes[cursor..cursor + 16];
+        let size_field = &bytes[cursor + 48..cursor + 58];
+        let Ok(text) = std::str::from_utf8(size_field) else {
+            return false;
+        };
+        let Ok(size) = text.trim().parse::<usize>() else {
+            return false;
+        };
+        if !name.starts_with(b"lib.rmeta") {
+            // A member beyond the metadata container's single `lib.rmeta`
+            // (a codegen object) marks a real rlib the mid-flight commit
+            // must not overwrite.
+            return true;
+        }
+        cursor = cursor.saturating_add(60).saturating_add(size);
+        if size % 2 == 1 {
+            cursor = cursor.saturating_add(1);
+        }
+    }
+    false
+}
+
+/// The metadata container bytes: the 8-byte `!<arch>\n` magic, one 60-byte
+/// member header naming `lib.rmeta`, and the committed metadata. Fixed
+/// timestamps and ids keep the container byte-stable for a given record, so
+/// two mid-flight commits of the same record write identical bytes (the
+/// idempotence the [`materialize_metadata_container`] skip relies on).
+fn metadata_container_bytes(rmeta: &[u8]) -> Vec<u8> {
     // The 60-byte ar member header: name[16] mtime[12] uid[6] gid[6]
-    // mode[8] size[10] magic[2]. Fixed timestamps and ids keep the
-    // container byte-stable for a given record.
+    // mode[8] size[10] magic[2].
     let mut container = Vec::with_capacity(8 + 60 + rmeta.len() + rmeta.len() % 2);
     container.extend_from_slice(b"!<arch>\n");
     let mut header = vec![b' '; 60];
@@ -1332,12 +1451,7 @@ fn materialize_metadata_container(rlib: &Path, rmeta: &[u8]) -> Result<(), Drive
     if rmeta.len() % 2 == 1 {
         container.push(b'\n');
     }
-    fs::write(rlib, &container).map_err(|error| {
-        io_error(
-            &format!("the metadata container at {}", rlib.display()),
-            &error,
-        )
-    })
+    container
 }
 
 /// Close the FE run's window at the metadata commit.
@@ -1433,10 +1547,23 @@ fn process_outcome(
             // one session (a future Forge's success path, §2.4.4). The CG
             // run is joint — one process drove both halves, so the audit's
             // FE-then-CG edge is exempt, as in the no-plugin mode.
-            let unit = &mut slice[position];
-            if !in_flight.fe_committed {
-                commit_attempt_metadata(arena, pass, unit, &state.base)?;
+            //
+            // The W09 fold-transient root cause (the "spurious same-layer
+            // reds"): when `try_commit_metadata` already advanced this unit
+            // to FeCommitted and queued the CG, harvesting here too would
+            // record the FE's `--emit=link,metadata` rlib key, then the CG's
+            // `--emit=link` re-emission (non-deterministic under
+            // `-Cincremental`) would overwrite it — a dependent that read
+            // the FE's key between the two harvests then mismatches the
+            // recorded one and rebuilds though its inputs never moved. When
+            // the CG is queued, the CG harvest is the artifact of record;
+            // close the FE window here and let the CG harvest stand, so a
+            // unit's recorded rlib key is the one its dependents read.
+            if in_flight.fe_committed {
+                return Ok(());
             }
+            let unit = &mut slice[position];
+            commit_attempt_metadata(arena, pass, unit, &state.base)?;
             let (outcome, record, rlib_key) = harvest_unit(
                 pass,
                 records,
