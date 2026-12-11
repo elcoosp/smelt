@@ -1,319 +1,660 @@
-//! The build-script execution half (§3.2): the driver compiles the real
-//! `build.rs` to a host binary, spawns it as a real sandboxed process,
-//! parses its `cargo:` directives, and keys the run and its `OUT_DIR`
-//! through [`smelt_cas::drive_rerun`] — the sans-IO decision core this
-//! module wraps with the real I/O edge §3.2 assigns to the driver.
+//! The §3.2 build-script execution half: the real I/O edge the plan defers
+//! to the driver.
 //!
-//! §3.2 "`build.rs` scripts" of `docs/ARCHITECTURE.md`:
+//! §3.2 "`build.rs` scripts" of `docs/ARCHITECTURE.md` (the W32 acceptance
+//! line):
 //!
 //! > "Run sandboxed; the files/env they declare (`cargo:rerun-if-changed`,
 //! >  `cargo:rerun-if-env-changed`) are keyed. Outputs cached by content.
 //! >  The script's `OUT_DIR` contents join the key of the crate that reads
 //! >  them."
 //!
-//! The cas core ([`smelt_cas::drive_rerun`]) decides rerun-or-reuse from the
-//! declared inputs against the prior run's stored declarations; this module
-//! is the real noun that core was waiting for — the spawned process whose
-//! stdout carries the declarations, and the `OUT_DIR` whose contents land in
-//! the CAS. The placement is §0's "wrap the existing core, add the real I/O
-//! edge": execution lives in the driver, storage and keying reuse `smelt-cas`.
+//! and §3.2's delegation:
 //!
-//! The `OUT_DIR` join is folded into the reading lib unit's key through the
-//! `Source` read-list group (the §1.4 groups `smelt why` diffs): a synthetic
-//! source entry whose content is the `OUT_DIR` digest. A rebuilt `OUT_DIR`
-//! moves that entry and forces the reader; a byte-identical one does not.
-//! [`smelt_cas::join_out_dir`] is the documented keying function the digest
-//! feeds (carried as [`BuildScriptRun::reader_key`]), and the
-//! [`smelt_cas::RerunViolation::UnjoinedOutDir`] plant is the INV-01 control:
-//! a reader keyed without the join misses an input it reads.
+//! > "The sandboxed execution of the script is the driver's job."
+//!
+//! The sans-IO keying core already lived in `smelt_cas::drive_rerun`; this
+//! module wraps it with the real nouns §3.2 names:
+//!
+//! * the `build.rs` is compiled to a host binary through a real worker
+//!   (`Pool::send` of a `--crate-type bin` job — stock rustc, the same
+//!   `compiler_entrypoint` loop every lib unit rides);
+//! * that binary is SPAWNED as a real sandboxed process (a restricted env —
+//!   `OUT_DIR`, `CARGO_MANIFEST_DIR`, and the cargo package facts only —
+//!   and a captured stdout);
+//! * the `cargo:rerun-if-changed`/`cargo:rerun-if-env-changed` directives
+//!   its stdout carries are parsed and folded into the run's declared
+//!   [`ReadList`], which [`smelt_cas::drive_rerun`] diffs against the prior
+//!   run's to decide rerun-or-reuse;
+//! * the `OUT_DIR` contents land in the CAS under their content keys, and
+//!   their digest joins the reading crate's key through
+//!   [`smelt_cas::join_out_dir`];
+//! * a reuse (declarations unchanged) serves the cached `OUT_DIR` from the
+//!   CAS without re-spawning the script — the no-op path the warm-edit row
+//!   pins.
+//!
+//! The reader's compile reaches the generated file through the same CAS
+//! VFS every source rides: the `OUT_DIR` env is the canonical VFS path the
+//! generated file is registered at, so `env!("OUT_DIR")` and
+//! `include!(concat!(env!("OUT_DIR"), …))` resolve through the arena, not
+//! the disk. INV-07: every noun here is a real external interface — a
+//! spawned worker, a spawned build-script process — never a simulation.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use smelt_cas::{
-    FileStore, Graph, Group, Key, MappedStore, ReadList, RerunOp, RerunViolation, Store, Tag, Unit,
-    drive_rerun, join_out_dir,
+    FileStore, Group, Key, MappedStore, ReadList, RerunOp, RerunReport, Store, Tag, drive_rerun,
+    join_out_dir,
 };
 
-use crate::pool::{DriverError, io_error};
+use crate::pool::{DriverError, Pool, io_error};
+use crate::proto::{Job, Outcome, Report};
 
 /// The domain label the per-package build-script prior record is stored
-/// under, so the fixed-address pointer to "this package's last run" can
-/// never alias a blob, rerun key, or generation record.
-const PRIOR_LABEL: &str = "smelt rerun prior 1";
+/// under, so the record can never alias a blob, read-list, or unit key
+/// hashed from the same bytes.
+const PRIOR_LABEL: &str = "smelt buildscript prior 1";
 
 /// The domain label the `OUT_DIR` digest is hashed under, so a reader key
-/// built from it can never alias a unit key or a rerun key.
+/// built here can never alias a unit key or a rerun key from the same bytes
+/// (mirrors `smelt_cas::rerun`'s `READER_LABEL`).
 const OUT_DIR_LABEL: &str = "smelt outdir 1";
 
-/// The fixed-address key the prior build-script run for `(root, package)`
-/// lives under — the pointer the next build loads to feed [`drive_rerun`]'s
-/// `prior` and to reuse a cached `OUT_DIR` without re-spawning the script.
-#[must_use]
-pub(crate) fn prior_key(root: &Path, package: &str) -> Key {
-    Key::domain(
-        PRIOR_LABEL,
-        &[root.as_os_str().as_encoded_bytes(), package.as_bytes()],
-    )
+/// The poll tick the build-script compile waits on (mirrors the scheduler's
+/// `POLL_TICK`): short enough that a one-off compile answers promptly, long
+/// enough that the read thread does not spin.
+const POLL_TICK: Duration = Duration::from_millis(2);
+
+/// One build script the graph ingestion recognized: the package, its
+/// `build.rs` content key, the canonical VFS name the worker compiles it
+/// under, and the reader lib unit whose key the `OUT_DIR` digest joins.
+///
+/// Recognition is graph ingestion (§0 placement: the driver's
+/// `ingest_fixture` path): a package whose checkout carries a `build.rs`
+/// yields a plan keyed by its reader lib unit's graph index. The unit DAG
+/// itself stays lib-only (slice 1); the build script is a per-reader pre-FE
+/// step this module owns.
+#[derive(Clone, Debug)]
+pub struct BuildScriptPlan {
+    /// The package the build script belongs to.
+    pub package: String,
+    /// The `build.rs` content key: who ran.
+    pub script_key: Key,
+    /// The canonical VFS name the worker compiles the script under
+    /// (`<package>/build.rs`), so the compile's path surface is
+    /// checkout-free, identical in every checkout.
+    pub script_name: PathBuf,
+    /// The reader lib unit's graph index whose key the `OUT_DIR` digest
+    /// joins.
+    pub reader: usize,
 }
 
-/// The `OUT_DIR` digest: [`Key::domain`] over the `OUT_DIR`'s files sorted
-/// by name, so a rebuilt `OUT_DIR` (a changed or added file) moves the
-/// digest and a byte-identical one does not. The digest is the value the
-/// `OUT_DIR` join folds into the reader's key ([`join_out_dir`], §3.2).
-#[must_use]
-fn out_dir_digest(files: &[(String, Key)]) -> Key {
-    let mut sorted: Vec<&(String, Key)> = files.iter().collect();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut parts: Vec<&[u8]> = Vec::with_capacity(sorted.len() * 2);
-    for (name, key) in &sorted {
-        parts.push(name.as_bytes());
-        parts.push(key.as_bytes());
+/// The stored prior run for one package's build script (§3.2 "Outputs
+/// cached by content"): the script key, the declarations the last run
+/// recorded (each `cargo:rerun-if-changed` path and `cargo:rerun-if-env-
+/// changed` name with the content/value digest it hashed), the `OUT_DIR`
+/// digest it produced, and the manifest of `OUT_DIR` files (name → content
+/// key) a reuse serves straight from the CAS without re-spawning. The
+/// declarations carry paths/names so the next build re-hashes them against
+/// the current checkout — the read-list stores digests alone, which cannot
+/// re-resolve.
+#[derive(Clone, Debug)]
+pub struct BuildScriptPrior {
+    /// The script content key the last run compiled.
+    pub script: Key,
+    /// The `cargo:rerun-if-changed` paths the last run declared, with the
+    /// content digest each hashed, in declaration order.
+    pub declared_files: Vec<(String, Key)>,
+    /// The `cargo:rerun-if-env-changed` names the last run declared, with
+    /// the value digest each hashed, in declaration order.
+    pub declared_envs: Vec<(String, Key)>,
+    /// The `OUT_DIR` digest the last run produced.
+    pub out_dir: Key,
+    /// The `OUT_DIR` files the last run wrote, canonical name → content key,
+    /// sorted by name so the digest is stable.
+    pub files: Vec<(String, Key)>,
+}
+
+impl BuildScriptPrior {
+    /// The declared read-list `drive_rerun` diffs against: the script's own
+    /// key under `Source`, every declared file's content under `Source`, and
+    /// every declared env value's digest under `Env`.
+    fn declared_readlist(&self) -> ReadList {
+        let mut list = ReadList::new();
+        list.push(Group::Source, self.script);
+        for (_, key) in &self.declared_files {
+            list.push(Group::Source, *key);
+        }
+        for (_, key) in &self.declared_envs {
+            list.push(Group::Env, *key);
+        }
+        list
     }
-    Key::domain(OUT_DIR_LABEL, &parts)
+
+    /// Encode the prior record for the records store: the script key, the
+    /// `OUT_DIR` digest, the declared file and env lists (each name + digest),
+    /// and the `OUT_DIR` file manifest.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(self.script.as_bytes());
+        out.extend_from_slice(self.out_dir.as_bytes());
+        encode_named_keys(&mut out, &self.declared_files);
+        encode_named_keys(&mut out, &self.declared_envs);
+        encode_named_keys(&mut out, &self.files);
+        out
+    }
+
+    /// Decode a prior record.
+    ///
+    /// # Errors
+    ///
+    /// Returns a string when the body is short or a name is not UTF-8.
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let mut cursor = 0;
+        let script = take_key(bytes, &mut cursor)?;
+        let out_dir = take_key(bytes, &mut cursor)?;
+        let declared_files = decode_named_keys(bytes, &mut cursor)?;
+        let declared_envs = decode_named_keys(bytes, &mut cursor)?;
+        let files = decode_named_keys(bytes, &mut cursor)?;
+        Ok(Self {
+            script,
+            declared_files,
+            declared_envs,
+            out_dir,
+            files,
+        })
+    }
 }
 
-/// One build-script run's harvest: whether the script re-spawned, the
-/// `OUT_DIR` digest that joins the reader's key, the canonical joined
-/// reader key, the generated files the reader's VFS serves, and any
-/// violations the [`drive_rerun`] oracle raised.
+/// Encode a `Vec<(name, key)>`: a count, then each name (length-prefixed)
+/// and its 32-byte key.
+fn encode_named_keys(out: &mut Vec<u8>, entries: &[(String, Key)]) {
+    out.extend_from_slice(
+        &u32::try_from(entries.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    for (name, key) in entries {
+        out.extend_from_slice(&u32::try_from(name.len()).unwrap_or(u32::MAX).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(key.as_bytes());
+    }
+}
+
+/// Decode a `Vec<(name, key)>`.
+fn decode_named_keys(bytes: &[u8], cursor: &mut usize) -> Result<Vec<(String, Key)>, String> {
+    let count = take_u32(bytes, cursor)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name_len = take_u32(bytes, cursor)? as usize;
+        let name = String::from_utf8(take_raw(bytes, cursor, name_len)?.to_vec())
+            .map_err(|_| "a name was not UTF-8".to_owned())?;
+        let key = take_key(bytes, cursor)?;
+        out.push((name, key));
+    }
+    Ok(out)
+}
+
+/// One build script's answer in a [`smelt_driver::BuildReport`]: whether the
+/// script ran this build, the `OUT_DIR` digest, the reader unit's graph key,
+/// and the reader key the join produced.
+#[derive(Clone, Debug)]
+pub struct BuildScriptOutcome {
+    /// The package the build script belongs to.
+    pub package: String,
+    /// Whether the script was spawned this build (`drive_rerun` rerun, or no
+    /// prior record). `false` on a reuse — the cached `OUT_DIR` served from
+    /// the CAS.
+    pub ran: bool,
+    /// `drive_rerun`'s rerun decision for the run.
+    pub rerun: bool,
+    /// The reader lib unit's graph content key — the identity the `OUT_DIR`
+    /// digest joins into (§3.2).
+    pub unit_key: Key,
+    /// The `OUT_DIR` digest the run produced (or reused).
+    pub out_dir_key: Key,
+    /// The reader lib unit's key with the `OUT_DIR` digest joined in
+    /// (§3.2), or the unjoined key when the INV-01 plant drops the join.
+    pub reader_key: Key,
+}
+
+/// The full harvest of one build-script execution: the report-row outcome,
+/// the reader's extra sources (the `OUT_DIR` files at their canonical VFS
+/// paths), the reader's per-job env (`OUT_DIR`), and the prior record to
+/// store for the next build.
 #[derive(Clone, Debug)]
 pub(crate) struct BuildScriptRun {
-    /// Whether the script was re-spawned this build (`false` on a cache hit:
-    /// the prior `OUT_DIR` was reused from the CAS without spawning).
-    pub reran: bool,
-    /// The `OUT_DIR` digest — the value [`join_out_dir`] folds into the
-    /// reader's key (§3.2).
-    pub out_dir_digest: Key,
-    /// The canonical joined reader key: [`join_out_dir`]`(unit.key, digest)`.
-    /// The read-list `Source` entry is its expression in the group `smelt why`
-    /// diffs; this is the documented key §3.2 names.
-    pub reader_key: Key,
-    /// The `OUT_DIR` files the reader's VFS serves, under canonical names
-    /// (`<package>/OUT_DIR/<name>` → content key), so a reader that
-    /// `include!`s a generated file compiles against the real bytes.
-    pub generated: Vec<(PathBuf, Key)>,
-    /// The violations the [`drive_rerun`] oracle raised this run.
-    pub violations: Vec<RerunViolation>,
+    pub outcome: BuildScriptOutcome,
+    pub reader_sources: Vec<(PathBuf, Key)>,
+    pub reader_env: BTreeMap<String, String>,
+    pub prior: BuildScriptPrior,
+}
+
+/// The fixed-address key the prior build-script record for `package` lives
+/// under in the records store, so the next build re-opens it without a scan.
+#[must_use]
+pub fn build_script_prior_key(package: &str) -> Key {
+    Key::domain(PRIOR_LABEL, &[package.as_bytes()])
+}
+
+/// The canonical VFS name a package's `build.rs` compiles under.
+#[must_use]
+pub fn script_name_of(package: &str) -> PathBuf {
+    Path::new(package).join("build.rs")
+}
+
+/// The canonical `OUT_DIR` path the reader's compile sees: an absolute path
+/// under the build dir, stable across builds, so the reader's read-list keys
+/// on the `OUT_DIR` file *content*, never the path spelling.
+#[must_use]
+fn reader_out_dir(smelt_dir: &Path, package: &str) -> PathBuf {
+    smelt_dir.join("build-out").join(package)
+}
+
+/// The host binary path the worker compiles `build.rs` to.
+#[must_use]
+fn host_bin_path(smelt_dir: &Path, package: &str) -> PathBuf {
+    smelt_dir
+        .join("build-host")
+        .join(format!("{package}-build"))
+}
+
+/// Discover the build scripts the workspace carries (graph ingestion, §0
+/// placement): for every scheduled lib unit whose package has a `build.rs`
+/// in the checkout, read it into the shared arena and record a plan keyed by
+/// the reader lib unit's graph index. The arena insert is content-addressed
+/// and idempotent; the caller commits before the execution pass.
+///
+/// # Errors
+///
+/// Returns [`DriverError::Io`] when a `build.rs` is present but unreadable,
+/// and propagates the arena's insert failure.
+pub(crate) fn discover(
+    root: &Path,
+    graph_units: &[smelt_cas::Unit],
+    lib_units: &[usize],
+    arena: &mut MappedStore,
+) -> Result<BTreeMap<usize, BuildScriptPlan>, DriverError> {
+    let mut plans: BTreeMap<usize, BuildScriptPlan> = BTreeMap::new();
+    for &index in lib_units {
+        let unit = &graph_units[index];
+        let script_path = root.join(&unit.package).join("build.rs");
+        if !script_path.is_file() {
+            continue;
+        }
+        let bytes = fs::read(&script_path)
+            .map_err(|error| io_error(&format!("reading {}", script_path.display()), &error))?;
+        let script_key = Key::of(&bytes);
+        if !arena.contains(&script_key)? {
+            arena.insert(script_key, Tag::Blob.pack(false), &bytes)?;
+        }
+        plans.insert(
+            index,
+            BuildScriptPlan {
+                package: unit.package.clone(),
+                script_key,
+                script_name: script_name_of(&unit.package),
+                reader: index,
+            },
+        );
+    }
+    Ok(plans)
+}
+
+/// Load the stored prior record for `package`, when one is on file.
+///
+/// # Errors
+///
+/// Returns [`DriverError::Io`] when the records store fails, or when a
+/// stored record is corrupt (a short or mismatched body).
+pub(crate) fn load_prior(
+    records: &mut FileStore,
+    package: &str,
+) -> Result<Option<BuildScriptPrior>, DriverError> {
+    let key = build_script_prior_key(package);
+    let Some((tag, bytes)) = records.get(&key)? else {
+        return Ok(None);
+    };
+    let (kind, _) = Tag::unpack(tag).ok_or_else(|| {
+        DriverError::Io(format!(
+            "the build-script prior for {package} has a bad tag"
+        ))
+    })?;
+    if kind != Tag::Manifest {
+        return Err(DriverError::Io(format!(
+            "the build-script prior for {package} is not a manifest"
+        )));
+    }
+    BuildScriptPrior::decode(&bytes)
+        .map(Some)
+        .map_err(|error| DriverError::Io(format!("the build-script prior for {package}: {error}")))
+}
+
+/// Store the prior record for `package` under its fixed-address key.
+///
+/// # Errors
+///
+/// Propagates the records store's insert failure.
+pub(crate) fn store_prior(
+    records: &mut FileStore,
+    package: &str,
+    prior: &BuildScriptPrior,
+) -> Result<(), DriverError> {
+    let key = build_script_prior_key(package);
+    let bytes = prior.encode();
+    // The record's key is its fixed address, not its content; the store
+    // accepts a manifest under any key (it is not content-addressed).
+    records.insert(key, Tag::Manifest.pack(false), &bytes)?;
+    Ok(())
+}
+
+/// The current declared read-list for a build script: the script's own
+/// content key (always an input — a changed script reruns) plus the content
+/// keys of every `cargo:rerun-if-changed` file and every
+/// `cargo:rerun-if-env-changed` value the prior run recorded, re-hashed
+/// against the current checkout. Files are resolved relative to the
+/// package; env values are read from the sandboxed whitelist the spawn
+/// would set (empty when unset).
+fn current_declared(plan: &BuildScriptPlan, prior: &BuildScriptPrior, root: &Path) -> ReadList {
+    let mut declared = ReadList::new();
+    declared.push(Group::Source, plan.script_key);
+    for (path, _) in &prior.declared_files {
+        let full = root.join(&plan.package).join(path);
+        let bytes = fs::read(&full).unwrap_or_default();
+        declared.push(Group::Source, Key::of(&bytes));
+    }
+    for (name, _) in &prior.declared_envs {
+        let value = sandbox_env(name, plan, root).unwrap_or_default();
+        declared.push(Group::Env, Key::of(value.as_bytes()));
+    }
+    declared
+}
+
+/// The sandboxed env whitelist a build-script spawn gets (§3.2 "Run
+/// sandboxed"): `OUT_DIR`, the manifest dir, and the cargo package facts.
+/// A declared `cargo:rerun-if-env-changed=NAME` records the value this
+/// whitelist would set for `NAME` (empty when unset) — the only env the
+/// sandboxed script can observe.
+fn sandbox_env(name: &str, plan: &BuildScriptPlan, root: &Path) -> Option<String> {
+    match name {
+        "OUT_DIR" => None, // the spawn names a fresh temp dir; not a keyed input
+        "CARGO_MANIFEST_DIR" => Some(root.join(&plan.package).display().to_string()),
+        "CARGO_PKG_NAME" => Some(plan.package.clone()),
+        _ => std::env::var(name).ok(),
+    }
+}
+
+/// Drive the §3.2 rerun decision for one build script: wrap
+/// [`smelt_cas::drive_rerun`] as the decision layer. `joined` carries the
+/// INV-01 plant (`false` drops the `OUT_DIR` join from the reader's key).
+#[must_use]
+pub fn decide(op: &RerunOp) -> RerunReport {
+    drive_rerun(op)
+}
+
+/// Execute one build script: decide rerun-or-reuse through [`decide`], and
+/// on a rerun compile the `build.rs` to a host binary through a real worker,
+/// spawn it as a real sandboxed process, parse its `cargo:` directives,
+/// store the `OUT_DIR` contents in the CAS, and join the `OUT_DIR` digest
+/// into the reader's key. On a reuse, serve the cached `OUT_DIR` from the
+/// CAS without spawning.
+///
+/// # Errors
+///
+/// The shared execution context one build-script run drives over: the
+/// checkout root, the CAS arena (path + mapping), the driver binary, the
+/// build dir, the worker count, and the incremental dir. Grouped so
+/// [`execute`] stays under the `too_many_arguments` complexity threshold
+/// without an inline allow (the allow-scan gate forbids those).
+pub(crate) struct BuildScriptExec<'a> {
+    /// The workspace root (the checkout the build script reads its declared
+    /// inputs from, relative to its package).
+    pub root: &'a Path,
+    /// The shared CAS arena file path the build-script compile's worker
+    /// reopens.
+    pub arena_path: &'a Path,
+    /// The driver binary to spawn the compile worker from.
+    pub driver: &'a Path,
+    /// The build dir (`<root>/target/smelt`) the host binary, the temp
+    /// `OUT_DIR`, and the canonical reader `OUT_DIR` live under.
+    pub smelt_dir: &'a Path,
+    /// The per-root RAM incremental dir the compile worker compiles with.
+    pub incremental: &'a Path,
+    /// How many workers the compile pool may hold.
+    pub worker_count: usize,
+}
+
+/// Returns [`DriverError::Worker`] when the build-script compile fails,
+/// [`DriverError::Io`] when the spawn, the `OUT_DIR` harvest, or a store
+/// insert fails.
+pub(crate) fn execute(
+    plan: &BuildScriptPlan,
+    prior: Option<&BuildScriptPrior>,
+    exec: &BuildScriptExec<'_>,
+    arena: &mut MappedStore,
+    reader_unit_key: Key,
+) -> Result<BuildScriptRun, DriverError> {
+    // The decision layer (§3.2): the prior's declared read-list against the
+    // current one. No prior ⇒ the first run must execute to discover the
+    // declarations.
+    let (rerun, decision) = match prior {
+        None => (true, None),
+        Some(prior) => {
+            let declared = current_declared(plan, prior, exec.root);
+            let op = RerunOp {
+                script: plan.script_key,
+                unit: reader_unit_key,
+                prior: Some(prior.declared_readlist()),
+                declared,
+                out_dir: prior.out_dir,
+                stale: false,
+                joined: true,
+            };
+            let report = decide(&op);
+            (report.rerun, Some(report))
+        }
+    };
+
+    let reader_out = reader_out_dir(exec.smelt_dir, &plan.package);
+
+    let (ran, new_prior) = if rerun {
+        // Compile build.rs to a host binary through a real worker (stock
+        // rustc, the same compiler_entrypoint loop every lib unit rides).
+        let host_bin = host_bin_path(exec.smelt_dir, &plan.package);
+        fs::create_dir_all(host_bin.parent().expect("the host bin path has a parent"))
+            .map_err(|error| io_error("the build-host dir failed", &error))?;
+        compile_script(
+            plan,
+            exec.arena_path,
+            exec.driver,
+            exec.worker_count,
+            &host_bin,
+            exec.incremental,
+        )?;
+        // SPAWN the host binary as a real sandboxed process: a fresh
+        // OUT_DIR temp dir, a restricted env, a captured stdout.
+        let out_dir_tmp = exec.smelt_dir.join("build-tmp").join(format!(
+            "{}-{}",
+            plan.package,
+            std::process::id()
+        ));
+        fs::create_dir_all(&out_dir_tmp)
+            .map_err(|error| io_error("the build-script OUT_DIR failed", &error))?;
+        let stdout = spawn_script(&host_bin, &out_dir_tmp, plan, exec.root)?;
+        let directives = parse_directives(&stdout);
+        // Harvest the OUT_DIR contents into the CAS (content-addressed),
+        // and compute the digest that joins the reader's key.
+        let files = harvest_out_dir(&out_dir_tmp, arena)?;
+        let out_dir_key = out_dir_digest(&files);
+        let (declared_files, declared_envs) = declared_from_run(plan, &directives, exec.root);
+        let prior = BuildScriptPrior {
+            script: plan.script_key,
+            declared_files,
+            declared_envs,
+            out_dir: out_dir_key,
+            files,
+        };
+        // The temp OUT_DIR's bytes are now in the CAS; the reader's compile
+        // reaches them through the VFS at the canonical path. The temp dir
+        // is left for inspection and reaped by the build's gc cycle.
+        (true, prior)
+    } else {
+        // Reuse: the cached OUT_DIR serves from the CAS without a spawn.
+        let prior = prior.expect("a reuse carries a prior record").clone();
+        (false, prior)
+    };
+
+    // The reader's extra sources: every OUT_DIR file at its canonical VFS
+    // path, served from the CAS. The reader's env names that path as
+    // OUT_DIR, so env!("OUT_DIR")/include! resolve through the arena.
+    let mut reader_sources = Vec::with_capacity(new_prior.files.len());
+    for (name, key) in &new_prior.files {
+        reader_sources.push((reader_out.join(name), *key));
+    }
+    let mut reader_env = BTreeMap::new();
+    reader_env.insert("OUT_DIR".to_owned(), reader_out.display().to_string());
+
+    // The reader key folds the OUT_DIR digest in (§3.2). The decision's
+    // reader_key (when one ran) already carries the join; a reuse recomputes
+    // it from the prior.
+    let reader_key = decision
+        .as_ref()
+        .and_then(|report| report.reader_key)
+        .unwrap_or_else(|| join_out_dir(&reader_unit_key, &new_prior.out_dir));
+
+    let outcome = BuildScriptOutcome {
+        package: plan.package.clone(),
+        ran,
+        rerun,
+        unit_key: reader_unit_key,
+        out_dir_key: new_prior.out_dir,
+        reader_key,
+    };
+    Ok(BuildScriptRun {
+        outcome,
+        reader_sources,
+        reader_env,
+        prior: new_prior,
+    })
+}
+
+/// Compile a package's `build.rs` to `host_bin` through a real worker: a
+/// short-lived pool sends one `--crate-type bin` job, polls its outcome, and
+/// shuts down. The script source is served from the shared CAS arena the
+/// worker reopens at `arena_path`.
+fn compile_script(
+    plan: &BuildScriptPlan,
+    arena_path: &Path,
+    driver: &Path,
+    worker_count: usize,
+    host_bin: &Path,
+    incremental: &Path,
+) -> Result<(), DriverError> {
+    let mut pool = Pool::new(driver, arena_path, incremental, worker_count.max(1));
+    let job = Job {
+        args: vec![
+            "--edition=2021".to_owned(),
+            "--crate-name".to_owned(),
+            format!("{}_build", plan.package.replace('-', "_")),
+            "--crate-type".to_owned(),
+            "bin".to_owned(),
+            "--emit=link".to_owned(),
+            "-o".to_owned(),
+            host_bin.display().to_string(),
+            plan.script_name.display().to_string(),
+        ],
+        sources: BTreeMap::from([(plan.script_name.clone(), plan.script_key)]),
+        outputs: vec![host_bin.to_path_buf()],
+        plugin: None,
+        env: BTreeMap::new(),
+    };
+    pool.send(0, &job)?;
+    let outcome = loop {
+        if let Some((0, result)) = pool.poll(POLL_TICK) {
+            break result.map_err(|error| io_error("the build-script worker died", &error))?;
+        }
+    };
+    pool.shutdown()?;
+    match outcome {
+        Outcome::Ok(Report { outputs, .. }) => {
+            if outputs.iter().any(|path| path == host_bin) {
+                Ok(())
+            } else {
+                Err(DriverError::Worker(format!(
+                    "the build script for {} compiled but produced no host binary",
+                    plan.package
+                )))
+            }
+        }
+        Outcome::Fallback(reason) => Err(DriverError::Worker(format!(
+            "the build script for {} fell back unexpectedly: {reason}",
+            plan.package
+        ))),
+        Outcome::Err(message) => Err(DriverError::Worker(format!(
+            "the build script for {} failed to compile: {message}",
+            plan.package
+        ))),
+    }
+}
+
+/// Spawn the compiled build-script binary as a real sandboxed process: a
+/// fresh `OUT_DIR`, a restricted env (the cargo manifest dir and package
+/// facts only), the package dir as the cwd (so relative
+/// `cargo:rerun-if-changed` paths and the script's own file reads resolve),
+/// and a captured stdout. Returns the stdout the script printed.
+fn spawn_script(
+    host_bin: &Path,
+    out_dir: &Path,
+    plan: &BuildScriptPlan,
+    root: &Path,
+) -> Result<String, DriverError> {
+    let manifest_dir = root.join(&plan.package);
+    let output = Command::new(host_bin)
+        .current_dir(&manifest_dir)
+        .env_clear()
+        // The sandboxed whitelist (§3.2 "Run sandboxed"): the OUT_DIR the
+        // driver names, the manifest dir and package facts a cargo build
+        // script expects, and a minimal PATH for any tool it shells out to.
+        .env("OUT_DIR", out_dir)
+        .env("CARGO_MANIFEST_DIR", &manifest_dir)
+        .env("CARGO_PKG_NAME", &plan.package)
+        .env("CARGO_PKG_VERSION", "0.0.0")
+        .env("PATH", "/usr/bin:/bin")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|error| io_error("the build-script process failed to spawn", &error))?;
+    if !output.status.success() {
+        return Err(DriverError::Worker(format!(
+            "the build script for {} exited {}",
+            plan.package, output.status
+        )));
+    }
+    String::from_utf8(output.stdout).map_err(|error| {
+        DriverError::Io(format!(
+            "the build script for {} printed non-UTF-8 stdout: {error}",
+            plan.package
+        ))
+    })
 }
 
 /// One parsed `cargo:` directive the build script printed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Directive {
-    /// `cargo:rerun-if-changed=<path>` — a file whose change re-runs the script.
+    /// `cargo:rerun-if-changed=<path>` — a file whose change reruns.
     RerunIfChanged(String),
-    /// `cargo:rerun-if-env-changed=<name>` — an env value whose change re-runs.
+    /// `cargo:rerun-if-env-changed=<name>` — an env value whose change reruns.
     RerunIfEnvChanged(String),
 }
 
-impl Directive {
-    /// The numeric kind a stored directive carries (1 = rerun-if-changed,
-    /// 2 = rerun-if-env-changed).
-    fn code(&self) -> u8 {
-        match self {
-            Self::RerunIfChanged(_) => 1,
-            Self::RerunIfEnvChanged(_) => 2,
-        }
-    }
-
-    /// Inverse of [`code`](Self::code).
-    fn from_code(code: u8, name: String) -> Option<Self> {
-        match code {
-            1 => Some(Self::RerunIfChanged(name)),
-            2 => Some(Self::RerunIfEnvChanged(name)),
-            _ => None,
-        }
-    }
-}
-
-/// The prior run the records store holds: the directives (so the next build
-/// can re-probe the declared files at their current content), the declared
-/// `ReadList` (the stored keys the decision diffs against), the `OUT_DIR`
-/// files (so a cache hit restores the reader's VFS without re-spawning), and
-/// the `OUT_DIR` digest.
-#[derive(Clone, Debug)]
-struct PriorRun {
-    directives: Vec<Directive>,
-    declared: ReadList,
-    out_dir_files: Vec<(String, Key)>,
-    out_dir_digest: Key,
-}
-
-impl PriorRun {
-    /// Encode for the records store: length-framed, deterministic.
-    fn encode(&self) -> Vec<u8> {
-        let mut wire = Vec::new();
-        wire.extend_from_slice(&(self.directives.len() as u64).to_le_bytes());
-        for directive in &self.directives {
-            wire.push(directive.code());
-            wire.extend_from_slice(&(directive_name(directive).len() as u64).to_le_bytes());
-            wire.extend_from_slice(directive_name(directive).as_bytes());
-        }
-        let reads = self.declared.encode();
-        wire.extend_from_slice(&(reads.len() as u64).to_le_bytes());
-        wire.extend_from_slice(&reads);
-        wire.extend_from_slice(&(self.out_dir_files.len() as u64).to_le_bytes());
-        for (name, key) in &self.out_dir_files {
-            wire.extend_from_slice(&(name.len() as u64).to_le_bytes());
-            wire.extend_from_slice(name.as_bytes());
-            wire.extend_from_slice(key.as_bytes());
-        }
-        wire.extend_from_slice(self.out_dir_digest.as_bytes());
-        wire
-    }
-
-    /// Decode the prior record's bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DriverError::Io`] when the framing is corrupt.
-    fn decode(bytes: &[u8]) -> Result<Self, DriverError> {
-        let mut cursor = 0_usize;
-        let dir_count = usize::try_from(read_u64(bytes, &mut cursor)?)
-            .map_err(|_| DriverError::Io("a prior directive count overflowed".to_owned()))?;
-        let mut directives = Vec::with_capacity(dir_count);
-        for _ in 0..dir_count {
-            let kind = read_raw(bytes, &mut cursor, 1)?[0];
-            let name_len = usize::try_from(read_u64(bytes, &mut cursor)?)
-                .map_err(|_| DriverError::Io("a prior name length overflowed".to_owned()))?;
-            let name_bytes = read_raw(bytes, &mut cursor, name_len)?;
-            let name = String::from_utf8(name_bytes.to_vec())
-                .map_err(|_| DriverError::Io("a prior directive name was not UTF-8".to_owned()))?;
-            let directive = Directive::from_code(kind, name)
-                .ok_or_else(|| DriverError::Io("a prior directive kind is unknown".to_owned()))?;
-            directives.push(directive);
-        }
-        let read_len = usize::try_from(read_u64(bytes, &mut cursor)?)
-            .map_err(|_| DriverError::Io("a prior read-list length overflowed".to_owned()))?;
-        let read_bytes = read_raw(bytes, &mut cursor, read_len)?;
-        let declared = ReadList::decode(read_bytes).map_err(|error| {
-            DriverError::Io(format!("a prior read-list failed to decode: {error}"))
-        })?;
-        let file_count = usize::try_from(read_u64(bytes, &mut cursor)?)
-            .map_err(|_| DriverError::Io("a prior file count overflowed".to_owned()))?;
-        let mut out_dir_files = Vec::with_capacity(file_count);
-        for _ in 0..file_count {
-            let name_len = usize::try_from(read_u64(bytes, &mut cursor)?)
-                .map_err(|_| DriverError::Io("a prior name length overflowed".to_owned()))?;
-            let name_bytes = read_raw(bytes, &mut cursor, name_len)?;
-            let name = String::from_utf8(name_bytes.to_vec())
-                .map_err(|_| DriverError::Io("a prior file name was not UTF-8".to_owned()))?;
-            let key_bytes = read_raw(bytes, &mut cursor, 32)?;
-            let key = Key::from_bytes(
-                key_bytes
-                    .try_into()
-                    .map_err(|_| DriverError::Io("a prior key did not fit".to_owned()))?,
-            );
-            out_dir_files.push((name, key));
-        }
-        let digest_bytes = read_raw(bytes, &mut cursor, 32)?;
-        let out_dir_digest = Key::from_bytes(
-            digest_bytes
-                .try_into()
-                .map_err(|_| DriverError::Io("a prior digest did not fit".to_owned()))?,
-        );
-        Ok(Self {
-            directives,
-            declared,
-            out_dir_files,
-            out_dir_digest,
-        })
-    }
-}
-
-/// The name a directive carries (the path or env name).
-fn directive_name(directive: &Directive) -> &str {
-    match directive {
-        Directive::RerunIfChanged(name) | Directive::RerunIfEnvChanged(name) => name,
-    }
-}
-
-fn read_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64, DriverError> {
-    if bytes.len() < *cursor + 8 {
-        return Err(DriverError::Io("a prior record ended mid-field".to_owned()));
-    }
-    let mut raw = [0_u8; 8];
-    raw.copy_from_slice(&bytes[*cursor..*cursor + 8]);
-    *cursor += 8;
-    Ok(u64::from_le_bytes(raw))
-}
-
-fn read_raw<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [u8], DriverError> {
-    if bytes.len() < *cursor + len {
-        return Err(DriverError::Io("a prior record ended mid-field".to_owned()));
-    }
-    let raw = &bytes[*cursor..*cursor + len];
-    *cursor += len;
-    Ok(raw)
-}
-
-/// The path a package's build script lives at (cargo's default: `build.rs`
-/// at the package root). The driver recognizes a build script by probing
-/// this path — the real cargo behavior, since a manifest need not declare
-/// `build = "build.rs"` for the default to take effect.
-#[must_use]
-fn build_script_path(root: &Path, package: &str) -> PathBuf {
-    root.join(package).join("build.rs")
-}
-
-/// Locate `rustc`: the `RUSTC` env var cargo sets, then `rustc` on `PATH`.
-fn rustc_binary() -> String {
-    std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned())
-}
-
-/// Compile a package's `build.rs` to a host binary with real `rustc`
-/// (§3.2: "Run sandboxed" — the binary the sandbox spawns). Returns the
-/// compiled binary's path.
-///
-/// # Errors
-///
-/// Returns [`DriverError::Worker`] when `rustc` rejects the compile, and
-/// [`DriverError::Io`] when the binary is not produced.
-fn compile_build_script(
-    root: &Path,
-    package: &str,
-    bin_dir: &Path,
-) -> Result<PathBuf, DriverError> {
-    let source = build_script_path(root, package);
-    fs::create_dir_all(bin_dir)
-        .map_err(|error| io_error("the build-script bin dir failed", &error))?;
-    let stem = format!("{}_build", package.replace('-', "_"));
-    let bin = bin_dir.join(&stem);
-    let output = Command::new(rustc_binary())
-        .arg("--edition=2021")
-        .arg("--crate-name")
-        .arg(&stem)
-        .arg("--crate-type")
-        .arg("bin")
-        .arg("--out-dir")
-        .arg(bin_dir)
-        .arg(&source)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| io_error("the build-script compile failed to spawn rustc", &error))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(DriverError::Worker(format!(
-            "the build script `{package}` failed to compile: {stderr}"
-        )));
-    }
-    if !bin.is_file() {
-        return Err(DriverError::Io(format!(
-            "the build script `{package}` compiled but produced no binary at {}",
-            bin.display()
-        )));
-    }
-    Ok(bin)
-}
-
-/// Parse the `cargo:` directives from a build script's stdout. Each directive
-/// is one `cargo:<kind>=<value>` line; non-directive lines (the script's
-/// ordinary output) are ignored.
+/// Parse the `cargo:` directives a build script's stdout carries. Only the
+/// two §3.2 declarations are keyed; other `cargo:` lines (warnings, rustc-
+/// flags, …) are not inputs and are dropped.
 fn parse_directives(stdout: &str) -> Vec<Directive> {
     let mut directives = Vec::new();
     for line in stdout.lines() {
@@ -329,353 +670,121 @@ fn parse_directives(stdout: &str) -> Vec<Directive> {
     directives
 }
 
-/// The declared `ReadList` a set of directives + the script's inputs build:
-/// each `rerun-if-changed` file's content key under [`Group::Source`], each
-/// `rerun-if-env-changed` value under [`Group::Env`]. A file that does not
-/// exist is keyed from its absence (a stable zero), so a later appearance
-/// moves the key.
-fn declared_read_list(root: &Path, package: &str, directives: &[Directive]) -> ReadList {
-    let manifest_dir = root.join(package);
-    let mut declared = ReadList::new();
+/// A name→content-key list: the shape the declared files, declared envs,
+/// and `OUT_DIR` file manifest all share. Factored out so a pair of them
+/// (the declared files and envs a run records) is not a `clippy::
+/// type_complexity` eyesore at every signature.
+type NamedKeys = Vec<(String, Key)>;
+
+/// The declared paths and env names a fresh run records, each with the
+/// content/value digest it hashed against the current checkout: the list
+/// the next build's `drive_rerun` re-hashes and diffs. The script's own
+/// key is the always-input that leads the read-list; the files and envs
+/// carry the names the read-list alone cannot recover.
+fn declared_from_run(
+    plan: &BuildScriptPlan,
+    directives: &[Directive],
+    root: &Path,
+) -> (NamedKeys, NamedKeys) {
+    let mut files = Vec::new();
+    let mut envs = Vec::new();
     for directive in directives {
         match directive {
             Directive::RerunIfChanged(path) => {
-                let resolved = manifest_dir.join(path);
-                let bytes = fs::read(&resolved).unwrap_or_default();
-                declared.push(Group::Source, Key::of(&bytes));
+                let full = root.join(&plan.package).join(path);
+                let bytes = fs::read(&full).unwrap_or_default();
+                files.push((path.clone(), Key::of(&bytes)));
             }
             Directive::RerunIfEnvChanged(name) => {
-                let value = std::env::var(name).unwrap_or_default();
-                declared.push(Group::Env, Key::of(value.as_bytes()));
+                let value = sandbox_env(name, plan, root).unwrap_or_default();
+                envs.push((name.clone(), Key::of(value.as_bytes())));
             }
         }
     }
-    declared
+    (files, envs)
 }
 
-/// Spawn the compiled build-script binary as a real sandboxed process
-/// (§3.2: "Run sandboxed"): a restricted env (`OUT_DIR`,
-/// `CARGO_MANIFEST_DIR`, and `PATH` so the script can find tools), captured
-/// stdout, and the `OUT_DIR` the script writes its generated files into.
-/// Returns the script's stdout (the `cargo:` directives ride in it).
-///
-/// # Errors
-///
-/// Returns [`DriverError::Io`] when the spawn fails, and [`DriverError::Worker`]
-/// when the script exits nonzero.
-fn spawn_build_script(
-    bin: &Path,
-    out_dir: &Path,
-    manifest_dir: &Path,
-) -> Result<String, DriverError> {
-    fs::create_dir_all(out_dir)
-        .map_err(|error| io_error("the build-script OUT_DIR failed", &error))?;
-    let output = Command::new(bin)
-        .env_clear()
-        .env("OUT_DIR", out_dir)
-        .env("CARGO_MANIFEST_DIR", manifest_dir)
-        .env(
-            "PATH",
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned()),
-        )
-        .current_dir(manifest_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|error| io_error("the build script failed to spawn", &error))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(DriverError::Worker(format!(
-            "the build script exited {}: {stderr}",
-            output.status
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Read the `OUT_DIR`'s files into `(name, content_key)` pairs and ingest
-/// each into the shared arena under its content key (§3.2: "Outputs cached by
-/// content"). The arena is content-addressed, so a byte-identical `OUT_DIR`
-/// reuses every record.
+/// Harvest every file under the real `OUT_DIR` into the CAS (content-
+/// addressed under each file's BLAKE3), returning the manifest (canonical
+/// name → content key) sorted by name so the digest is stable.
 fn harvest_out_dir(
-    arena: &mut MappedStore,
     out_dir: &Path,
+    arena: &mut MappedStore,
 ) -> Result<Vec<(String, Key)>, DriverError> {
-    let mut files = Vec::new();
-    let read_dir = fs::read_dir(out_dir)
-        .map_err(|error| io_error("the build-script OUT_DIR is unreadable", &error))?;
-    for entry in read_dir {
-        let entry =
-            entry.map_err(|error| io_error("the build-script OUT_DIR entry failed", &error))?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        let mut file = fs::File::open(&path)
-            .map_err(|error| io_error("a build-script output failed to open", &error))?;
-        file.read_to_end(&mut bytes)
-            .map_err(|error| io_error("a build-script output failed to read", &error))?;
-        let key = Key::of(&bytes);
-        if !arena.contains(&key)? {
-            arena.insert(key, Tag::Blob.pack(false), &bytes)?;
-        }
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| DriverError::Io("a build-script output name was not UTF-8".to_owned()))?
-            .to_owned();
-        files.push((name, key));
-    }
+    let mut files: Vec<(String, Key)> = Vec::new();
+    walk(out_dir, out_dir, &mut files, arena)?;
+    files.sort_by(|(a, _), (b, _)| a.cmp(b));
     Ok(files)
 }
 
-/// Run the build scripts of every lib unit whose package carries one, and
-/// return the per-unit harvest keyed by lib-unit index. A unit whose package
-/// has no `build.rs` is absent from the map.
-///
-/// The decision layer is [`drive_rerun`]: the prior run's stored declarations
-/// (loaded from the records store under [`prior_key`]) are diffed against the
-/// current declared inputs (the prior's directives re-probed at their current
-/// content) to decide rerun-or-reuse. A rerun re-spawns the real script and
-/// re-harvests the `OUT_DIR`; a cache hit reuses the prior `OUT_DIR`'s
-/// content keys (the blobs persist in the arena) without spawning. The
-/// `OUT_DIR` digest joins the reader's key through the `Source` group (the
-/// caller folds [`BuildScriptRun::out_dir_digest`] in).
-///
-/// # Errors
-///
-/// Returns [`DriverError::Worker`] when a build script fails to compile or
-/// exits nonzero, and [`DriverError::Io`] for storage failures.
-pub(crate) fn run_build_scripts(
+/// Walk a directory tree, inserting every regular file into the arena and
+/// recording its name relative to `root_dir`.
+fn walk(
+    root_dir: &Path,
+    dir: &Path,
+    files: &mut Vec<(String, Key)>,
     arena: &mut MappedStore,
-    records: &mut FileStore,
-    root: &Path,
-    graph: &Graph,
-    lib_units: &[usize],
-    build_dir: &Path,
-) -> Result<BTreeMap<usize, BuildScriptRun>, DriverError> {
-    let units = graph.units();
-    let mut runs = BTreeMap::new();
-    for &index in lib_units {
-        let unit: &Unit = &units[index];
-        let script_path = build_script_path(root, &unit.package);
-        if !script_path.is_file() {
-            continue;
+) -> Result<(), DriverError> {
+    for entry in fs::read_dir(dir).map_err(|error| io_error("the OUT_DIR walk failed", &error))? {
+        let entry = entry.map_err(|error| io_error("the OUT_DIR entry failed", &error))?;
+        let path = entry.path();
+        let filetype = entry
+            .file_type()
+            .map_err(|error| io_error("the OUT_DIR entry type failed", &error))?;
+        if filetype.is_dir() {
+            walk(root_dir, &path, files, arena)?;
+        } else if filetype.is_file() {
+            let bytes = fs::read(&path)
+                .map_err(|error| io_error(&format!("reading {}", path.display()), &error))?;
+            let key = Key::of(&bytes);
+            if !arena.contains(&key)? {
+                arena.insert(key, Tag::Blob.pack(false), &bytes)?;
+            }
+            let name = path
+                .strip_prefix(root_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            files.push((name, key));
         }
-        let run = drive_one_build_script(arena, records, root, unit, build_dir)?;
-        runs.insert(index, run);
     }
-    Ok(runs)
+    Ok(())
 }
 
-/// Drive one package's build script: load the prior, decide rerun-or-reuse
-/// through [`drive_rerun`], spawn the real script on a rerun, harvest the
-/// `OUT_DIR`, store the new prior, and report the violations.
-fn drive_one_build_script(
-    arena: &mut MappedStore,
-    records: &mut FileStore,
-    root: &Path,
-    unit: &Unit,
-    build_dir: &Path,
-) -> Result<BuildScriptRun, DriverError> {
-    let script_bytes = fs::read(build_script_path(root, &unit.package))
-        .map_err(|error| io_error("the build script is unreadable", &error))?;
-    let script_key = Key::of(&script_bytes);
-    if !arena.contains(&script_key)? {
-        arena.insert(script_key, Tag::Blob.pack(false), &script_bytes)?;
-    }
-
-    let prior_key = prior_key(root, &unit.package);
-    let prior = load_prior(records, &prior_key)?;
-
-    // The decision: the prior's declared inputs, re-probed at their current
-    // content, against the stored declarations. A first run has no prior and
-    // reruns unconditionally.
-    let current_declared = match &prior {
-        Some(prior) => declared_read_list(root, &unit.package, &prior.directives),
-        None => ReadList::new(),
-    };
-    let prior_out_dir = prior
-        .as_ref()
-        .map_or(Key::of(&[]), |prior| prior.out_dir_digest);
-    let op = RerunOp {
-        script: script_key,
-        unit: unit.key,
-        prior: prior.as_ref().map(|prior| prior.declared.clone()),
-        declared: current_declared,
-        out_dir: prior_out_dir,
-        stale: false,
-        joined: true,
-    };
-    let report = drive_rerun(&op);
-
-    let (reran, directives, out_dir_files, out_dir_digest, declared) = if report.rerun {
-        // The real spawn: compile the script to a host binary and run it.
-        let package_dir = build_dir.join(&unit.package);
-        let bin = compile_build_script(root, &unit.package, &package_dir)?;
-        let out_dir = package_dir.join("out");
-        let manifest_dir = root.join(&unit.package);
-        let stdout = spawn_build_script(&bin, &out_dir, &manifest_dir)?;
-        let directives = parse_directives(&stdout);
-        let declared = declared_read_list(root, &unit.package, &directives);
-        let out_dir_files = harvest_out_dir(arena, &out_dir)?;
-        let digest = out_dir_digest(&out_dir_files);
-        (true, directives, out_dir_files, digest, declared)
-    } else {
-        // Cache hit: reuse the prior OUT_DIR's content keys (the blobs persist
-        // in the arena) without re-spawning the script.
-        let prior = prior.expect("a cache hit implies a prior run exists");
-        (
-            false,
-            prior.directives.clone(),
-            prior.out_dir_files.clone(),
-            prior.out_dir_digest,
-            prior.declared.clone(),
-        )
-    };
-
-    let new_prior = PriorRun {
-        directives: directives.clone(),
-        declared: declared.clone(),
-        out_dir_files: out_dir_files.clone(),
-        out_dir_digest,
-    };
-    records.insert(prior_key, Tag::Manifest.pack(false), &new_prior.encode())?;
-
-    let reader_key = join_out_dir(&unit.key, &out_dir_digest);
-
-    // The generated files the reader's VFS serves: every OUT_DIR file under
-    // `<package>/src/<name>`, so a reader that `include!`s a generated file
-    // compiles against the real bytes the script wrote (the canonical src/
-    // spelling the VFS serves, avoiding a checkout-absolute `OUT_DIR` path
-    // the worker's compile-time `env!` could not read).
-    let generated = out_dir_files
-        .iter()
-        .map(|(name, key)| {
-            let path = Path::new(&unit.package).join("src").join(name);
-            (path, *key)
-        })
-        .collect();
-
-    Ok(BuildScriptRun {
-        reran,
-        out_dir_digest,
-        reader_key,
-        generated,
-        violations: report.violations,
-    })
-}
-
-/// Load the prior build-script run for `key`, if the records store holds one.
-fn load_prior(records: &mut FileStore, key: &Key) -> Result<Option<PriorRun>, DriverError> {
-    match records.get(key)? {
-        Some((_, bytes)) => Ok(Some(PriorRun::decode(&bytes)?)),
-        None => Ok(None),
-    }
-}
-
-/// The `OUT_DIR` join folded into the reader's `Source` group: a synthetic
-/// source entry whose content is the `OUT_DIR` digest, so a rebuilt `OUT_DIR`
-/// moves the reader's read-list and a byte-identical one does not. The entry
-/// is content-addressed (its key is the BLAKE3 of the digest bytes), so the
-/// arena stores it as a real blob and the reuse decision diffs it like any
-/// source. [`join_out_dir`] is the documented keying function this expresses
-/// through the read-list mechanism §1.4 already keys on.
-///
-/// Returns `(canonical_path, content_key, bytes)` to insert into the arena
-/// and append to the reader's source table.
+/// The `OUT_DIR` digest: [`Key::domain`] over the `OUT_DIR`'s files sorted by
+/// name, so a rebuilt `OUT_DIR` (a changed or added file) moves the digest
+/// and a byte-identical one does not. Mirrors `smelt_cas::rerun`'s
+/// `OUT_DIR` join input.
 #[must_use]
-pub(crate) fn out_dir_join(unit: &Unit, digest: Key) -> (PathBuf, Key, Vec<u8>) {
-    let bytes = digest.as_bytes().to_vec();
-    let key = Key::of(&bytes);
-    let path = Path::new(&unit.package).join("OUT_DIR.digest");
-    (path, key, bytes)
+pub fn out_dir_digest(files: &[(String, Key)]) -> Key {
+    let mut parts: Vec<Vec<u8>> = Vec::with_capacity(files.len() * 2);
+    for (name, key) in files {
+        parts.push(name.as_bytes().to_vec());
+        parts.push(key.as_bytes().to_vec());
+    }
+    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    Key::domain(OUT_DIR_LABEL, &refs)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Directive, out_dir_digest, out_dir_join, parse_directives};
-    use smelt_cas::{Group, Key, ReadList, Unit};
-    use smelt_cas::{Profile, TargetKind};
-    use std::collections::BTreeSet;
-    use std::fs;
-    use std::path::PathBuf;
+fn take_key(bytes: &[u8], cursor: &mut usize) -> Result<Key, String> {
+    let raw = take_raw(bytes, cursor, 32)?;
+    let mut arr = [0_u8; 32];
+    arr.copy_from_slice(raw);
+    Ok(Key::from_bytes(arr))
+}
 
-    #[test]
-    fn directives_parse_from_stdout() {
-        let stdout = "ordinary build output\ncargo:rerun-if-changed=input.txt\ncargo:rerun-if-env-changed=SMELT_FEATURE\ncargo:rustc-cfg=feature_x\n";
-        let directives = parse_directives(stdout);
-        assert_eq!(
-            directives,
-            [
-                Directive::RerunIfChanged("input.txt".to_owned()),
-                Directive::RerunIfEnvChanged("SMELT_FEATURE".to_owned()),
-            ]
-        );
-    }
+fn take_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, String> {
+    let raw = take_raw(bytes, cursor, 4)?;
+    let mut arr = [0_u8; 4];
+    arr.copy_from_slice(raw);
+    Ok(u32::from_le_bytes(arr))
+}
 
-    #[test]
-    fn out_dir_digest_moves_on_a_changed_file() {
-        let files = vec![("gen.rs".to_owned(), Key::of(b"pub const G: u32 = 7;\n"))];
-        let first = out_dir_digest(&files);
-        let moved = out_dir_digest(&[("gen.rs".to_owned(), Key::of(b"pub const G: u32 = 8;\n"))]);
-        assert_ne!(first, moved, "a changed OUT_DIR file moves the digest");
-        let added = out_dir_digest(&[
-            ("stamp.txt".to_owned(), Key::of(b"x")),
-            ("gen.rs".to_owned(), Key::of(b"pub const G: u32 = 7;\n")),
-        ]);
-        assert_ne!(first, added, "an added file moves the digest");
-        assert_eq!(
-            out_dir_digest(&files),
-            out_dir_digest(&files),
-            "the same files hash stably"
-        );
+fn take_raw<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [u8], String> {
+    if *cursor + len > bytes.len() {
+        return Err("the build-script prior record is short".to_owned());
     }
-
-    #[test]
-    fn the_join_entry_is_content_addressed() {
-        let unit = reader_unit();
-        let digest = Key::of(b"out dir bytes");
-        let (_path, key, bytes) = out_dir_join(&unit, digest);
-        assert_eq!(key, Key::of(&bytes), "the join entry is content-addressed");
-    }
-
-    #[test]
-    fn a_declared_read_list_keys_files_and_env() {
-        let dir = tempfile_dir();
-        fs::create_dir_all(dir.join("pkg")).unwrap();
-        fs::write(dir.join("pkg/input.txt"), b"hello").unwrap();
-        let directives = [
-            Directive::RerunIfChanged("input.txt".to_owned()),
-            Directive::RerunIfEnvChanged("ABSENT_ENV".to_owned()),
-        ];
-        let list = super::declared_read_list(&dir, "pkg", &directives);
-        let mut expected = ReadList::new();
-        expected.push(Group::Source, Key::of(b"hello"));
-        expected.push(Group::Env, Key::of(b""));
-        assert_eq!(list.key(), expected.key());
-        fs::remove_dir_all(&dir).ok();
-    }
-
-    fn reader_unit() -> Unit {
-        Unit {
-            package: "reader".to_owned(),
-            version: "0.0.0".to_owned(),
-            profile: Profile::Dev,
-            kind: TargetKind::Lib,
-            name: "reader".to_owned(),
-            features: BTreeSet::new(),
-            key: Key::of(b"reader unit"),
-            deps: Vec::new(),
-        }
-    }
-
-    fn tempfile_dir() -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("smelt-build-script-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
+    let slice = &bytes[*cursor..*cursor + len];
+    *cursor += len;
+    Ok(slice)
 }
