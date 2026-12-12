@@ -1457,7 +1457,9 @@ pub(crate) fn plugin_beside(driver: &Path) -> Option<PathBuf> {
     beside.is_file().then_some(beside)
 }
 
-/// Locate the `smelt-driver` binary: beside this process, then on `PATH`.
+/// Locate the `smelt-driver` binary: beside this process, then (the
+/// examples' layout — a demo binary lives in `target/debug/examples/`)
+/// the target directory one level up, then on `PATH`.
 pub(crate) fn driver_binary() -> PathBuf {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -1465,6 +1467,12 @@ pub(crate) fn driver_binary() -> PathBuf {
         let beside = dir.join("smelt-driver");
         if beside.is_file() {
             return beside;
+        }
+        if let Some(target) = dir.parent() {
+            let target_dir = target.join("smelt-driver");
+            if target_dir.is_file() {
+                return target_dir;
+            }
         }
     }
     PathBuf::from("smelt-driver")
