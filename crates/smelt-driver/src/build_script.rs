@@ -40,15 +40,16 @@
 //! the disk. INV-07: every noun here is a real external interface — a
 //! spawned worker, a spawned build-script process — never a simulation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use smelt_cas::{
-    FileStore, Group, Key, MappedStore, ReadList, RerunOp, RerunReport, Store, Tag, drive_rerun,
-    join_out_dir,
+    FileStore, Group, Key, MappedStore, Profile, ReadList, RerunOp, RerunReport, Store, Tag,
+    drive_rerun, join_out_dir,
 };
 
 use crate::pool::{DriverError, Pool, io_error};
@@ -256,6 +257,174 @@ fn reader_out_dir(smelt_dir: &Path, package: &str) -> PathBuf {
     smelt_dir.join("build-out").join(package)
 }
 
+/// One build dependency a package's `[build-dependencies]` declares as a
+/// path dependency (the §3.2 slice: the vendored-fixture shape — a registry
+/// build dependency's source is not in the checkout, so there is nothing to
+/// compile and the resolver refuses honestly rather than guessing).
+#[derive(Clone, Debug)]
+pub struct BuildDepPlan {
+    /// The crate name the `--extern` binds the compiled rlib under.
+    pub name: String,
+    /// The absolute source dir the manifest's `path` resolved to.
+    pub source: PathBuf,
+    /// The `[package].edition` the dep's manifest declares (`2015` default).
+    pub edition: String,
+    /// The names of the path deps this dep's own `[dependencies]` declare
+    /// (compiled first, so the `--extern` list is dependency-first).
+    pub deps: Vec<String>,
+}
+
+/// Parse one manifest's `[package]` name/edition and the path-dep names of
+/// one dependency table. Returns `(name, edition, path-dep names)`.
+fn parse_dep_manifest(manifest_dir: &Path) -> Result<(String, String, Vec<String>), DriverError> {
+    let manifest_path = manifest_dir.join("Cargo.toml");
+    let bytes = fs::read(&manifest_path)
+        .map_err(|error| io_error(&format!("reading {}", manifest_path.display()), &error))?;
+    let table: toml::Table = String::from_utf8_lossy(&bytes).parse().map_err(|error| {
+        DriverError::Io(format!("{} is not TOML: {error}", manifest_path.display()))
+    })?;
+    let package = table
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| {
+            DriverError::Io(format!("{} carries no [package]", manifest_path.display()))
+        })?;
+    let name = package
+        .get("name")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| {
+            DriverError::Io(format!(
+                "{} carries no package name",
+                manifest_path.display()
+            ))
+        })?
+        .to_owned();
+    let edition = package
+        .get("edition")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("2015")
+        .to_owned();
+    let path_deps = table
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .map(|deps| {
+            deps.iter()
+                .filter_map(|(dep_name, value)| {
+                    value
+                        .as_table()
+                        .and_then(|decl| decl.get("path"))
+                        .and_then(toml::Value::as_str)
+                        .map(|_| dep_name.clone())
+                })
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default();
+    Ok((name, edition, path_deps))
+}
+
+/// Resolve the path-dependency graph a package's `[build-dependencies]`
+/// declares, dependencies-first so the compile order links. Registry build
+/// dependencies (a version request with no `path`) are refused honestly:
+/// their source is not in the checkout, and §3.2's compile is a real rustc
+/// invocation that needs real sources — the vendored-fixture shape carries
+/// path deps.
+///
+/// # Errors
+///
+/// Returns [`DriverError::Io`] when a manifest is unreadable or a build
+/// dependency is not a path dependency.
+pub(crate) fn resolve_build_deps(
+    root: &Path,
+    package: &str,
+) -> Result<Vec<BuildDepPlan>, DriverError> {
+    let manifest_dir = root.join(package);
+    let manifest_path = manifest_dir.join("Cargo.toml");
+    let bytes = fs::read(&manifest_path)
+        .map_err(|error| io_error(&format!("reading {}", manifest_path.display()), &error))?;
+    let table: toml::Table = String::from_utf8_lossy(&bytes).parse().map_err(|error| {
+        DriverError::Io(format!("{} is not TOML: {error}", manifest_path.display()))
+    })?;
+    let build_deps = table
+        .get("build-dependencies")
+        .and_then(toml::Value::as_table);
+    let Some(build_deps) = build_deps else {
+        return Ok(Vec::new());
+    };
+    // Depth-first resolution: each dep's manifest declares its own path
+    // deps; a node is planned after its dependencies and never twice.
+    let mut order: Vec<BuildDepPlan> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (dep_name, value) in build_deps {
+        let Some(path) = value
+            .as_table()
+            .and_then(|decl| decl.get("path"))
+            .and_then(toml::Value::as_str)
+        else {
+            return Err(DriverError::Io(format!(
+                "the build dependency {dep_name} of {package} is not a path dependency (the \
+                 §3.2 build-dep compile needs real sources in the checkout)"
+            )));
+        };
+        resolve_build_dep(&manifest_dir.join(path), &mut order, &mut seen)?;
+    }
+    Ok(order)
+}
+
+/// One depth-first node of the build-dependency walk: resolve the dep's
+/// manifest, plan its own path deps first, then file the dep itself. Dedup
+/// is by crate name (two packages declaring the same dep compile it once).
+fn resolve_build_dep(
+    source: &Path,
+    order: &mut Vec<BuildDepPlan>,
+    seen: &mut BTreeSet<String>,
+) -> Result<(), DriverError> {
+    let canonical = source
+        .canonicalize()
+        .map_err(|error| io_error(&format!("resolving {}", source.display()), &error))?;
+    let (name, edition, path_deps) = parse_dep_manifest(&canonical)?;
+    if seen.contains(&name) {
+        return Ok(());
+    }
+    seen.insert(name.clone());
+    for dep_name in &path_deps {
+        // A dep's own path dep resolves relative to the dep's manifest dir.
+        let dep_source = dep_path_of(&canonical, dep_name)?;
+        resolve_build_dep(&dep_source, order, seen)?;
+    }
+    order.push(BuildDepPlan {
+        name,
+        source: canonical,
+        edition,
+        deps: path_deps,
+    });
+    Ok(())
+}
+
+/// The source dir one named path dependency of the manifest at `dir`
+/// resolves to.
+fn dep_path_of(dir: &Path, dep_name: &str) -> Result<PathBuf, DriverError> {
+    let manifest_path = dir.join("Cargo.toml");
+    let bytes = fs::read(&manifest_path)
+        .map_err(|error| io_error(&format!("reading {}", manifest_path.display()), &error))?;
+    let table: toml::Table = String::from_utf8_lossy(&bytes).parse().map_err(|error| {
+        DriverError::Io(format!("{} is not TOML: {error}", manifest_path.display()))
+    })?;
+    let path = table
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .and_then(|deps| deps.get(dep_name))
+        .and_then(toml::Value::as_table)
+        .and_then(|decl| decl.get("path"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| {
+            DriverError::Io(format!(
+                "{} names no path dependency {dep_name}",
+                manifest_path.display()
+            ))
+        })?;
+    Ok(dir.join(path))
+}
+
 /// The host binary path the worker compiles `build.rs` to.
 #[must_use]
 fn host_bin_path(smelt_dir: &Path, package: &str) -> PathBuf {
@@ -432,9 +601,47 @@ pub(crate) struct BuildScriptExec<'a> {
     pub incremental: &'a Path,
     /// How many workers the compile pool may hold.
     pub worker_count: usize,
+    /// The profile the build rides: the `OPT_LEVEL`/`DEBUG` facts the
+    /// sandboxed spawn carries (a `cc`-crate build dependency reads both —
+    /// §3.2's "the cargo manifest dir and package facts only" whitelist
+    /// carries the target facts cargo would provide).
+    pub profile: Profile,
     /// The real `cc` compiler the §3.3 shim delegates to on a cache miss
     /// (W33). Resolved through `PATH`; defaults to `cc`.
     pub cc: &'a str,
+}
+
+/// The host triple the sandboxed spawn's `TARGET`/`HOST` facts carry: one
+/// `rustc -vV` per process, cached. Real cargo derives the build-script
+/// env's target facts the same way, and a `cc`-crate build dependency reads
+/// them to configure its compile — the §3.2 whitelist names "the cargo
+/// manifest dir and package facts", and the target facts are package facts.
+///
+/// # Errors
+///
+/// Returns [`DriverError::Io`] when `rustc` cannot be run (the driver
+/// always runs under a toolchain that ships it) or its verbose header
+/// carries no `host:` line.
+fn host_triple() -> Result<&'static str, DriverError> {
+    static HOST: OnceLock<Result<String, String>> = OnceLock::new();
+    let triple = HOST.get_or_init(|| {
+        let output = Command::new("rustc")
+            .arg("-vV")
+            .output()
+            .map_err(|error| format!("running rustc -vV: {error}"))?;
+        if !output.status.success() {
+            return Err(format!("rustc -vV exited {}", output.status));
+        }
+        String::from_utf8(output.stdout)
+            .map_err(|error| format!("rustc -vV printed non-UTF-8 output: {error}"))?
+            .lines()
+            .find_map(|line| line.strip_prefix("host: ").map(ToOwned::to_owned))
+            .ok_or_else(|| "rustc -vV carried no `host:` line".to_owned())
+    });
+    match triple {
+        Ok(triple) => Ok(triple.as_str()),
+        Err(message) => Err(DriverError::Io(message.clone())),
+    }
 }
 
 /// Returns [`DriverError::Worker`] when the build-script compile fails,
@@ -471,6 +678,18 @@ pub(crate) fn execute(
     let reader_out = reader_out_dir(exec.smelt_dir, &plan.package);
 
     let (ran, new_prior) = if rerun {
+        // The build dependencies compile first (§3.2 slice): every path
+        // dependency the package's `[build-dependencies]` declares — and
+        // their own path deps, dependencies-first — compiles to a host rlib
+        // through a real worker, and the `--extern` pairs bind them into
+        // the script compile. The reuse path skips the walk: the deps ride
+        // the script's own lifecycle (they only matter when the script
+        // runs, and the fixture pins them vendored).
+        let build_deps = resolve_build_deps(exec.root, &plan.package)?;
+        let mut externs: Vec<(String, PathBuf)> = Vec::new();
+        for dep in &build_deps {
+            externs.push(compile_build_dep(dep, &externs, exec, arena)?);
+        }
         // Compile build.rs to a host binary through a real worker (stock
         // rustc, the same compiler_entrypoint loop every lib unit rides).
         let host_bin = host_bin_path(exec.smelt_dir, &plan.package);
@@ -483,6 +702,7 @@ pub(crate) fn execute(
             exec.worker_count,
             &host_bin,
             exec.incremental,
+            &externs,
         )?;
         // SPAWN the host binary as a real sandboxed process: a fresh
         // OUT_DIR temp dir, a restricted env, a captured stdout.
@@ -562,20 +782,40 @@ fn compile_script(
     worker_count: usize,
     host_bin: &Path,
     incremental: &Path,
+    build_dep_externs: &[(String, PathBuf)],
 ) -> Result<(), DriverError> {
     let mut pool = Pool::new(driver, arena_path, incremental, worker_count.max(1));
+    let mut args = vec![
+        "--edition=2021".to_owned(),
+        "--crate-name".to_owned(),
+        format!("{}_build", plan.package.replace('-', "_")),
+        "--crate-type".to_owned(),
+        "bin".to_owned(),
+        "--emit=link".to_owned(),
+        "-o".to_owned(),
+        host_bin.display().to_string(),
+    ];
+    // The §3.2 build-dependency slice: each compiled build dep binds as a
+    // plain `--extern`, so a `cc`-crate build dependency's `cc::Build`
+    // resolves against the rlib the worker just produced.
+    for (name, rlib) in build_dep_externs {
+        args.push("--extern".to_owned());
+        args.push(format!("{name}={}", rlib.display()));
+    }
+    // The build-deps dir joins the search path so a dep's own dependencies
+    // (e.g. `cc`'s `shlex`) resolve to the rlibs this build compiled, not a
+    // same-named artifact the sysroot carries. The host binary lives under
+    // `<smelt_dir>/build-host/`, so its grandparent is the smelt dir the
+    // build-deps dir sits beside.
+    let deps_dir = match host_bin.parent().and_then(Path::parent) {
+        Some(dir) => dir.join("build-deps"),
+        None => PathBuf::from("build-deps"),
+    };
+    args.push("-L".to_owned());
+    args.push(format!("dependency={}", deps_dir.display()));
+    args.push(plan.script_name.display().to_string());
     let job = Job {
-        args: vec![
-            "--edition=2021".to_owned(),
-            "--crate-name".to_owned(),
-            format!("{}_build", plan.package.replace('-', "_")),
-            "--crate-type".to_owned(),
-            "bin".to_owned(),
-            "--emit=link".to_owned(),
-            "-o".to_owned(),
-            host_bin.display().to_string(),
-            plan.script_name.display().to_string(),
-        ],
+        args,
         sources: BTreeMap::from([(plan.script_name.clone(), plan.script_key)]),
         outputs: vec![host_bin.to_path_buf()],
         plugin: None,
@@ -610,6 +850,158 @@ fn compile_script(
     }
 }
 
+/// Compile one build dependency to a host rlib through a real worker (the
+/// §3.2 build-dependency slice): every `.rs` under the dep's `src/`
+/// registers into the session VFS (a real crate's `mod` tree), the crate
+/// root compiles from its real path, and the already-compiled deps bind as
+/// `--extern` pairs so a `cc`-crate chain links in dependency order. The
+/// rlib lands under `build-deps/` beside the build-host binaries.
+///
+/// # Errors
+///
+/// Returns [`DriverError::Worker`] when the dep compile fails and
+/// [`DriverError::Io`] when a source is unreadable or a store insert fails.
+fn compile_build_dep(
+    dep: &BuildDepPlan,
+    compiled_externs: &[(String, PathBuf)],
+    exec: &BuildScriptExec<'_>,
+    arena: &mut MappedStore,
+) -> Result<(String, PathBuf), DriverError> {
+    // The manifest's package name spells dashes; the crate name rustc binds
+    // (and the extern name a dependent compiles against) is the `-`→`_`
+    // form — the same normalization cargo's build-dependency compilation
+    // applies.
+    let crate_name = dep.name.replace('-', "_");
+    let out = exec
+        .smelt_dir
+        .join("build-deps")
+        .join(format!("lib{crate_name}.rlib"));
+    fs::create_dir_all(out.parent().expect("the build-deps path has a parent"))
+        .map_err(|error| io_error("the build-deps dir failed", &error))?;
+    // Register every `.rs` the dep's src/ carries, keyed by content. A dep
+    // that never opens a module file records no read, so registering the
+    // whole tree is honest: the VFS only serves what the compile opens.
+    let src_dir = dep.source.join("src");
+    let mut sources: BTreeMap<PathBuf, Key> = BTreeMap::new();
+    for (path, bytes) in collect_rs_sources(&src_dir)? {
+        let key = Key::of(&bytes);
+        if !arena.contains(&key)? {
+            arena.insert(key, Tag::Blob.pack(false), &bytes)?;
+        }
+        sources.insert(path, key);
+    }
+    // The worker materializes out of the committed generation (§2.2.1): the
+    // dep sources just inserted must seal before the pool's workers reopen
+    // the arena. The commit is the publication point — an uncommitted
+    // record is invisible to `Store::get` (INV-05), never half-served.
+    arena.commit()?;
+    arena.flush()?;
+    let root = src_dir.join("lib.rs");
+    if !sources.contains_key(&root) {
+        return Err(DriverError::Io(format!(
+            "the build dependency {} carries no src/lib.rs",
+            dep.name
+        )));
+    }
+    let mut args = vec![
+        format!("--edition={}", dep.edition),
+        "--crate-name".to_owned(),
+        crate_name.clone(),
+        "--crate-type".to_owned(),
+        "rlib".to_owned(),
+        "--emit=link".to_owned(),
+        // The metadata tag disambiguates the dep's rlib from any same-named
+        // artifact the sysroot ships (the pinned nightly's rustlib carries a
+        // `shlex` rmeta for its own tools — an empty-metadata dep compile
+        // collides and the loader serves the sysroot's copy, E0460). The
+        // tag is stable per crate, so the recorded dependency hash matches
+        // across the dep's compile and every dependent's compile.
+        "-C".to_owned(),
+        format!("metadata=smelt-builddep-{crate_name}"),
+        "-o".to_owned(),
+        out.display().to_string(),
+    ];
+    for (name, rlib) in compiled_externs {
+        args.push("--extern".to_owned());
+        args.push(format!("{name}={}", rlib.display()));
+    }
+    args.push(root.display().to_string());
+    let job = Job {
+        args,
+        sources,
+        outputs: vec![out.clone()],
+        plugin: None,
+        env: BTreeMap::new(),
+    };
+    let mut pool = Pool::new(
+        exec.driver,
+        exec.arena_path,
+        exec.incremental,
+        exec.worker_count.max(1),
+    );
+    pool.send(0, &job)?;
+    let outcome = loop {
+        if let Some((0, result)) = pool.poll(POLL_TICK) {
+            break result.map_err(|error| io_error("the build-dep worker died", &error))?;
+        }
+    };
+    pool.shutdown()?;
+    match outcome {
+        Outcome::Ok(report) => {
+            if report.outputs.iter().any(|path| path == &out) {
+                Ok((crate_name, out))
+            } else {
+                Err(DriverError::Worker(format!(
+                    "the build dependency {} compiled but produced no rlib",
+                    dep.name
+                )))
+            }
+        }
+        Outcome::Fallback(reason) => Err(DriverError::Worker(format!(
+            "the build dependency {} fell back unexpectedly: {reason}",
+            dep.name
+        ))),
+        Outcome::Err(message) => Err(DriverError::Worker(format!(
+            "the build dependency {} failed to compile: {message}",
+            dep.name
+        ))),
+    }
+}
+
+/// Every file under `dir`, recursively, with its bytes — the full read
+/// surface a build dependency's compile may open: the `mod` tree's `.rs`
+/// files, and the non-Rust files a source embeds (`cc` ships its C probe
+/// templates beside its lib and `include_bytes!`s them). A file the compile
+/// never opens records no read, so registering the whole tree is honest —
+/// the VFS only serves what the session opens.
+///
+/// # Errors
+///
+/// Returns the walk's IO failure.
+fn collect_rs_sources(dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>, DriverError> {
+    let mut found = Vec::new();
+    walk_rs(dir, &mut found)?;
+    Ok(found)
+}
+
+fn walk_rs(dir: &Path, found: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<(), DriverError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|error| io_error(&format!("walking {}", dir.display()), &error))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| io_error(&format!("walking {}", dir.display()), &error))?;
+        let path = entry.path();
+        if path.is_dir() {
+            walk_rs(&path, found)?;
+        } else {
+            let bytes = fs::read(&path)
+                .map_err(|error| io_error(&format!("reading {}", path.display()), &error))?;
+            found.push((path, bytes));
+        }
+    }
+    Ok(())
+}
+
 /// Spawn the compiled build-script binary as a real sandboxed process: a
 /// fresh `OUT_DIR`, a restricted env (the cargo manifest dir and package
 /// facts only), the package dir as the cwd (so relative
@@ -625,6 +1017,16 @@ fn spawn_script(
     exec: &BuildScriptExec<'_>,
 ) -> Result<String, DriverError> {
     let manifest_dir = exec.root.join(&plan.package);
+    // The target facts cargo provides a real build script: the host triple
+    // (one `rustc -vV` per process, cached) and the profile's opt/debug. A
+    // `cc`-crate build dependency reads all four to configure its compile;
+    // without them the crate's own facts fail to resolve (§3.2 whitelist
+    // fidelity: the facts are cargo's build-script surface, not a leak).
+    let host = host_triple()?;
+    let (opt_level, debug) = match exec.profile {
+        Profile::Dev => ("0", "true"),
+        Profile::Release => ("2", "false"),
+    };
     let mut command = Command::new(host_bin);
     command
         .current_dir(&manifest_dir)
@@ -636,6 +1038,10 @@ fn spawn_script(
         .env("CARGO_MANIFEST_DIR", &manifest_dir)
         .env("CARGO_PKG_NAME", &plan.package)
         .env("CARGO_PKG_VERSION", "0.0.0")
+        .env("TARGET", host)
+        .env("HOST", host)
+        .env("OPT_LEVEL", opt_level)
+        .env("DEBUG", debug)
         .env("PATH", "/usr/bin:/bin");
     // §3.3 W33: inject the `cc`-shim as `CC` so the build script's `cc`-crate
     // build dependency routes every native compile through the CAS. The shim
