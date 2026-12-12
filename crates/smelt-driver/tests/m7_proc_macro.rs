@@ -331,6 +331,107 @@ fn the_sandbox_key_folds_the_macro_dylib_content_and_recorded_reads() {
     );
 }
 
+/// The manifest-reading macro's source: the derive reads its own crate's
+/// manifest at compile time (`include_str!("../Cargo.toml")` — the §3.1
+/// shape forge's `loads_manifest_reader` names; the read lands in the
+/// worker's VFS because the compile job registers the manifest beside the
+/// source). The expansion embeds a fact from the manifest, so the manifest
+/// is a real input the result key must account for.
+const MANIFEST_READING_MACRO_LIB: &str = "\
+use proc_macro::TokenStream;\n\
+\n\
+const MANIFEST: &str = include_str!(\"../Cargo.toml\");\n\
+\n\
+#[proc_macro_derive(Greet)]\n\
+pub fn greet_derive(_input: TokenStream) -> TokenStream {\n\
+    let lines = MANIFEST.lines().count();\n\
+    format!(\"impl Greet for () {{ fn greet(&self) -> &'static str {{ \\\"manifest has {lines} lines\\\" }} }}\")\n\
+        .parse()\n\
+        .unwrap()\n\
+}\n";
+
+/// The checkout-local clause a manifest-reading macro trips (§3.1, quoted in
+/// the W34 deliverable line): "A crate that loads a manifest-reading macro
+/// is keyed checkout-local (forge's `loads_manifest_reader`)." Two
+/// checkouts holding byte-identical content must get distinct expansion
+/// keys — one checkout's expansion is never served to another whose
+/// manifest differs — while a plain macro's expansion stays content-only
+/// reusable across checkouts. The driver's real path owns the
+/// classification: the recorded reads say whether the macro read its
+/// manifest, and the workspace root is the checkout identity the key folds
+/// in.
+#[test]
+fn a_manifest_reading_macro_keys_checkout_local_a_plain_macro_stays_content_only() {
+    // The manifest-reading fixture, byte-identical, in two checkouts.
+    let dir_a = scratch("manifest-a");
+    let dir_b = scratch("manifest-b");
+    write_fixture(&dir_a, MANIFEST_READING_MACRO_LIB);
+    write_fixture(&dir_b, MANIFEST_READING_MACRO_LIB);
+
+    let build_a = run_build(&request(&dir_a)).expect("checkout a's first build succeeds");
+    let pm_a = build_a
+        .proc_macros
+        .iter()
+        .find(|pm| pm.package == "macrocrate")
+        .expect("the manifest-reading macro row is present");
+    assert!(pm_a.ran, "checkout a compiles the macro dylib");
+
+    // The manifest read is recorded: the compile job registers the manifest
+    // beside the source, the VFS served it, and §3.1's "every read they
+    // perform is recorded" puts its content key in the ledger.
+    let manifest_key = Key::of(
+        fs::read(dir_a.join("macrocrate/Cargo.toml"))
+            .unwrap()
+            .as_slice(),
+    );
+    assert!(
+        pm_a.reads
+            .group(smelt_cas::Group::Source)
+            .contains(&manifest_key),
+        "the manifest the macro reads is in the recorded read-list: {:?}",
+        pm_a.reads.group(smelt_cas::Group::Source),
+    );
+
+    let build_b = run_build(&request(&dir_b)).expect("checkout b's first build succeeds");
+    let pm_b = build_b
+        .proc_macros
+        .iter()
+        .find(|pm| pm.package == "macrocrate")
+        .expect("the manifest-reading macro row is present");
+    assert!(pm_b.ran, "checkout b compiles its own macro dylib");
+    assert_ne!(
+        pm_a.key, pm_b.key,
+        "two checkouts of a manifest-reading macro key the expansion checkout-local (§3.1)"
+    );
+
+    // The control half of the clause: a plain macro (no manifest read) keys
+    // content-only, so byte-identical checkouts share one expansion key.
+    let plain_a = scratch("plain-a");
+    let plain_b = scratch("plain-b");
+    write_fixture(&plain_a, MACRO_LIB);
+    write_fixture(&plain_b, MACRO_LIB);
+    let plain_build_a = run_build(&request(&plain_a)).expect("plain a builds");
+    let plain_build_b = run_build(&request(&plain_b)).expect("plain b builds");
+    let plain_pm_a = plain_build_a
+        .proc_macros
+        .iter()
+        .find(|pm| pm.package == "macrocrate")
+        .expect("the plain macro row is present");
+    let plain_pm_b = plain_build_b
+        .proc_macros
+        .iter()
+        .find(|pm| pm.package == "macrocrate")
+        .expect("the plain macro row is present");
+    assert_eq!(
+        plain_pm_a.key, plain_pm_b.key,
+        "a plain macro's expansion stays content-only reusable across checkouts (§3.1)"
+    );
+
+    for dir in [dir_a, dir_b, plain_a, plain_b] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[test]
 fn the_proc_macro_outcome_record_roundtrips_through_the_ledger() {
     // The proc-macro prior ledger (§3.1 "key by content + recorded reads")
