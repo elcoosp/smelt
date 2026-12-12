@@ -1,15 +1,19 @@
 //! The `smelt-driver` binary: `worker` mode runs the persistent compile
-//! loop over stdin/stdout; every other invocation prints the usage. The
-//! loop lives in the library ([`smelt_driver::worker`]) so the pool's
-//! protocol tests and this process share one implementation.
+//! loop over stdin/stdout; `cc-shim` mode is the §3.3 `CC` wrapper the
+//! driver injects into a build-script spawn so the `cc`-crate build
+//! dependency routes every native compile through the CAS (W33); every
+//! other invocation prints the usage. The loops live in the library
+//! ([`smelt_driver::worker`], [`smelt_driver::native`]) so the pool's
+//! protocol tests, the native acceptance tests, and this process share one
+//! implementation.
 //!
 //! The `extern crate` block below is load-bearing, not decoration: the
 //! sysroot ships the rustc private crates as dynamic libraries, and the
 //! dedup at link time only resolves them once the *binary* declares them
 //! (a lib-only reference leaves the driver's `std` double-counted and the
 //! link fails with "cannot satisfy dependencies so `std` only shows up
-//! once"). Every binary that links `smelt_driver` — the worker, the `smelt`
-//! CLI, each integration test — repeats this block.
+//! once"). Every binary that links `smelt_driver` — the worker, the `cc`
+//! shim, the `smelt` CLI, each integration test — repeats this block.
 
 #![feature(rustc_private)]
 
@@ -21,26 +25,72 @@ extern crate rustc_span;
 extern crate rustc_target;
 
 use std::io::{stdin, stdout};
+use std::path::PathBuf;
+use std::process::ExitCode;
 
-fn main() {
-    let mode = std::env::args().nth(1);
-    if let Some("worker") = mode.as_deref() {
-        let env = match smelt_driver::worker::WorkerEnv::from_process_env() {
-            Ok(env) => env,
-            Err(message) => {
-                eprintln!("{message}");
-                std::process::exit(2);
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    let mode = args.next();
+    match mode.as_deref() {
+        Some("worker") => {
+            let env = match smelt_driver::worker::WorkerEnv::from_process_env() {
+                Ok(env) => env,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return ExitCode::from(2);
+                }
+            };
+            // `Stdin` is already buffered; its lock is the `BufRead` the loop
+            // drives.
+            let code = smelt_driver::worker::run_worker(&mut stdin().lock(), &mut stdout(), &env);
+            ExitCode::from(u8::try_from(code).unwrap_or(1))
+        }
+        Some("cc-shim") => {
+            // §3.3 W33: the `CC` wrapper the driver injects as
+            // `CC=<driver> cc-shim <arena> <records> <compiler>`. The
+            // build-script spawn's `cc`-crate calls `$CC <args>`, so argv
+            // here is `<arena> <records> <compiler> <cc args…>`. The shim
+            // parses the cc argv, drives `smelt_driver::native::run_shim`,
+            // and exits with the real cc's status on a miss or 0 on a hit.
+            let arena = args.next();
+            let records = args.next();
+            let compiler = args.next();
+            let cc_args: Vec<String> = args.collect();
+            let (Some(arena), Some(records), Some(compiler)) = (arena, records, compiler) else {
+                eprintln!(
+                    "smelt-driver cc-shim: usage: smelt-driver cc-shim <arena> <records> <compiler> <cc args…>"
+                );
+                return ExitCode::from(2);
+            };
+            let arena_path = PathBuf::from(arena);
+            let records_path = PathBuf::from(records);
+            let root = PathBuf::from(".");
+            let exec = smelt_driver::native::ShimExec {
+                arena_path: &arena_path,
+                records_path: &records_path,
+                compiler: compiler.as_str(),
+                root: &root,
+            };
+            match smelt_driver::native::run_shim(&cc_args, &exec) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("smelt-driver cc-shim: {error}");
+                    ExitCode::from(1)
+                }
             }
-        };
-        // `Stdin` is already buffered; its lock is the `BufRead` the loop
-        // drives.
-        let code = smelt_driver::worker::run_worker(&mut stdin().lock(), &mut stdout(), &env);
-        std::process::exit(code);
+        }
+        _ => {
+            eprintln!(
+                "smelt-driver — SMELT-CORE's resident compile driver (docs/ARCHITECTURE.md §2.3)"
+            );
+            eprintln!(
+                "usage: smelt-driver worker     # run the persistent worker loop (spawned by the pool)"
+            );
+            eprintln!(
+                "       smelt-driver cc-shim <arena> <records> <compiler> <cc args…>  # the §3.3 CC wrapper (W33)"
+            );
+            eprintln!("the coordinator side lives in the `smelt` CLI: `smelt build`");
+            ExitCode::from(2)
+        }
     }
-    eprintln!("smelt-driver — SMELT-CORE's resident compile driver (docs/ARCHITECTURE.md §2.3)");
-    eprintln!(
-        "usage: smelt-driver worker    # run the persistent worker loop (spawned by the pool)"
-    );
-    eprintln!("the coordinator side lives in the `smelt` CLI: `smelt build`");
-    std::process::exit(2);
 }
