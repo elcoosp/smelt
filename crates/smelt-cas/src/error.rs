@@ -98,3 +98,69 @@ impl From<std::io::Error> for Error {
         Self::Io(value.to_string())
     }
 }
+
+impl Error {
+    /// Whether the failure is store corruption: bytes that are torn,
+    /// inconsistent, or disagree with their key — the §2.1 CLI contract's
+    /// exit-3 class ("`3` store corruption detected (never serve wrong
+    /// bytes, INV-05)"). The corruption variant set is the one
+    /// `crates/smelt/src/gc.rs` classifies today; it lives here so every
+    /// consumer classifies identically instead of re-listing variants.
+    #[must_use]
+    pub fn is_corruption(&self) -> bool {
+        matches!(
+            self,
+            Self::Truncated
+                | Self::BadMagic
+                | Self::BadCrc
+                | Self::Integrity
+                | Self::WrongBytes
+                | Self::Torn
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    // §2.1's exit-3 class: torn or inconsistent bytes are corruption,
+    // reported never served (INV-05).
+    #[test]
+    fn the_corruption_class_is_exactly_the_torn_and_inconsistent_set() {
+        for error in [
+            Error::Truncated,
+            Error::BadMagic,
+            Error::BadCrc,
+            Error::Integrity,
+            Error::WrongBytes,
+            Error::Torn,
+        ] {
+            assert!(error.is_corruption(), "{error} must classify as corruption");
+        }
+    }
+
+    #[test]
+    fn refusals_that_served_no_corrupt_bytes_are_not_corruption() {
+        for error in [
+            Error::Align,
+            Error::Overflow,
+            Error::Sealed,
+            Error::Full,
+            Error::Machine,
+            Error::Signature,
+            Error::Expired,
+            Error::Recompute,
+            Error::Cold,
+            Error::Layout,
+            Error::NotFound,
+            Error::Conflict,
+            Error::Ssa,
+            Error::Pressure,
+            Error::Io("disk full".to_owned()),
+            Error::Ingest("no [package]".to_owned()),
+        ] {
+            assert!(!error.is_corruption(), "{error} must not be corruption");
+        }
+    }
+}
