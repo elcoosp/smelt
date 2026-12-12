@@ -373,6 +373,185 @@ fn the_inv01_missing_link_input_is_detected() {
     );
 }
 
+/// The vendored real `cc` crate the W33 acceptance line names ("a fixture
+/// crate using the `cc` build dependency"): the pinned upstream trees (cc
+/// 1.14.0, shlex 2.0.1, find-msvc-tools 0.1.18) ship under
+/// `vendor/cc_vendor` (the workspace root — cargo's conventional vendored
+/// dir, outside the crates the allow-scan audits), and the fixture's manifest carries them as
+/// path dependencies so the build resolves offline — the same real `cc`
+/// crate a registry build would compile, pinned for hermetic tests.
+const CC_VENDOR_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendor/cc_vendor");
+
+/// The reader manifest carrying the real `cc` build dependency (a path dep
+/// into the vendored tree — the test writes the absolute path in).
+fn cc_reader_manifest() -> String {
+    format!(
+        "[package]\nname = \"nativecrate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         build = \"build.rs\"\n\
+         [build-dependencies]\n\
+         cc = {{ path = \"{CC_VENDOR_DIR}/cc\" }}\n"
+    )
+}
+
+/// The `cc`-crate build script: declares its input (cargo tracks declared
+/// inputs only), then drives the real `cc` crate — whose tool detection,
+/// flag probes, and compile-to-object all route through the `$CC` shim the
+/// driver injected. The non-compile invocations (`--version` queries, `-E`
+/// probes with no `-o`) pass through to the real compiler; the compile is
+/// the §3.3 cache's noun.
+const CC_CRATE_BUILD_SCRIPT: &str = "\
+fn main() {\n\
+    println!(\"cargo:rerun-if-changed=src.c\");\n\
+    cc::Build::new()\n\
+        .file(\"src.c\")\n\
+        .flag(\"-O2\")\n\
+        .compile(\"native\");\n\
+}\n";
+
+/// Write the §3.3 fixture with the real `cc` build dependency into `dir`
+/// and resolve its lockfile offline (the vendored path-dep chain needs no
+/// registry).
+fn write_cc_crate_fixture(dir: &Path, c_source: &str) {
+    fs::write(dir.join("Cargo.toml"), ROOT_MANIFEST).unwrap();
+    let pkg = dir.join("nativecrate");
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(pkg.join("Cargo.toml"), cc_reader_manifest()).unwrap();
+    fs::write(pkg.join("build.rs"), CC_CRATE_BUILD_SCRIPT).unwrap();
+    fs::write(pkg.join("src/lib.rs"), READER_LIB).unwrap();
+    fs::write(pkg.join("src.c"), c_source).unwrap();
+    let resolved = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(dir)
+        .status()
+        .expect("cargo resolves the fixture lockfile");
+    assert!(resolved.success(), "the fixture lockfile resolves offline");
+}
+
+#[test]
+fn the_cc_crate_build_dependency_compiles_through_the_shim() {
+    // The W33 acceptance line, literally: "a fixture crate using the `cc`
+    // build dependency compiles a `.c` into a CAS-keyed `.o` linked into
+    // the rlib". The real `cc` crate drives `$CC` from inside the sandboxed
+    // build-script spawn: its tool queries pass through the shim, its
+    // compile routes through the §3.3 cache, and the reader links.
+    let dir = scratch("cccrate");
+    write_cc_crate_fixture(&dir, C_SOURCE);
+
+    let report = run_build(&request(&dir)).expect("the first build succeeds");
+    let script = report
+        .build_scripts
+        .iter()
+        .find(|s| s.package == "nativecrate")
+        .expect("the build script ran");
+    assert!(script.ran, "the first build spawns the cc-crate script");
+    let reader = report
+        .units
+        .iter()
+        .find(|unit| unit.name == "nativecrate")
+        .expect("the reader lib is scheduled");
+    assert!(reader.rebuilt, "a fresh build rebuilds the reader");
+    assert!(
+        reader.rlib.is_file(),
+        "the reader rlib landed: {}",
+        reader.rlib.display()
+    );
+    // The §3.3 surfaces: the arena holds the object records, the ledger
+    // holds the native priors — both written by the shim the real cc crate
+    // called.
+    assert!(
+        dir.join("target/smelt/arena.cas").is_file(),
+        "the arena the shim reopens landed"
+    );
+    assert!(
+        dir.join("target/smelt/records.cas").is_file(),
+        "the native ledger the shim wrote landed"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_cc_crate_second_build_reuses_without_rerunning_the_script() {
+    // The cc crate emits `rerun-if-env-changed` lines for its own facts and
+    // the fixture declares `rerun-if-changed=src.c`; with the declarations
+    // unchanged, `drive_rerun` reuses the cached run — the script is not
+    // respawned, so the real `cc` crate never re-invokes `$CC`, and nothing
+    // rebuilds.
+    let dir = scratch("ccreuse");
+    write_cc_crate_fixture(&dir, C_SOURCE);
+
+    let first = run_build(&request(&dir)).expect("the first build succeeds");
+    assert!(
+        first
+            .build_scripts
+            .iter()
+            .find(|s| s.package == "nativecrate")
+            .is_some_and(|s| s.ran),
+        "the first build spawns the cc-crate script"
+    );
+
+    let second = run_build(&request(&dir)).expect("the second build succeeds");
+    let script = second
+        .build_scripts
+        .iter()
+        .find(|s| s.package == "nativecrate")
+        .expect("the build script row is present");
+    assert!(
+        !script.ran,
+        "the second build does not respawn the cc-crate script (drive_rerun reuse)"
+    );
+    assert!(
+        second.units.iter().all(|unit| !unit.rebuilt),
+        "nothing rebuilds on the no-op path"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn editing_the_c_source_reruns_the_cc_crate_build_and_recompiles() {
+    // `src.c` is the declared `cargo:rerun-if-changed` input: editing it
+    // reruns the script, the real `cc` crate re-invokes `$CC`, the shim's
+    // cache misses (the source content key moved), a fresh `.o` lands in
+    // the CAS, and the reader rebuilds against it.
+    let dir = scratch("ccedit");
+    write_cc_crate_fixture(&dir, C_SOURCE);
+
+    let first = run_build(&request(&dir)).expect("the first build succeeds");
+    assert!(
+        first
+            .build_scripts
+            .iter()
+            .find(|s| s.package == "nativecrate")
+            .is_some_and(|s| s.ran),
+        "the first build spawns the cc-crate script"
+    );
+
+    let edited_c = "#include <stdint.h>\nint32_t native_value(void) { return 42; }\n";
+    fs::write(dir.join("nativecrate/src.c"), edited_c).unwrap();
+    let second = run_build(&request(&dir)).expect("the edit build succeeds");
+    let script = second
+        .build_scripts
+        .iter()
+        .find(|s| s.package == "nativecrate")
+        .expect("the build script row is present");
+    assert!(
+        script.ran,
+        "a declared-input edit reruns the cc-crate script (and the shim re-invokes cc)"
+    );
+    let reader = second
+        .units
+        .iter()
+        .find(|unit| unit.name == "nativecrate")
+        .expect("the reader lib is scheduled");
+    assert!(
+        reader.rebuilt,
+        "the reader rebuilds against the fresh native object"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn the_native_outcome_record_roundtrips_through_the_ledger() {
     // The native prior ledger (§3.3 "keyed by compiler + flags + source
