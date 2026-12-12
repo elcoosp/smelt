@@ -416,9 +416,14 @@ pub(crate) struct BuildScriptExec<'a> {
     /// inputs from, relative to its package).
     pub root: &'a Path,
     /// The shared CAS arena file path the build-script compile's worker
-    /// reopens.
+    /// reopens, and the §3.3 `cc`-shim reopens to store/restore native
+    /// objects (W33).
     pub arena_path: &'a Path,
-    /// The driver binary to spawn the compile worker from.
+    /// The records store file path the §3.3 `cc`-shim's native ledger lives
+    /// in (W33).
+    pub records_path: &'a Path,
+    /// The driver binary to spawn the compile worker from, and the `cc-shim`
+    /// subcommand the build-script spawn's `CC` env points at (W33).
     pub driver: &'a Path,
     /// The build dir (`<root>/target/smelt`) the host binary, the temp
     /// `OUT_DIR`, and the canonical reader `OUT_DIR` live under.
@@ -427,6 +432,9 @@ pub(crate) struct BuildScriptExec<'a> {
     pub incremental: &'a Path,
     /// How many workers the compile pool may hold.
     pub worker_count: usize,
+    /// The real `cc` compiler the §3.3 shim delegates to on a cache miss
+    /// (W33). Resolved through `PATH`; defaults to `cc`.
+    pub cc: &'a str,
 }
 
 /// Returns [`DriverError::Worker`] when the build-script compile fails,
@@ -485,7 +493,7 @@ pub(crate) fn execute(
         ));
         fs::create_dir_all(&out_dir_tmp)
             .map_err(|error| io_error("the build-script OUT_DIR failed", &error))?;
-        let stdout = spawn_script(&host_bin, &out_dir_tmp, plan, exec.root)?;
+        let stdout = spawn_script(&host_bin, &out_dir_tmp, plan, exec)?;
         let directives = parse_directives(&stdout);
         // Harvest the OUT_DIR contents into the CAS (content-addressed),
         // and compute the digest that joins the reader's key.
@@ -606,15 +614,19 @@ fn compile_script(
 /// fresh `OUT_DIR`, a restricted env (the cargo manifest dir and package
 /// facts only), the package dir as the cwd (so relative
 /// `cargo:rerun-if-changed` paths and the script's own file reads resolve),
-/// and a captured stdout. Returns the stdout the script printed.
+/// and a captured stdout. The §3.3 `cc`-shim env (W33) is injected when the
+/// exec carries the CAS paths, so a build script whose `cc`-crate build
+/// dependency compiles a `.c` routes every native compile through the CAS.
+/// Returns the stdout the script printed.
 fn spawn_script(
     host_bin: &Path,
     out_dir: &Path,
     plan: &BuildScriptPlan,
-    root: &Path,
+    exec: &BuildScriptExec<'_>,
 ) -> Result<String, DriverError> {
-    let manifest_dir = root.join(&plan.package);
-    let output = Command::new(host_bin)
+    let manifest_dir = exec.root.join(&plan.package);
+    let mut command = Command::new(host_bin);
+    command
         .current_dir(&manifest_dir)
         .env_clear()
         // The sandboxed whitelist (§3.2 "Run sandboxed"): the OUT_DIR the
@@ -624,7 +636,16 @@ fn spawn_script(
         .env("CARGO_MANIFEST_DIR", &manifest_dir)
         .env("CARGO_PKG_NAME", &plan.package)
         .env("CARGO_PKG_VERSION", "0.0.0")
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", "/usr/bin:/bin");
+    // §3.3 W33: inject the `cc`-shim as `CC` so the build script's `cc`-crate
+    // build dependency routes every native compile through the CAS. The shim
+    // reopens the arena (to store/restore the `.o`) and the records store
+    // (the native ledger), and delegates to the real `cc` on a cache miss.
+    let shim = crate::native::shim_env(exec.driver, exec.arena_path, exec.records_path, exec.cc);
+    for (name, value) in shim {
+        command.env(name, value);
+    }
+    let output = command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .output()
