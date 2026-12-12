@@ -24,6 +24,10 @@
 //!   `smelt_cas::drive_rerun` with a compiled host binary, a sandboxed
 //!   spawn, `cargo:` directive parsing, CAS-cached `OUT_DIR`, and the
 //!   reader-key join (W32).
+//! * [`native`] — the §3.3 `cc` native objects execution half: a `CC`
+//!   wrapper shim the driver injects into the build-script env, wrapping
+//!   `smelt_cas::drive_native` with a real `cc` delegation, a CAS-keyed
+//!   `.o`, and a copy-only restore for mutable objects (W33).
 //! * [`speculate`] — the idle-worker front-end session the §1.4 `smelt
 //!   watch` lifecycle speculates the edited item on (§1.4 2b, W30): one
 //!   real worker process, one stock FE attempt, the session's read-list
@@ -41,6 +45,7 @@
 //! [`worker`]: crate::worker
 //! [`pool`]: crate::pool
 //! [`build_script`]: crate::build_script
+//! [`native`]: crate::native
 //! [`speculate`]: crate::speculate
 
 #![feature(rustc_private)]
@@ -55,6 +60,7 @@ extern crate rustc_target;
 
 pub mod build_script;
 pub mod metadata;
+pub mod native;
 pub mod pool;
 pub mod proto;
 pub mod sched;
@@ -63,10 +69,11 @@ pub mod vfs;
 pub mod worker;
 
 pub use build_script::{BuildScriptOutcome, BuildScriptPlan, BuildScriptPrior};
+pub use native::{NativeOutcome, NativePrior, parse_cc_argv, shim_env};
 pub use pool::{
-    BuildReport, BuildRequest, BuildScriptLine, Certificate, DriverError, GenerationRecord, Pool,
-    UnitOutcome, UnitRecord, UnitWhy, WhySummary, generation_certificate,
-    generation_certificate_key, incremental_root, run_build, run_why,
+    BuildReport, BuildRequest, Certificate, DriverError, GenerationRecord, Pool, UnitOutcome,
+    UnitRecord, UnitWhy, WhySummary, generation_certificate, generation_certificate_key,
+    incremental_root, run_build, run_why,
 };
 pub use sched::{SchedAudit, SchedRun, SchedTrace, SchedViolation, speculation_fresh};
 pub use speculate::{SpeculationOutcome, speculate_unit};
