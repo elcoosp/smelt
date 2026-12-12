@@ -30,6 +30,7 @@ use smelt::run;
 use smelt::test;
 use smelt::watch;
 use smelt::why;
+use smelt_driver::DriverError;
 
 fn main() {
     // The §1.4 fork-server mode (`smelt fork-server`): the resident
@@ -80,11 +81,19 @@ fn dispatch(argv: &[OsString]) -> i32 {
         Command::Build {
             release: false,
             json: false,
-        } => exit_for(build::run(), false),
+        } => {
+            let report = build::run();
+            let corruption = report.as_ref().is_err_and(DriverError::is_corruption);
+            exit_for(report, corruption)
+        }
         Command::Build {
             release: false,
             json: true,
-        } => exit_for(build::run_json(), false),
+        } => {
+            let report = build::run_json();
+            let corruption = report.as_ref().is_err_and(DriverError::is_corruption);
+            exit_for(report, corruption)
+        }
         Command::Build {
             release: true,
             json: false,
@@ -96,11 +105,19 @@ fn dispatch(argv: &[OsString]) -> i32 {
         Command::Why {
             package,
             json: false,
-        } => exit_for(why::run(package.as_deref()), false),
+        } => {
+            let report = why::run(package.as_deref());
+            let corruption = report.as_ref().is_err_and(DriverError::is_corruption);
+            exit_for(report, corruption)
+        }
         Command::Why {
             package,
             json: true,
-        } => exit_for(why::run_json(package.as_deref()), false),
+        } => {
+            let report = why::run_json(package.as_deref());
+            let corruption = report.as_ref().is_err_and(DriverError::is_corruption);
+            exit_for(report, corruption)
+        }
         Command::Run => exit_for(run::run(), false),
         Command::Gc => {
             let report = gc::run();
