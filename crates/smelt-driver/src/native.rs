@@ -347,18 +347,10 @@ pub fn parse_cc_argv(args: &[String]) -> Result<CcArgv, String> {
             output = Some(PathBuf::from(value));
         } else if arg.starts_with("-o") && arg.len() > 2 {
             output = Some(PathBuf::from(&arg[2..]));
-        } else if let Some(rest) = arg
-            .strip_suffix(".c")
-            .or_else(|| arg.strip_suffix(".cc"))
-            .or_else(|| arg.strip_suffix(".cpp"))
-        {
+        } else if is_source_path(arg) {
             // A bare `foo.c` is the source; a `-Dfoo.c` is not (it starts
             // with `-`).
-            if !rest.starts_with('-') && !arg.starts_with('-') {
-                source = Some(PathBuf::from(arg));
-            } else {
-                flags.push(arg.clone());
-            }
+            source = Some(PathBuf::from(arg));
         } else {
             flags.push(arg.clone());
         }
@@ -421,20 +413,105 @@ fn open_records(path: &Path) -> Result<FileStore, DriverError> {
     }
 }
 
-/// Run the `cc`-shim for one intercepted invocation: parse the argv, resolve
-/// the §3.3 decision, and either restore the cached object from the CAS (a
-/// hit, no real `cc` invoked) or delegate to the real `cc` and harvest the
-/// produced object into the CAS (a miss). The restore always picks
-/// [`Method::Copy`] — §3.3's "Cross-filesystem restores copy (no hardlink)
-/// for mutable objects".
+/// One `cc` invocation the shim intercepted, classified (§3.3): the clause
+/// keys *compilations* — "Native object compilations are content-addressed
+/// in the same CAS … keyed by compiler + flags + source content" — and a
+/// real `cc`-crate build dependency drives other invocations beside
+/// compiles: tool queries (`--version`), preprocessor expansions (`-E`),
+/// flag probes (`is_flag_supported` runs `$CC -c probe.c` with no `-o`).
+/// Compiles route through the CAS; everything else reaches the real
+/// compiler verbatim.
+#[derive(Clone, Debug)]
+pub enum ShimRoute {
+    /// A compile-to-object invocation: exactly one source, an `-o` target,
+    /// `-c` among the flags — the §3.3 cache's noun.
+    Compile(CcArgv),
+    /// Every other invocation — multi-source drives, links, queries,
+    /// probes — passes through to the real compiler untouched.
+    Passthrough,
+}
+
+/// The shim's answer for one intercepted invocation.
+#[derive(Clone, Debug)]
+pub enum ShimRun {
+    /// The shim handled the invocation (a cached restore or a real compile
+    /// the shim harvested); the outcome row is the §3.3 report row.
+    Native(NativeOutcome),
+    /// A non-compile invocation: the real compiler ran verbatim (stdio
+    /// inherited, so `--version` output and probe stdout/stderr reach the
+    /// caller) and exited with this status.
+    Passthrough(std::process::ExitStatus),
+}
+
+/// Route one intercepted `$CC` argv. A compile-to-object invocation parses
+/// to exactly one source with an `-o` target and `-c` among the flags;
+/// anything else — a second source in the argv, no `-o`, no `-c` — is not a
+/// native-object compilation the §3.3 clause keys, so it passes through.
+/// A malformed argv also passes through: the real compiler is the honest
+/// reporter of its own usage errors.
+#[must_use]
+pub fn route_cc_argv(args: &[String]) -> ShimRoute {
+    let source_count = args.iter().filter(|arg| is_source_path(arg)).count();
+    match parse_cc_argv(args) {
+        Ok(parsed) if source_count == 1 && parsed.flags.iter().any(|flag| flag == "-c") => {
+            ShimRoute::Compile(parsed)
+        }
+        _ => ShimRoute::Passthrough,
+    }
+}
+
+/// Whether an argv position names a C/C++ source the way [`parse_cc_argv`]
+/// sees one: a bare `.c`/`.cc`/`.cpp` path, never a flag's value (`-Dfoo.c`
+/// starts with `-`). Shared with the parser so the route and the parse
+/// agree on what a source is.
+fn is_source_path(arg: &str) -> bool {
+    let is_source = arg
+        .strip_suffix(".c")
+        .or_else(|| arg.strip_suffix(".cc"))
+        .or_else(|| arg.strip_suffix(".cpp"))
+        .is_some();
+    is_source && !arg.starts_with('-')
+}
+
+/// Run the `cc`-shim for one intercepted invocation: route the argv, then
+/// either delegate to the real `cc` verbatim (a passthrough, stdio
+/// inherited) or resolve the §3.3 decision and either restore the cached
+/// object from the CAS (a hit, no real `cc` invoked) or delegate to the
+/// real `cc` and harvest the produced object into the CAS (a miss). The
+/// restore always picks [`Method::Copy`] — §3.3's "Cross-filesystem
+/// restores copy (no hardlink) for mutable objects".
 ///
 /// # Errors
 ///
 /// Returns [`DriverError::Io`] when the arena or records store fails, the
 /// source is unreadable, or the restore fails; [`DriverError::Worker`] when
 /// the real `cc` invocation fails.
-pub fn run_shim(args: &[String], exec: &ShimExec<'_>) -> Result<NativeOutcome, DriverError> {
-    let parsed = parse_cc_argv(args).map_err(DriverError::Worker)?;
+pub fn run_shim(args: &[String], exec: &ShimExec<'_>) -> Result<ShimRun, DriverError> {
+    match route_cc_argv(args) {
+        ShimRoute::Passthrough => {
+            let status = Command::new(exec.compiler)
+                .args(args)
+                .current_dir(exec.root)
+                .status()
+                .map_err(|error| {
+                    io_error(
+                        &format!("running {compiler}", compiler = exec.compiler),
+                        &error,
+                    )
+                })?;
+            Ok(ShimRun::Passthrough(status))
+        }
+        ShimRoute::Compile(parsed) => run_cached_compile(args, parsed, exec).map(ShimRun::Native),
+    }
+}
+
+/// The §3.3 cache path over one compile-to-object invocation (the
+/// [`ShimRoute::Compile`] arm of [`run_shim`]).
+fn run_cached_compile(
+    args: &[String],
+    parsed: CcArgv,
+    exec: &ShimExec<'_>,
+) -> Result<NativeOutcome, DriverError> {
     let source_bytes = fs::read(exec.root.join(&parsed.source))
         .map_err(|error| io_error(&format!("reading {}", parsed.source.display()), &error))?;
     let source_key = Key::of(&source_bytes);
@@ -654,6 +731,66 @@ mod tests {
     fn parse_cc_argv_rejects_an_argv_with_no_output() {
         let args: Vec<String> = ["-c".to_owned(), "foo.c".to_owned()].to_vec();
         assert!(parse_cc_argv(&args).is_err());
+    }
+
+    #[test]
+    fn the_route_sends_a_compile_to_the_cache_and_probes_through() {
+        // The §3.3 routing the real `cc` crate forces: a compile-to-object
+        // invocation (one source, `-o`, `-c`) is the cache's noun; a flag
+        // probe (`is_flag_supported` runs `$CC -c probe.c` with no `-o`) and
+        // a tool query (`--version`) pass through to the real compiler. The
+        // landed shim hard-errored on the probe's missing `-o`
+        // (`parse_cc_argv_rejects_an_argv_with_no_output`), so every real-cc
+        // build died at tool detection — this classification is the fix.
+        let compile: Vec<String> = [
+            "-c".to_owned(),
+            "src.c".to_owned(),
+            "-o".to_owned(),
+            "src.o".to_owned(),
+            "-O2".to_owned(),
+            "-fPIC".to_owned(),
+        ]
+        .to_vec();
+        assert!(
+            matches!(route_cc_argv(&compile), ShimRoute::Compile(_)),
+            "a compile-to-object argv routes to the cache"
+        );
+        let probe: Vec<String> = ["-c".to_owned(), "probe.c".to_owned()].to_vec();
+        assert!(
+            matches!(route_cc_argv(&probe), ShimRoute::Passthrough),
+            "a flag probe (no -o) passes through: the real cc answers it"
+        );
+        let query: Vec<String> = vec!["--version".to_owned()];
+        assert!(
+            matches!(route_cc_argv(&query), ShimRoute::Passthrough),
+            "a tool query passes through"
+        );
+        let multi_source: Vec<String> = [
+            "-c".to_owned(),
+            "a.c".to_owned(),
+            "b.c".to_owned(),
+            "-o".to_owned(),
+            "out.o".to_owned(),
+        ]
+        .to_vec();
+        assert!(
+            matches!(route_cc_argv(&multi_source), ShimRoute::Passthrough),
+            "a multi-source drive is not a single-object compile: passthrough"
+        );
+        // The route and the parse agree on what a source is: a `-D` value
+        // ending in `.c` is a flag, never a source.
+        let define: Vec<String> = [
+            "-c".to_owned(),
+            "src.c".to_owned(),
+            "-o".to_owned(),
+            "src.o".to_owned(),
+            "-DNAME=value.c".to_owned(),
+        ]
+        .to_vec();
+        assert!(
+            matches!(route_cc_argv(&define), ShimRoute::Compile(_)),
+            "a -D flag value ending in .c is not a second source"
+        );
     }
 
     #[test]
