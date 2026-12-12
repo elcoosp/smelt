@@ -32,5 +32,9 @@ harness = false
 name = "sched"
 harness = false
 
+[[bench]]
+name = "native"
+harness = false
+
 [lints]
 workspace = true
