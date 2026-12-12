@@ -50,8 +50,10 @@ fn main() -> ExitCode {
             // `CC=<driver> cc-shim <arena> <records> <compiler>`. The
             // build-script spawn's `cc`-crate calls `$CC <args>`, so argv
             // here is `<arena> <records> <compiler> <cc args…>`. The shim
-            // parses the cc argv, drives `smelt_driver::native::run_shim`,
-            // and exits with the real cc's status on a miss or 0 on a hit.
+            // routes the argv (a compile-to-object drives the §3.3 cache;
+            // queries and probes reach the real cc verbatim), drives
+            // `smelt_driver::native::run_shim`, and exits with the real
+            // cc's status on a miss or 0 on a hit.
             let arena = args.next();
             let records = args.next();
             let compiler = args.next();
@@ -72,7 +74,10 @@ fn main() -> ExitCode {
                 root: &root,
             };
             match smelt_driver::native::run_shim(&cc_args, &exec) {
-                Ok(_) => ExitCode::SUCCESS,
+                Ok(smelt_driver::native::ShimRun::Native(_)) => ExitCode::SUCCESS,
+                Ok(smelt_driver::native::ShimRun::Passthrough(status)) => {
+                    ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1))
+                }
                 Err(error) => {
                     eprintln!("smelt-driver cc-shim: {error}");
                     ExitCode::from(1)
