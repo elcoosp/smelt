@@ -24,7 +24,7 @@ stable seams on stable Rust.
 | §2.5 | Image runtime: layout, dual-map W^X, encoders, publish ordering, §2.5.5 slot-overflow relayout, unwind/stackmap registration through the D-08 two-leg hand-off (`__register_frame` on Linux; the Apple compact unwind v1 `__unwind_info` section on macOS, round-tripped and resolved host-neutrally) | `Image`, `ImagePlan`, `drive_image`, `drive_relayout`, `relayout_schedule`, `register_image_unwind` |
 | §2.5.4 | Sync-core membarrier publish step (Linux) | `sync_core_pipelines`, `Image::publish_journal` |
 | §2.5.6 | Ingot record (code, relocs, rodata, unwind, stackmap) + release export + incremental `clonefile(prev)` + changed pages | `Ingot`, `IngotBuilder`, `Reloc`, `Release`, `Link`, `export_cold`, `ingots_of`, `incremental_export` |
-| §3.1–3.3 | Proc-macro sandbox, build-script rerun, native `cc` keying contracts | `drive_sandbox`, `drive_rerun`, `drive_native` |
+| §3.1–3.3 | Proc-macro sandbox, build-script rerun, native `cc` keying contracts — since W32–W34 the driver's real execution halves beside the sans-IO cores: the spawned `build.rs` process with its `cargo:` directive keying (W32), the `CC` wrapper shim the build-script env injects (W33, the driver's `cc-shim` subcommand), and the proc-macro host dylib the consumer binds as `--extern` (W34) | `drive_sandbox`, `drive_rerun`, `drive_native`, `smelt_driver::build_script`, `smelt_driver::native`, `smelt_driver::proc_macro` |
 | §3.7 | DST oracles with planted-bug controls | `planted_*` across modules |
 | §4.2 | Launch-gate bounds harness — since W31 the launch half: the real §2.1 no-op probe under the §4.3 protocol, the blaze-rule µs rows, the runner-class launch verdict, the W31 deliverable checklist; and since the corpus-tier slice the measured corpus rows — the §4.1 warm-edit probe (leaf edit through the real driver, INV-04's unit granularity asserted, the §4.3 warmup rule absorbing the W09 fold transient), the §4.1 cascade probe (root edit reaching the whole DAG), and the §4.3 CORPUS-RG materializer (ripgrep at a pinned revision through the real git edge, its registry-closure ruling not-run honestly) | `drive_bounds`, `drive_launch_gate`, `BoundsReport`, `RunnerClass`, `probe_warm_edit`, `probe_cascade`, `CorpusReading`, `rg_source`, `materialize` |
 | §2.4.2, §1.4 step 2 | Behaviour identity from live MIR + code→tests postings + selection: per-body compile-key→`CodeId` bindings, the `#[test]` items' entered sets (the harness's inert `rustc_test_marker`), cross-crate callees resolved from the dependency's record | `CodeId`, `Postings`, `SelectionRecord`, `select`, `selection_key`, `crate_selection` |
@@ -243,6 +243,9 @@ cargo run -p smelt-image --example relayout_demo   # the W21 slot-overflow relay
 
 cargo run -p smelt-driver --example metadata_bridge_demo  # the W08 live bridge demo
 cargo run -p smelt-driver --example incremental_demo      # the W09 warm dep-graph demo
+cargo run -p smelt-driver --example build_script_demo     # the W32 build-script execution half (§3.2)
+cargo run -p smelt-driver --example native_demo           # the W33 cc-native execution half (§3.3)
+cargo run -p smelt-driver --example proc_macro_demo       # the W34 proc-macro host path (§3.1)
 cargo run -p smelt-codegen --example identity_demo        # the W10b identity record demo
 cargo run -p smelt-codegen --example selection_demo       # the W26 selection record + postings demo
 cargo run -p smelt-codegen --example forge_ingots_demo    # the W12/W13 ingot-record + tier demo
