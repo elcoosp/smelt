@@ -81,13 +81,27 @@ fn main() {
         .expect("cargo resolves the fixture lockfile");
     assert!(status.success(), "the fixture lockfile resolves offline");
 
+    let driver = std::env::var("CARGO_BIN_EXE_smelt-driver").map_or_else(
+        |_| {
+            // `cargo run --example` does not set `CARGO_BIN_EXE_` (only
+            // `cargo test` does), so locate the driver beside this process
+            // — the example lands in `target/debug/examples/` while the
+            // `smelt-driver` binary lands in `target/debug/`, one parent up.
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| {
+                    exe.parent()
+                        .and_then(|dir| dir.parent().map(|p| p.join("smelt-driver")))
+                })
+                .filter(|path| path.is_file())
+                .unwrap_or_else(|| PathBuf::from("smelt-driver"))
+        },
+        PathBuf::from,
+    );
     let request = BuildRequest {
         root: dir.clone(),
         workers: 2,
-        driver: Some(PathBuf::from(
-            std::env::var("CARGO_BIN_EXE_smelt-driver")
-                .expect("cargo sets the driver binary path for examples"),
-        )),
+        driver: Some(driver),
         plugin: None,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
