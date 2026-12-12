@@ -747,6 +747,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
             smelt_dir: &smelt_dir,
             incremental: &incremental,
             worker_count: request.workers,
+            profile: request.profile,
         },
     )?;
     let unit_env = build_script_pass.unit_env;
@@ -772,6 +773,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
             smelt_dir: &smelt_dir,
             incremental: &incremental,
             worker_count: request.workers,
+            root: &request.root,
             graph: &graph,
             build_lib_units: &build_lib_units,
         },
@@ -827,7 +829,8 @@ struct ProcMacroPass {
 
 /// The shared context the §3.1 proc-macro pre-pass drives over: the CAS
 /// arena/records the dylib lands in, the driver binary the worker spawns
-/// from, the build/incremental dirs, the worker count, and the scheduled lib
+/// from, the build/incremental dirs, the worker count, the checkout root
+/// the §3.1 checkout-local keying identifies, and the scheduled lib
 /// units a consumer is drawn from. Grouped so [`run_proc_macros`] stays
 /// under the `too_many_arguments` threshold without an inline allow (the
 /// allow-scan gate forbids those).
@@ -839,6 +842,7 @@ struct ProcMacroCtx<'a> {
     smelt_dir: &'a Path,
     incremental: &'a Path,
     worker_count: usize,
+    root: &'a Path,
     graph: &'a Graph,
     build_lib_units: &'a [usize],
 }
@@ -859,6 +863,11 @@ fn run_proc_macros(
 ) -> Result<ProcMacroPass, DriverError> {
     let mut dylib_by_package: BTreeMap<String, (PathBuf, Key)> = BTreeMap::new();
     let mut outcomes: Vec<ProcMacroOutcome> = Vec::new();
+    // The checkout identity is derived once per build (§3.1 checkout-local
+    // keying folds it into a manifest-reading macro's expansion key), not
+    // once per plan: every proc-macro crate in this build shares the one
+    // checkout.
+    let checkout = proc_macro::checkout_key(ctx.root)?;
     for plan in plans.values() {
         let prior_record = proc_macro::load_prior(ctx.records, &plan.package)?;
         let exec = proc_macro::ProcMacroExec {
@@ -867,6 +876,7 @@ fn run_proc_macros(
             smelt_dir: ctx.smelt_dir,
             incremental: ctx.incremental,
             worker_count: ctx.worker_count,
+            checkout,
         };
         let run = proc_macro::execute(plan, prior_record.as_ref(), &exec, ctx.arena)?;
         proc_macro::store_prior(ctx.records, &plan.package, &run.prior)?;
@@ -942,6 +952,7 @@ struct BuildScriptCtx<'a> {
     smelt_dir: &'a Path,
     incremental: &'a Path,
     worker_count: usize,
+    profile: Profile,
 }
 
 /// Run the §3.2 build-script pre-pass: for each plan, decide rerun-or-reuse
@@ -971,6 +982,7 @@ fn run_build_scripts(
             smelt_dir: ctx.smelt_dir,
             incremental: ctx.incremental,
             worker_count: ctx.worker_count,
+            profile: ctx.profile,
             cc: "cc",
         };
         let run = build_script::execute(
