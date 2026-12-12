@@ -263,14 +263,24 @@ impl CasBridgeAdapter {
             .clone()
     }
 
-    fn serve(&self, target: &RustcTarget, path: &Path) -> Result<OwnedSlice, String> {
+    fn serve(&self, target: &RustcTarget, path: &Path, dylib: bool) -> Result<OwnedSlice, String> {
         if let Some(bytes) = self.serve_from_arena(path) {
             return Ok(slice_owned(bytes.clone(), |owner| &owner[..]));
         }
         // W08's honest boundary: the stock supply answers for every path
         // the coordinator has not committed — the sysroot crates, exactly
-        // the supply the stock LLVM backend uses (§2.3.4).
-        self.stock.get_rlib_metadata(target, path)
+        // the supply the stock LLVM backend uses (§2.3.4). The stock getter
+        // follows the caller's flavor: a dylib candidate (the §3.1
+        // proc-macro host dylib W34 passes as `--extern`, and the sysroot
+        // `proc_macro` dylib beside it) is an ELF whose `.rustc` section
+        // the stock dylib getter reads — routing it through the rlib
+        // getter parses an ar archive and refuses a valid dylib
+        // ("Unsupported archive identifier").
+        if dylib {
+            self.stock.get_dylib_metadata(target, path)
+        } else {
+            self.stock.get_rlib_metadata(target, path)
+        }
     }
 
     /// Probe the `SMELT_CAS` mapping for the metadata the coordinator
@@ -343,11 +353,11 @@ fn canonical_rlib(path: &Path) -> PathBuf {
 
 impl RustcMetadataLoader for CasBridgeAdapter {
     fn get_rlib_metadata(&self, target: &RustcTarget, path: &Path) -> Result<OwnedSlice, String> {
-        self.serve(target, path)
+        self.serve(target, path, false)
     }
 
     fn get_dylib_metadata(&self, target: &RustcTarget, path: &Path) -> Result<OwnedSlice, String> {
-        self.serve(target, path)
+        self.serve(target, path, true)
     }
 }
 
@@ -391,6 +401,31 @@ mod tests {
     /// The `rust\0\0\0` magic every `.rmeta`/`.rlib` metadata section opens
     /// with; the decode the front-end performs (floor #1) starts here.
     const RMETA_MAGIC: [u8; 4] = *b"rust";
+
+    /// The probe proc-macro source the dylib-flavor test compiles: one
+    /// identity attribute macro, so the compile needs nothing beyond the
+    /// sysroot's `proc_macro` crate (the same zero-dep shape the W34
+    /// fixture takes).
+    const PROBE_LIB: &str = "\
+use proc_macro::TokenStream;
+
+#[proc_macro_attribute]
+pub fn identity(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    item
+}
+";
+
+    /// The pinned rustc the probe compiles with: the sibling of the driving
+    /// cargo, falling back to `PATH` — the workspace pins the toolchain in
+    /// `rust-toolchain.toml`, so both resolve to the same build.
+    fn pinned_rustc() -> PathBuf {
+        let candidate = std::env::var("CARGO")
+            .ok()
+            .map(|cargo| Path::new(&cargo).with_file_name("rustc").clone());
+        candidate
+            .filter(|rustc| rustc.is_file())
+            .unwrap_or_else(|| PathBuf::from("rustc"))
+    }
 
     /// A committed arena with `bytes` under the metadata record address of
     /// `rlib` — the coordinator's W08 ingest edge, verbatim.
@@ -612,6 +647,73 @@ mod tests {
             "the stale serve's reads cannot pass as a no-op"
         );
         let _ = std::fs::remove_file(&arena);
+    }
+
+    /// The W34 regression pin (§3.1): the proc-macro host dylib a consumer
+    /// session binds via `--extern` is a **dylib-flavored** metadata serve,
+    /// and the bridge's stock fallback must follow the caller's flavor. The
+    /// stock *rlib* getter parses an ar archive and refuses the ELF —
+    /// "failed to parse rlib …: Unsupported archive identifier", exactly the
+    /// `E0786` the W34 acceptance (`crates/smelt-driver/tests/
+    /// m7_proc_macro.rs`) hit on the consumer's compile. A real host dylib
+    /// compiled by the pinned rustc serves through the dylib getter; the
+    /// flavor control pins the two getters as distinct supplies.
+    #[test]
+    fn a_dylib_flavored_serve_reads_the_stock_elf_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "smelt-codegen-w34-dylib-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("the probe dir creates");
+        let source = dir.join("lib.rs");
+        std::fs::write(&source, PROBE_LIB).expect("the probe source writes");
+
+        let rustc = pinned_rustc();
+        let so = dir.join(format!("{}dylibprobe.so", std::env::consts::DLL_PREFIX));
+        let status = std::process::Command::new(&rustc)
+            .args([
+                "--edition=2021",
+                "--crate-name",
+                "dylibprobe",
+                "--crate-type",
+                "proc-macro",
+                "--emit=link",
+                "-o",
+            ])
+            .arg(&so)
+            .args(["--extern", "proc_macro"])
+            .arg(&source)
+            .status()
+            .expect("the pinned rustc spawns");
+        assert!(status.success(), "the probe dylib compiles: {so:?}");
+
+        // No arena named: every serve answers from the stock supply, the
+        // fallback path the real plugin-loaded session rides for the host
+        // dylib (the coordinator commits no metadata record for it).
+        let bare = CasBridgeAdapter::at(None);
+        let served = bare
+            .get_dylib_metadata(&host_target(), &so)
+            .expect("the host dylib serves through the stock dylib getter");
+        assert_eq!(
+            &served[..4],
+            &RMETA_MAGIC,
+            "the ELF's .rustc section serves, magic intact"
+        );
+
+        // Flavor control: the same path is not an ar archive, so the rlib
+        // getter must refuse it — the fallback follows the flavor.
+        let Err(error) = bare.get_rlib_metadata(&host_target(), &so) else {
+            panic!("an .so is not an ar archive; the rlib getter refuses it");
+        };
+        assert!(
+            error.contains("dylibprobe.so"),
+            "the path is named: {error}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The host target, resolved through the plan-pinned toolchain's
