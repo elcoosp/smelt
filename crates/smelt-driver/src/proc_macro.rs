@@ -49,7 +49,6 @@ use std::time::Duration;
 
 use smelt_cas::{
     FileStore, Key, MappedStore, ReadList, SandboxOp, SandboxReport, Store, Tag, drive_sandbox,
-    sandbox_key,
 };
 
 use crate::pool::{DriverError, Pool, io_error};
@@ -66,8 +65,8 @@ const PRIOR_LABEL: &str = "smelt procmacro prior 1";
 const POLL_TICK: Duration = Duration::from_millis(2);
 
 /// One proc-macro crate the graph ingestion recognized: the package, its
-/// `src/lib.rs` content key, and the canonical VFS name the worker compiles
-/// it under.
+/// `src/lib.rs` content key, the manifest content key its compile may read,
+/// and the canonical VFS names the worker compiles it under.
 ///
 /// Recognition is graph ingestion (§0 placement: the driver's
 /// `ingest_fixture` path): a package whose `[lib] proc-macro = true` is set
@@ -80,6 +79,12 @@ pub struct ProcMacroPlan {
     pub package: String,
     /// The `src/lib.rs` content key: who expanded.
     pub source_key: Key,
+    /// The crate manifest's content key: the file a manifest-reading macro
+    /// (§3.1 "a manifest-reading macro ⇒ checkout-local key") reads through
+    /// the VFS when its source `include_str!`s it. Registered in the compile
+    /// job's table beside the source, so the read resolves through the CAS
+    /// and lands in the recorded read-list the classification keys on.
+    pub manifest_key: Key,
     /// The canonical VFS name the worker compiles the crate under
     /// (`<package>/src/lib.rs`), so the compile's path surface is
     /// checkout-free, identical in every checkout.
@@ -161,6 +166,11 @@ pub struct ProcMacroOutcome {
     /// The compiled host proc-macro dylib's content key: the bytes the
     /// consumer's `--extern` resolves against.
     pub dylib: Key,
+    /// Whether the §3.1 result key folds the checkout identity in: `true`
+    /// exactly when the macro read its manifest (the §3.1 "keyed
+    /// checkout-local" carve-out), `false` when the expansion keys
+    /// content-only and stays reusable across checkouts.
+    pub checkout_local: bool,
     /// The reads the worker's VFS recorded for the compile (§3.1 "every read
     /// ... becomes part of the result's key").
     pub reads: ReadList,
@@ -191,6 +201,34 @@ pub fn proc_macro_prior_key(package: &str) -> Key {
 #[must_use]
 pub fn source_name_of(package: &str) -> PathBuf {
     Path::new(package).join("src/lib.rs")
+}
+
+/// The canonical VFS name a package's manifest registers under, so a
+/// manifest-reading macro's `include_str!("../Cargo.toml")` (resolved
+/// against `src/lib.rs`, normalized by the loader's lookup) reaches it and
+/// the read lands in the recorded ledger.
+#[must_use]
+pub fn manifest_name_of(package: &str) -> PathBuf {
+    Path::new(package).join("Cargo.toml")
+}
+
+/// The checkout identity digest a checkout-local key folds in (§3.1 "A
+/// crate that loads a manifest-reading macro is keyed checkout-local"): the
+/// canonical workspace root, hashed under a domain label so the identity
+/// can never alias a content key. Two checkouts holding byte-identical
+/// content derive distinct identities; one checkout derives a stable one.
+///
+/// # Errors
+///
+/// Returns [`DriverError::Io`] when the root cannot be canonicalized.
+pub fn checkout_key(root: &Path) -> Result<Key, DriverError> {
+    let canonical = root
+        .canonicalize()
+        .map_err(|error| io_error(&format!("canonicalizing {}", root.display()), &error))?;
+    Ok(Key::domain(
+        "smelt checkout 1",
+        &[canonical.as_os_str().as_encoded_bytes()],
+    ))
 }
 
 /// The host dylib path the worker compiles the proc-macro crate to. The file
@@ -236,9 +274,18 @@ pub(crate) fn discover(
         }
         let manifest_bytes = fs::read(&manifest_path)
             .map_err(|error| io_error(&format!("reading {}", manifest_path.display()), &error))?;
-        let manifest = String::from_utf8_lossy(&manifest_bytes);
-        if !manifest_is_proc_macro(&manifest) {
+        if !manifest_is_proc_macro(String::from_utf8_lossy(&manifest_bytes).as_ref()) {
             continue;
+        }
+        // The manifest joins the compile job's VFS table under its canonical
+        // name: a macro whose source reads it (`include_str!("../Cargo.toml")`)
+        // resolves the read through the CAS, and the served read's content
+        // key is what the §3.1 manifest-reader classification keys on.
+        // Registering is not reading: a macro that never opens the manifest
+        // records no read, so a plain macro's key stays content-only.
+        let manifest_key = Key::of(&manifest_bytes);
+        if !arena.contains(&manifest_key)? {
+            arena.insert(manifest_key, Tag::Blob.pack(false), &manifest_bytes)?;
         }
         let source_path = root.join(&unit.package).join("src/lib.rs");
         let bytes = fs::read(&source_path)
@@ -252,6 +299,7 @@ pub(crate) fn discover(
             ProcMacroPlan {
                 package: unit.package.clone(),
                 source_key,
+                manifest_key,
                 source_name: source_name_of(&unit.package),
             },
         );
@@ -346,12 +394,14 @@ pub fn decide(
 
 /// The shared execution context one proc-macro compile drives over: the
 /// CAS arena path (the dylib bytes' content-addressed home), the driver
-/// binary, the build dir, the worker count, and the incremental dir. Grouped
-/// so [`execute`] stays under the `too_many_arguments` complexity threshold
-/// without an inline allow (the allow-scan gate forbids those). Mirrors
-/// `build_script::BuildScriptExec` (the checkout root is not needed here:
-/// the proc-macro source is read into the arena by `discover`, so the worker
-/// serves it from the CAS, never the disk).
+/// binary, the build dir, the worker count, the incremental dir, and the
+/// checkout identity the §3.1 checkout-local keying folds in for
+/// manifest-reading macros. Grouped so [`execute`] stays under the
+/// `too_many_arguments` complexity threshold without an inline allow (the
+/// allow-scan gate forbids those). Mirrors `build_script::BuildScriptExec`
+/// (the proc-macro source is read into the arena by `discover`, so the
+/// worker serves it from the CAS, never the disk; the checkout identity is
+/// the one input that must *not* be content-only — see [`execute`]).
 pub(crate) struct ProcMacroExec<'a> {
     /// The shared CAS arena file path the compile worker reopens.
     pub arena_path: &'a Path,
@@ -363,6 +413,9 @@ pub(crate) struct ProcMacroExec<'a> {
     pub incremental: &'a Path,
     /// How many workers the compile pool may hold.
     pub worker_count: usize,
+    /// The checkout identity ([`checkout_key`] over the workspace root) the
+    /// sandbox key folds in exactly when the macro reads its manifest.
+    pub checkout: Key,
 }
 
 /// Execute one proc-macro crate: decide reuse through [`decide`], and on a
@@ -388,20 +441,12 @@ pub(crate) fn execute(
     // discover the reads. The proc-macro host path is the stock path by
     // construction (§3.1 "falls back to stock rustc" is satisfied — no plugin
     // is attempted), so `backend_failed` is always false here and the
-    // §2.4.5 fallback record is not in play. The checkout identity is unused
-    // (the macro keys content-only, the §3.1 "keyed checkout-local" carve-out
-    // for manifest readers), so it carries a sentinel the oracle ignores when
-    // `loads_manifest_reader` is false.
-    let unused_checkout = Key::of(b"");
-    // The §3.1 reuse gate: the prior vouches the dylib against its current
-    // inputs iff the source content key held (a changed macro body is a
-    // changed input to the result key — §3.1 "every read ... becomes part of
-    // the result's key", and the source *is* the first read) and the sandbox
-    // decision over the prior's recorded reads is clean. The reads themselves
-    // cannot move without a recompile (the worker is not re-run on the reuse
-    // path), so the source-key check is the moving input. A rejection's
-    // violations ride the outcome — the report row names why the prior was
-    // refused, never silently empty.
+    // §2.4.5 fallback record is not in play. The manifest-reader
+    // classification rides the prior's recorded reads (a read the compile
+    // served is in the ledger; the ledger is the classification's ground
+    // truth), and the checkout identity is the real workspace root's — the
+    // §3.1 "keyed checkout-local" carve-out the sandbox key folds in
+    // exactly when the macro read its manifest.
     let mut reuse_rejections = Vec::new();
     let reuse = prior.and_then(|prior| {
         if prior.source == plan.source_key {
@@ -409,8 +454,8 @@ pub(crate) fn execute(
                 macro_dylib: prior.dylib,
                 input: plan.source_key,
                 recorded: prior.reads.clone(),
-                loads_manifest_reader: false,
-                checkout: unused_checkout,
+                loads_manifest_reader: manifest_reader(&prior.reads, &plan.manifest_key),
+                checkout: exec.checkout,
                 content_only: false,
                 backend_failed: false,
                 unit: 0,
@@ -462,7 +507,28 @@ pub(crate) fn execute(
         (true, false, dylib_key, report.reads, reuse_rejections)
     };
 
-    let key = sandbox_key(&dylib_key, &plan.source_key, &reads, None);
+    // The §3.1 result key over the chosen reads: the decision layer
+    // (`drive_sandbox`) keys the expansion content-only for a plain macro
+    // and checkout-local for a manifest-reading one — the checkout identity
+    // folds in exactly when the recorded ledger carries the manifest read
+    // (§3.1 "A crate that loads a manifest-reading macro is keyed
+    // checkout-local"). Both paths (a fresh compile's worker-recorded reads
+    // and a reuse's prior ledger) drive the same oracle, so the reported
+    // key and the classification come from one decision, never a
+    // hand-rolled call.
+    let manifest_reader = manifest_reader(&reads, &plan.manifest_key);
+    let op = SandboxOp {
+        macro_dylib: dylib_key,
+        input: plan.source_key,
+        recorded: reads.clone(),
+        loads_manifest_reader: manifest_reader,
+        checkout: exec.checkout,
+        content_only: false,
+        backend_failed: false,
+        unit: 0,
+    };
+    let decision = decide(&op, &reads, None);
+    let key = decision.key;
     let prior = ProcMacroPrior {
         source: plan.source_key,
         dylib: dylib_key,
@@ -474,6 +540,7 @@ pub(crate) fn execute(
         hit,
         key,
         dylib: dylib_key,
+        checkout_local: decision.checkout_local,
         reads: reads.clone(),
         violations,
     };
@@ -482,6 +549,16 @@ pub(crate) fn execute(
         dylib_path: host_dylib,
         prior,
     })
+}
+
+/// The §3.1 manifest-reader classification: the macro read its manifest iff
+/// the manifest's content key appears in the recorded `Source` reads. The
+/// compile job registers the manifest beside the source, so a macro whose
+/// source `include_str!`s it records the read; a plain macro records
+/// nothing and keys content-only.
+#[must_use]
+pub fn manifest_reader(reads: &ReadList, manifest_key: &Key) -> bool {
+    reads.group(smelt_cas::Group::Source).contains(manifest_key)
 }
 
 /// Compile a package's proc-macro crate to `host_dylib` through a real worker:
@@ -504,8 +581,12 @@ fn compile_dylib(
     // dylib; `--extern proc_macro` (no path) lets rustc resolve the std
     // `proc_macro` dylib from the sysroot (a proc-macro crate links
     // `proc_macro` as a host dylib, not an rlib — the same resolution cargo's
-    // proc-macro compile relies on). The source rides under its canonical VFS
-    // name; the bytes come from the CAS arena through the VFS.
+    // proc-macro compile relies on). The source and the manifest ride under
+    // their canonical VFS names; the bytes come from the CAS arena through
+    // the VFS. The manifest is table-only: a macro whose source never opens
+    // it records no read (§3.1 keys content-only), while a manifest-reading
+    // one resolves its `include_str!("../Cargo.toml")` through the loader's
+    // normalized lookup and the served read joins the ledger.
     let job = Job {
         args: vec![
             "--edition=2021".to_owned(),
@@ -520,7 +601,10 @@ fn compile_dylib(
             "proc_macro".to_owned(),
             plan.source_name.display().to_string(),
         ],
-        sources: BTreeMap::from([(plan.source_name.clone(), plan.source_key)]),
+        sources: BTreeMap::from([
+            (plan.source_name.clone(), plan.source_key),
+            (manifest_name_of(&plan.package), plan.manifest_key),
+        ]),
         outputs: vec![host_dylib.to_path_buf()],
         plugin: None,
         env: BTreeMap::new(),
@@ -664,6 +748,62 @@ mod tests {
         assert!(!manifest_is_proc_macro(
             "[dependencies]\nproc-macro = true\n"
         ));
+    }
+
+    #[test]
+    fn the_manifest_reader_is_detected_from_the_recorded_reads() {
+        let manifest_key = Key::of(b"macrocrate/Cargo.toml bytes");
+        let mut reads = ReadList::new();
+        reads.push(Group::Source, Key::of(b"macrocrate/src/lib.rs"));
+        assert!(
+            !manifest_reader(&reads, &manifest_key),
+            "a plain macro records no manifest read and keys content-only"
+        );
+        reads.push(Group::Source, manifest_key);
+        assert!(
+            manifest_reader(&reads, &manifest_key),
+            "a manifest read in the ledger classifies the macro checkout-local"
+        );
+        // A read under another group never classifies: the manifest is read
+        // through the source VFS, so only the `Source` group carries it.
+        let mut env_only = ReadList::new();
+        env_only.push(Group::Env, manifest_key);
+        assert!(
+            !manifest_reader(&env_only, &manifest_key),
+            "an env-group entry is not a manifest read"
+        );
+    }
+
+    #[test]
+    fn the_checkout_key_is_stable_and_distinct() {
+        let make_dir = |name: &str| {
+            let dir = std::env::temp_dir()
+                .join(format!("smelt-checkout-key-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let dir_a = make_dir("alpha");
+        let a = checkout_key(&dir_a).expect("the checkout key derives");
+        // One checkout derives a stable identity across calls.
+        let again = checkout_key(&dir_a).expect("the key derives again");
+        assert_eq!(a, again, "one checkout derives a stable identity");
+        // A distinct checkout — byte-identical content, different root —
+        // derives a distinct identity (the §3.1 checkout-local input).
+        let dir_b = make_dir("beta");
+        let b = checkout_key(&dir_b).expect("the other checkout key derives");
+        assert_ne!(a, b, "distinct checkouts derive distinct identities");
+        // The identity keys on the canonicalized root, not the spelling: a
+        // symlink into the checkout derives the same identity.
+        let link =
+            std::env::temp_dir().join(format!("smelt-checkout-key-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&link);
+        std::os::unix::fs::symlink(&dir_a, &link).expect("the symlink creates");
+        let via_link = checkout_key(&link).expect("the linked key derives");
+        assert_eq!(a, via_link, "the identity keys on the canonical root");
+        fs::remove_dir_all(&dir_a).unwrap();
+        fs::remove_dir_all(&dir_b).unwrap();
+        fs::remove_dir_all(&link).unwrap();
     }
 
     #[test]
