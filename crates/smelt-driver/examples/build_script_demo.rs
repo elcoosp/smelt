@@ -65,10 +65,7 @@ pub fn uses_generated() -> i32 {\n\
 
 fn main() {
     let mut dir = std::env::temp_dir();
-    dir.push(format!(
-        "smelt-build-script-demo-{}",
-        std::process::id()
-    ));
+    dir.push(format!("smelt-build-script-demo-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let pkg = dir.join("genreader");
     fs::create_dir_all(pkg.join("src")).unwrap();
@@ -97,7 +94,11 @@ fn main() {
     };
 
     let first = run_build(&request).expect("the first build succeeds");
-    println!("first build: {} units, {} build scripts", first.units.len(), first.build_scripts.len());
+    println!(
+        "first build: {} units, {} build scripts",
+        first.units.len(),
+        first.build_scripts.len()
+    );
     for script in &first.build_scripts {
         println!(
             "  build script {}: ran={} rerun={} (OUT_DIR digest joined into reader key)",
