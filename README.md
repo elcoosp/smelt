@@ -236,6 +236,8 @@ cargo run -p smelt --example release_export_demo  # the W22 cold export + the W2
 cargo run -p smelt --example gc_command_demo      # the W24 collection with live and stale leases
 cargo run -p smelt --example test_command_demo    # the W27 selection + fork-server execution cycle
 cargo run -p smelt --example watch_demo           # the W30 speculate-on-save cycle: cold start → save → settle → warm serve (record + reuse gate) → cancel
+cargo run -p smelt --example build_command_demo   # the M2 slice-1 build lifecycle: cold rebuild → no-op answer → one-edit rerun (text + --json)
+cargo run -p smelt --example why_command_demo     # the recorded-reads explanation: pre-build refusal → build → edit → the group-by-group diff (text + --json)
 
 cargo run -p xtask -- corpus gen --crates 50 --loc 10000 --fanin 3  # §4.3 CORPUS-50 (W02)
 cargo run -p xtask -- bounds --check          # run the cas benches, probe the no-op seam, rule the launch verdict, record perf/bounds.json (W02/W31)
@@ -258,6 +260,31 @@ cargo run -p smelt-codegen --example identity_demo        # the W10b identity re
 cargo run -p smelt-codegen --example selection_demo       # the W26 selection record + postings demo
 cargo run -p smelt-codegen --example forge_ingots_demo    # the W12/W13 ingot-record + tier demo
 ```
+
+## Posture
+
+Zero telemetry, local-only — the posture the §5 G6 gate line names
+("zero-telemetry/local-only posture documented"), stated here:
+
+- The seven CLI commands (`build run test watch why du gc`) read and write
+  only what the checkout and its `target/` hold: the CAS arena, the
+  incremental stores, the `run/leases/` protocol files, locally spawned
+  `smelt-driver worker` processes, shared-memory mappings (`memfd`/`mmap`),
+  and the watcher's `inotify`/`kqueue` descriptors. The binary takes no
+  endpoint argument and dials nothing; the tree carries no crash reporter,
+  update check, or usage counter (its only socket code is
+  `crates/smelt-cas/src/remote.rs`).
+- The one network seam is §2.2.5's remote CAS, opt-in operator machinery:
+  the client dials only the address the caller passes, verifies the D-06
+  statement before any payload byte (INV-11), samples recomputes the hits,
+  and machine-path-scans before publish; the matching server binds where
+  the operator — or the tests, on loopback — points it. Unused, nothing
+  listens and nothing dials.
+- `xtask corpus rg` fetches the pinned ripgrep revision (`RG_PIN`) through
+  the real git edge — operator-invoked corpus materialization (§4.3), not
+  telemetry. Everything else is local files, local processes, local memory;
+  measurement artifacts land in the checkout's `perf/` and nowhere else.
+
 
 Toolchain: `rust-toolchain.toml` pins nightly (the plan's own header: "pinned
 nightly, zero rustc source patches") with the `rustc-dev` component for the
