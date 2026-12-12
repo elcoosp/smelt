@@ -40,6 +40,7 @@ use smelt_cas::{
 };
 
 use crate::build_script::{self, BuildScriptOutcome};
+use crate::proc_macro::{self, ProcMacroOutcome};
 use crate::proto::{Job, Outcome, Request, read_handshake, read_outcome, write_request};
 
 /// Every way the driver's coordinator can fail.
@@ -600,6 +601,12 @@ pub struct BuildReport {
     /// false`. Not serialized in the §2.1 JSON contract — the build command
     /// prints generation, units, and artifact paths.
     pub build_scripts: Vec<BuildScriptOutcome>,
+    /// The §3.1 proc-macro honest host paths this build drove (W34): one
+    /// entry per `[lib] proc-macro = true` crate the workspace carries. The
+    /// dylib was compiled through a real worker (stock rustc) and keyed by
+    /// content + the worker's recorded reads via `drive_sandbox`; a reuse
+    /// carries `ran = false`. Not serialized in the §2.1 JSON contract.
+    pub proc_macros: Vec<ProcMacroOutcome>,
 }
 
 /// One unit's answer in a [`BuildReport`].
@@ -684,6 +691,27 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     // script to a host binary serves it from the CAS, never the disk.
     let build_script_plans =
         build_script::discover(&request.root, graph.units(), &lib_units, &mut arena)?;
+    // §3.1 W34: graph ingestion recognizes a `[lib] proc-macro = true` crate
+    // — discover the proc-macro crates the workspace carries and ingest each
+    // crate's source into the shared arena alongside the lib sources, so the
+    // worker that compiles a crate to a host proc-macro dylib serves it from
+    // the CAS, never the disk.
+    let proc_macro_plans =
+        proc_macro::discover(&request.root, graph.units(), &lib_units, &mut arena)?;
+    // §3.1 W34: the proc-macro crates the workspace carries are built as host
+    // dylibs by the pre-pass below, not as rlibs by the main build pass. Exclude
+    // their packages from the slice the scheduler compiles, so no phantom rlib
+    // is emitted and the consumer's `--extern` binds the host dylib alone
+    // (the proc-macro package's source is still ingested into the arena by
+    // `proc_macro::discover`, so the worker that compiles the dylib serves it
+    // from the CAS).
+    let proc_macro_packages: std::collections::BTreeSet<String> =
+        proc_macro_plans.keys().cloned().collect();
+    let build_lib_units: Vec<usize> = lib_units
+        .iter()
+        .copied()
+        .filter(|index| !proc_macro_packages.contains(&graph.units()[*index].package))
+        .collect();
     arena.commit()?;
     arena.flush()?;
 
@@ -704,13 +732,14 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     // process, parse its `cargo:` directives, store the `OUT_DIR` contents
     // in the CAS, and join the `OUT_DIR` digest into the reader's sources
     // and env. A reuse (declarations unchanged) serves the cached `OUT_DIR`
-    // from the CAS without re-spawning the script.
-    let mut unit_env: BTreeMap<usize, BTreeMap<String, String>> = BTreeMap::new();
-    let mut build_script_outcomes: Vec<BuildScriptOutcome> = Vec::new();
-    for plan in build_script_plans.values() {
-        let reader_unit_key = graph.units()[plan.reader].key;
-        let prior_record = build_script::load_prior(&mut records, &plan.package)?;
-        let exec = build_script::BuildScriptExec {
+    // from the CAS without re-spawning the script. See `run_build_scripts`.
+    let build_script_pass = run_build_scripts(
+        &build_script_plans,
+        &mut BuildScriptCtx {
+            records: &mut records,
+            arena: &mut arena,
+            unit_sources: &mut unit_sources,
+            graph: &graph,
             root: &request.root,
             arena_path: &arena_path,
             records_path: &records_path,
@@ -718,37 +747,44 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
             smelt_dir: &smelt_dir,
             incremental: &incremental,
             worker_count: request.workers,
-            cc: "cc",
-        };
-        let run = build_script::execute(
-            plan,
-            prior_record.as_ref(),
-            &exec,
-            &mut arena,
-            reader_unit_key,
-        )?;
-        build_script::store_prior(&mut records, &plan.package, &run.prior)?;
-        // The reader's extra sources (the OUT_DIR files at their canonical
-        // VFS paths) and its per-job env (OUT_DIR) reach the lib compile
-        // through the build pass, so the reader's read-list keys on the
-        // OUT_DIR contents and `env!("OUT_DIR")`/`include!` resolve through
-        // the CAS arena.
-        unit_sources
-            .entry(plan.reader)
-            .or_default()
-            .extend(run.reader_sources);
-        unit_env.insert(plan.reader, run.reader_env);
-        build_script_outcomes.push(run.outcome);
-    }
-    arena.commit()?;
-    arena.flush()?;
+        },
+    )?;
+    let unit_env = build_script_pass.unit_env;
+    let build_script_outcomes = build_script_pass.outcomes;
+
+    // §3.1 W34: the proc-macro host-path execution pre-pass. For each plan,
+    // decide reuse through `smelt_cas::drive_sandbox`, compile the crate to a
+    // host proc-macro dylib through a real worker (stock rustc — the §3.1
+    // "falls back to stock rustc" clause satisfied by construction), key the
+    // expansion by content + the worker's recorded reads, and store the
+    // dylib in the CAS under its sandbox result key. The dylib's path joins
+    // the consumer crate's `--extern` table and the dylib's content key joins
+    // the consumer's `Source` read-list group (§3.1 "every read ... becomes
+    // part of the result's key"). See `run_proc_macros` for the per-plan
+    // execution and the consumer fold.
+    let proc_macro_pass = run_proc_macros(
+        &proc_macro_plans,
+        &mut ProcMacroCtx {
+            records: &mut records,
+            arena: &mut arena,
+            arena_path: &arena_path,
+            driver: &driver,
+            smelt_dir: &smelt_dir,
+            incremental: &incremental,
+            worker_count: request.workers,
+            graph: &graph,
+            build_lib_units: &build_lib_units,
+        },
+    )?;
 
     let pass = BuildPass {
         request,
         graph: &graph,
-        lib_units: &lib_units,
+        lib_units: &build_lib_units,
         unit_sources: &unit_sources,
         unit_env: &unit_env,
+        unit_externs: &proc_macro_pass.unit_externs,
+        unit_macro_reads: &proc_macro_pass.unit_macro_reads,
         out_dir: &out_dir,
         prior_by_unit: prior_by_unit_of(prior.as_ref()),
         plugin: request.plugin.clone().or_else(|| plugin_beside(&driver)),
@@ -757,7 +793,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     let generation = commit_generation(&mut records, &cert_key, certificate, &answer.unit_records)?;
     records.flush()?;
 
-    let units = lib_units
+    let units = build_lib_units
         .iter()
         .filter_map(|index| answer.outcomes.get(index).cloned())
         .collect();
@@ -767,7 +803,198 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         already_built: answer.already_built,
         units,
         build_scripts: build_script_outcomes,
+        proc_macros: proc_macro_pass.outcomes,
     })
+}
+
+/// The per-unit extra `--extern` pairs a build pass folds into a consumer's
+/// argv (crate name → dylib/rlib path). Factored out so the signature is not
+/// a `clippy::type_complexity` eyesore at every site (mirrors
+/// `build_script::NamedKeys`).
+type ExternPairs = BTreeMap<usize, Vec<(String, PathBuf)>>;
+
+/// The §3.1 W34 proc-macro host-path pre-pass result: the per-consumer
+/// `--extern` pairs and source read-list additions the build pass folds in,
+/// plus the report-row outcomes.
+struct ProcMacroPass {
+    /// The per-consumer extra `--extern` pairs (crate name → host dylib path).
+    unit_externs: ExternPairs,
+    /// The per-consumer extra source reads (the dylib content keys).
+    unit_macro_reads: BTreeMap<usize, Vec<Key>>,
+    /// One outcome per proc-macro crate the workspace carries.
+    outcomes: Vec<ProcMacroOutcome>,
+}
+
+/// The shared context the §3.1 proc-macro pre-pass drives over: the CAS
+/// arena/records the dylib lands in, the driver binary the worker spawns
+/// from, the build/incremental dirs, the worker count, and the scheduled lib
+/// units a consumer is drawn from. Grouped so [`run_proc_macros`] stays
+/// under the `too_many_arguments` threshold without an inline allow (the
+/// allow-scan gate forbids those).
+struct ProcMacroCtx<'a> {
+    records: &'a mut FileStore,
+    arena: &'a mut MappedStore,
+    arena_path: &'a Path,
+    driver: &'a Path,
+    smelt_dir: &'a Path,
+    incremental: &'a Path,
+    worker_count: usize,
+    graph: &'a Graph,
+    build_lib_units: &'a [usize],
+}
+
+/// Run the §3.1 proc-macro host-path pre-pass: compile each proc-macro crate
+/// to a host dylib through a real worker (or reuse it from the CAS when the
+/// sandbox key holds), then fold each dylib into the consumer crate's
+/// `--extern` table and `Source` read-list group. Extracted from `run_build`
+/// so the coordinator stays under the `too_many_lines` threshold without an
+/// inline allow (the allow-scan gate forbids those).
+///
+/// # Errors
+///
+/// Propagates the proc-macro execution and ledger failures.
+fn run_proc_macros(
+    plans: &BTreeMap<String, proc_macro::ProcMacroPlan>,
+    ctx: &mut ProcMacroCtx<'_>,
+) -> Result<ProcMacroPass, DriverError> {
+    let mut dylib_by_package: BTreeMap<String, (PathBuf, Key)> = BTreeMap::new();
+    let mut outcomes: Vec<ProcMacroOutcome> = Vec::new();
+    for plan in plans.values() {
+        let prior_record = proc_macro::load_prior(ctx.records, &plan.package)?;
+        let exec = proc_macro::ProcMacroExec {
+            arena_path: ctx.arena_path,
+            driver: ctx.driver,
+            smelt_dir: ctx.smelt_dir,
+            incremental: ctx.incremental,
+            worker_count: ctx.worker_count,
+        };
+        let run = proc_macro::execute(plan, prior_record.as_ref(), &exec, ctx.arena)?;
+        proc_macro::store_prior(ctx.records, &plan.package, &run.prior)?;
+        dylib_by_package.insert(
+            plan.package.clone(),
+            (run.dylib_path.clone(), run.outcome.dylib),
+        );
+        outcomes.push(run.outcome);
+    }
+    ctx.arena.commit()?;
+    ctx.arena.flush()?;
+    let (unit_externs, unit_macro_reads) =
+        fold_consumer_externs(&dylib_by_package, ctx.graph, ctx.build_lib_units);
+    Ok(ProcMacroPass {
+        unit_externs,
+        unit_macro_reads,
+        outcomes,
+    })
+}
+
+/// Fold each proc-macro dylib into the consumer crate's compile: the dylib's
+/// path becomes an extra `--extern` pair (rustc binds the proc-macro crate
+/// name to the host dylib), and the dylib's content key joins the consumer's
+/// `Source` read-list group so the consumer's result key folds the macro it
+/// expands (§3.1 "every read ... becomes part of the result's key"). A
+/// consumer is any scheduled lib unit whose package declares the proc-macro
+/// crate as a dependency: the graph's dep edges record the dependency by
+/// package index, resolved by package name here — the same name-based join
+/// the cargo manifest expresses.
+fn fold_consumer_externs(
+    dylib_by_package: &BTreeMap<String, (PathBuf, Key)>,
+    graph: &Graph,
+    build_lib_units: &[usize],
+) -> (ExternPairs, BTreeMap<usize, Vec<Key>>) {
+    let mut unit_externs: ExternPairs = BTreeMap::new();
+    let mut unit_macro_reads: BTreeMap<usize, Vec<Key>> = BTreeMap::new();
+    for &index in build_lib_units {
+        let unit = &graph.units()[index];
+        for dep in &unit.deps {
+            let dep_unit = &graph.units()[*dep];
+            if let Some((dylib_path, dylib_key)) = dylib_by_package.get(&dep_unit.package) {
+                let (name, path) = proc_macro::consumer_extern(&dep_unit.package, dylib_path);
+                unit_externs.entry(index).or_default().push((name, path));
+                unit_macro_reads.entry(index).or_default().push(*dylib_key);
+            }
+        }
+    }
+    (unit_externs, unit_macro_reads)
+}
+
+/// The §3.2 W32 build-script pre-pass result: the per-reader env the build
+/// pass folds in, plus the report-row outcomes.
+struct BuildScriptPass {
+    /// The per-reader env (`OUT_DIR` for a crate whose `build.rs` ran).
+    unit_env: BTreeMap<usize, BTreeMap<String, String>>,
+    /// One outcome per package whose `build.rs` ran (or reused).
+    outcomes: Vec<BuildScriptOutcome>,
+}
+
+/// The shared context the §3.2 build-script pre-pass drives over: the CAS
+/// arena/records, the per-unit source table it extends, the graph (for the
+/// reader unit keys), and the spawn params. Grouped so [`run_build_scripts`]
+/// stays under the `too_many_arguments` threshold without an inline allow.
+struct BuildScriptCtx<'a> {
+    records: &'a mut FileStore,
+    arena: &'a mut MappedStore,
+    unit_sources: &'a mut BTreeMap<usize, Vec<(PathBuf, Key)>>,
+    graph: &'a Graph,
+    root: &'a Path,
+    arena_path: &'a Path,
+    records_path: &'a Path,
+    driver: &'a Path,
+    smelt_dir: &'a Path,
+    incremental: &'a Path,
+    worker_count: usize,
+}
+
+/// Run the §3.2 build-script pre-pass: for each plan, decide rerun-or-reuse
+/// through `drive_rerun`, compile the `build.rs` to a host binary through a
+/// real worker, spawn it as a real sandboxed process, parse its `cargo:`
+/// directives, store the `OUT_DIR` contents in the CAS, and join the
+/// `OUT_DIR` digest into the reader's sources and env. Extracted from
+/// `run_build` so the coordinator stays under the `too_many_lines` threshold.
+///
+/// # Errors
+///
+/// Propagates the build-script execution and ledger failures.
+fn run_build_scripts(
+    plans: &BTreeMap<usize, build_script::BuildScriptPlan>,
+    ctx: &mut BuildScriptCtx<'_>,
+) -> Result<BuildScriptPass, DriverError> {
+    let mut unit_env: BTreeMap<usize, BTreeMap<String, String>> = BTreeMap::new();
+    let mut outcomes: Vec<BuildScriptOutcome> = Vec::new();
+    for plan in plans.values() {
+        let reader_unit_key = ctx.graph.units()[plan.reader].key;
+        let prior_record = build_script::load_prior(ctx.records, &plan.package)?;
+        let exec = build_script::BuildScriptExec {
+            root: ctx.root,
+            arena_path: ctx.arena_path,
+            records_path: ctx.records_path,
+            driver: ctx.driver,
+            smelt_dir: ctx.smelt_dir,
+            incremental: ctx.incremental,
+            worker_count: ctx.worker_count,
+            cc: "cc",
+        };
+        let run = build_script::execute(
+            plan,
+            prior_record.as_ref(),
+            &exec,
+            ctx.arena,
+            reader_unit_key,
+        )?;
+        build_script::store_prior(ctx.records, &plan.package, &run.prior)?;
+        // The reader's extra sources (the OUT_DIR files at their canonical VFS
+        // paths) and its per-job env (OUT_DIR) reach the lib compile through
+        // the build pass, so the reader's read-list keys on the OUT_DIR
+        // contents and `env!("OUT_DIR")`/`include!` resolve through the CAS.
+        ctx.unit_sources
+            .entry(plan.reader)
+            .or_default()
+            .extend(run.reader_sources);
+        unit_env.insert(plan.reader, run.reader_env);
+        outcomes.push(run.outcome);
+    }
+    ctx.arena.commit()?;
+    ctx.arena.flush()?;
+    Ok(BuildScriptPass { unit_env, outcomes })
 }
 
 /// The context one build pass drives units over: the request, the scheduled
@@ -783,6 +1010,17 @@ pub(crate) struct BuildPass<'a> {
     /// path the generated file is served from. Empty for units without a
     /// build script.
     pub unit_env: &'a BTreeMap<usize, BTreeMap<String, String>>,
+    /// The §3.1 per-unit extra `--extern` pairs (W34): a consumer crate that
+    /// depends on a `[lib] proc-macro = true` crate binds the host proc-macro
+    /// dylib's path here, so its compile resolves the macro through the
+    /// CAS-keyed dylib. Empty for units without a proc-macro dependency.
+    pub unit_externs: &'a ExternPairs,
+    /// The §3.1 per-unit extra source reads (W34): the content keys of the
+    /// proc-macro dylibs a consumer depends on, folded into the consumer's
+    /// `Source` read-list group so the consumer's result key folds the macro
+    /// it expands (§3.1 "every read ... becomes part of the result's key").
+    /// Empty for units without a proc-macro dependency.
+    pub unit_macro_reads: &'a BTreeMap<usize, Vec<Key>>,
     pub out_dir: &'a Path,
     pub prior_by_unit: BTreeMap<Key, &'a UnitRecord>,
     /// The `-Zcodegen-backend` dylib each stale unit attempts (§2.4.1);
