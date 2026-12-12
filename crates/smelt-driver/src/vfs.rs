@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustc_span::source_map::FileLoader as RustcFileLoader;
@@ -70,7 +70,7 @@ impl RamVfs {
         if Key::of(&bytes) != key {
             return Err(Error::WrongBytes);
         }
-        Arc::make_mut(&mut self.files).insert(path.into(), (key, bytes));
+        Arc::make_mut(&mut self.files).insert(normalize(&path.into()), (key, bytes));
         Ok(())
     }
 
@@ -90,17 +90,51 @@ impl RamVfs {
             .unwrap_or_else(PoisonError::into_inner)
             .push(smelt_cas::Group::Source, key);
     }
+
+    /// The table entry the request resolves to, if any. Lookups go through
+    /// the same lexical normalization registrations do, so a path rustc
+    /// resolved relatively (`include_str!("../Cargo.toml")` against
+    /// `pkg/src/lib.rs` → `pkg/src/../Cargo.toml`) reaches the entry the
+    /// registration filed under its clean name — a real filesystem's `open`
+    /// resolves `..` at the boundary, and this arena serves the same
+    /// surface (§2.3.3).
+    fn lookup(&self, path: &Path) -> Option<&(Key, Arc<[u8]>)> {
+        self.files.get(&normalize(path))
+    }
+}
+
+/// The lexical normalization the arena applies at its boundary: `.` drops
+/// and `..` pops (`..` past the root stays, mirroring how an OS keeps a
+/// leading `..` it cannot resolve). A RAM arena has no symlinks, so lexical
+/// resolution is the whole story — and rustc joins relative include paths
+/// against the including file's directory without normalizing, so the
+/// loader must normalize or the resolved spelling never matches the
+/// registered name.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component.as_os_str());
+                }
+            }
+            component => out.push(component.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Serve the front-end's file questions from the RAM arena. This is the
 /// type `Config.file_loader` boxes (§2.3.3).
 impl RustcFileLoader for RamVfs {
     fn file_exists(&self, path: &Path) -> bool {
-        self.files.contains_key(path)
+        self.lookup(path).is_some()
     }
 
     fn read_file(&self, path: &Path) -> io::Result<String> {
-        let (key, bytes) = self.files.get(path).ok_or_else(not_found(path))?;
+        let (key, bytes) = self.lookup(path).ok_or_else(not_found(path))?;
         self.record(*key);
         String::from_utf8(bytes.to_vec()).map_err(|_| {
             io::Error::new(
@@ -111,7 +145,7 @@ impl RustcFileLoader for RamVfs {
     }
 
     fn read_binary_file(&self, path: &Path) -> io::Result<Arc<[u8]>> {
-        let (key, bytes) = self.files.get(path).ok_or_else(not_found(path))?;
+        let (key, bytes) = self.lookup(path).ok_or_else(not_found(path))?;
         self.record(*key);
         Ok(Arc::clone(bytes))
     }
