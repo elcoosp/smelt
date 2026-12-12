@@ -399,7 +399,10 @@ pub(crate) fn execute(
     // the result's key", and the source *is* the first read) and the sandbox
     // decision over the prior's recorded reads is clean. The reads themselves
     // cannot move without a recompile (the worker is not re-run on the reuse
-    // path), so the source-key check is the moving input.
+    // path), so the source-key check is the moving input. A rejection's
+    // violations ride the outcome — the report row names why the prior was
+    // refused, never silently empty.
+    let mut reuse_rejections = Vec::new();
     let reuse = prior.and_then(|prior| {
         if prior.source == plan.source_key {
             let op = SandboxOp {
@@ -414,10 +417,12 @@ pub(crate) fn execute(
             };
             let report = decide(&op, &prior.reads, None);
             // A violation means the prior's reads no longer vouch the dylib;
-            // re-compile to re-establish the contract.
+            // re-compile to re-establish the contract, and surface the
+            // refusal the gate produced.
             if report.violations.is_empty() {
                 Some((prior.dylib, prior.reads.clone()))
             } else {
+                reuse_rejections = report.violations;
                 None
             }
         } else {
@@ -452,9 +457,9 @@ pub(crate) fn execute(
         }
         // The sandbox result key folds the dylib content key and the worker's
         // recorded reads in (§3.1 "every read ... becomes part of the result's
-        // key"). A fresh compile carries no prior to violate, so the
-        // violations list is empty.
-        (true, false, dylib_key, report.reads, Vec::new())
+        // key"). A fresh compile with no prior carries no gate evidence; a
+        // recompile over a rejected prior carries the refusal's violations.
+        (true, false, dylib_key, report.reads, reuse_rejections)
     };
 
     let key = sandbox_key(&dylib_key, &plan.source_key, &reads, None);
