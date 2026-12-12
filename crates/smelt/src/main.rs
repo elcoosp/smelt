@@ -163,8 +163,8 @@ fn refuse(error: &ParseError) {
     eprint!("{}", help());
 }
 
-/// The command list: the plan's seven §1.1 commands, with the roadmap row
-/// that owns each one not yet real.
+/// The command list: the plan's seven §1.1 commands; each line names the
+/// roadmap row that owns the command, and every command is real.
 fn help() -> String {
     let mut text = String::new();
     let _ = writeln!(text, "smelt — SMELT-CORE CLI (docs/ARCHITECTURE.md §1.1)");
