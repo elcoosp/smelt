@@ -27,7 +27,8 @@ extern crate rustc_target;
 use std::fs;
 use std::time::Instant;
 
-use smelt_driver::native::{ShimExec, run_shim};
+use smelt_driver::ShimRoute;
+use smelt_driver::native::{NativeOutcome, ShimExec, ShimRun, route_cc_argv, run_shim};
 
 const CALLS: usize = 6;
 const C_SOURCE: &str = "\
@@ -36,6 +37,17 @@ int32_t native_value(void) {\n\
     return 17;\n\
 }\n\
 ";
+
+/// Unwrap the compile arm of a shim answer: the bench's argv is always a
+/// compile-to-object invocation, so a passthrough here is a routing bug.
+fn native_run(run: ShimRun) -> NativeOutcome {
+    match run {
+        ShimRun::Native(outcome) => outcome,
+        ShimRun::Passthrough(_) => {
+            panic!("a compile-to-object argv routes to the §3.3 cache, never passthrough")
+        }
+    }
+}
 
 fn main() {
     let workspace = std::env::temp_dir().join(format!(
@@ -81,7 +93,7 @@ fn main() {
             root: &workspace,
         };
         let start = Instant::now();
-        let outcome = run_shim(&args, &exec).expect("the shim answers");
+        let outcome = native_run(run_shim(&args, &exec).expect("the shim answers"));
         let wall = start.elapsed();
         assert!(object_path.is_file(), "call {call} produced the object");
         assert_eq!(
@@ -91,6 +103,32 @@ fn main() {
         );
         walls.push(wall);
     }
+
+    // The routing decision the passthrough arm adds (M2 §3.3 fidelity): the
+    // per-call cost of classifying one intercepted argv — a compile routes
+    // to the cache, a probe passes through.
+    let compile_argv: Vec<String> = args.clone();
+    let probe_argv: Vec<String> = vec!["-c".to_owned(), "probe.c".to_owned()];
+    let mut route_walls_us = Vec::with_capacity(CALLS);
+    for _ in 0..CALLS {
+        let start = Instant::now();
+        assert!(matches!(
+            route_cc_argv(&compile_argv),
+            ShimRoute::Compile(_)
+        ));
+        assert!(matches!(route_cc_argv(&probe_argv), ShimRoute::Passthrough));
+        route_walls_us.push(start.elapsed());
+    }
+    let route_mean: f64 = route_walls_us
+        .iter()
+        .map(|w| w.as_secs_f64() * 1e6)
+        .sum::<f64>()
+        / f64::from(u32::try_from(CALLS).unwrap_or(u32::MAX));
+    println!(
+        "route_mean={route_mean:6.2}µs (runner=development, corpus=bench-native, \
+         command=`cargo test -p smelt-driver --bench native`; commit unrecorded — INV-12's \
+         REF-class entry is W31's)"
+    );
 
     let cold = walls[0].as_secs_f64() * 1e3;
     let warm: Vec<f64> = walls[1..].iter().map(|w| w.as_secs_f64() * 1e3).collect();
