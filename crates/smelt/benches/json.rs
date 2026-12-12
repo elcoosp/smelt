@@ -158,6 +158,7 @@ fn build_bench(schema: &Schema) {
         already_built: false,
         units,
         build_scripts: Vec::new(),
+        proc_macros: Vec::new(),
     };
 
     let start = Instant::now();
