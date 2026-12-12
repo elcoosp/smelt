@@ -28,6 +28,12 @@
 //!   wrapper shim the driver injects into the build-script env, wrapping
 //!   `smelt_cas::drive_native` with a real `cc` delegation, a CAS-keyed
 //!   `.o`, and a copy-only restore for mutable objects (W33).
+//! * [`proc_macro`] — the §3.1 proc-macro honest host path: a `[lib]
+//!   proc-macro = true` crate recognized at graph ingestion, compiled to a
+//!   host proc-macro dylib through a real worker (stock rustc — the §3.1
+//!   "falls back to stock rustc" clause satisfied by construction), keyed by
+//!   content + the worker's recorded reads via `smelt_cas::drive_sandbox`,
+//!   and passed to dependent consumer sessions as `--extern` (W34).
 //! * [`speculate`] — the idle-worker front-end session the §1.4 `smelt
 //!   watch` lifecycle speculates the edited item on (§1.4 2b, W30): one
 //!   real worker process, one stock FE attempt, the session's read-list
@@ -46,6 +52,7 @@
 //! [`pool`]: crate::pool
 //! [`build_script`]: crate::build_script
 //! [`native`]: crate::native
+//! [`proc_macro`]: crate::proc_macro
 //! [`speculate`]: crate::speculate
 
 #![feature(rustc_private)]
@@ -62,6 +69,7 @@ pub mod build_script;
 pub mod metadata;
 pub mod native;
 pub mod pool;
+pub mod proc_macro;
 pub mod proto;
 pub mod sched;
 pub mod speculate;
@@ -75,5 +83,6 @@ pub use pool::{
     UnitRecord, UnitWhy, WhySummary, generation_certificate, generation_certificate_key,
     incremental_root, run_build, run_why,
 };
+pub use proc_macro::{ProcMacroOutcome, ProcMacroPlan, ProcMacroPrior};
 pub use sched::{SchedAudit, SchedRun, SchedTrace, SchedViolation, speculation_fresh};
 pub use speculate::{SpeculationOutcome, speculate_unit};
