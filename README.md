@@ -118,6 +118,13 @@ the head pointer, vouches the record against its current inputs
   protocol schema) instead of the text report.
 - `crates/smelt/fixtures/two_crate/` — the 2-crate fixture the M2 slice-1
   acceptance compiles through real workers.
+- `vendor/cc_vendor/` — the pinned vendored
+  `cc` crate (cc 1.14.0 + shlex + find-msvc-tools, its deps path-patched)
+  the W33 acceptance's real `cc`-build-dependency fixture resolves offline:
+  the §3.2 build-script compile's build-dependency slice compiles it to
+  host rlibs through real workers and the `cc-shim` routes its `$CC`
+  calls — compiles through the §3.3 cache, queries and probes through to
+  the real compiler.
 - `crates/smelt-codegen/` — the one backend (§2.4, orders W11/W08/W10b/
   W12/W13): the `-Zcodegen-backend` plugin dylib (`__rustc_codegen_backend`),
   the D-03 `SMELT_CAS` handle contract, the §2.3.4 `metadata_loader()`
