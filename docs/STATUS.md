@@ -89,6 +89,15 @@ closes).
 - Registry build dependencies (non-path) — the §3.2 build-dep slice
   compiles vendored path deps; a registry build dep refuses honestly
   (its source is not in the checkout).
+  **Resolved after this table was written** (`7c896fe`–`278afb1`,
+  2026-12-12): the lock's pinned registry rows now resolve against the
+  local cargo registry cache (`decide_registry_source`,
+  `crates/smelt-driver/src/build_script.rs`), refused (never guessed) when
+  the cache carries only a neighboring version; recursive registry-dep
+  walks resolve the same way. Acceptance:
+  `crates/smelt-driver/tests/m7_registry_build_dep.rs` (5 tests); demo:
+  `examples/registry_build_dep_demo.rs`. The bullet above is kept as the
+  pre-landing record.
 
 ## Gates (this session, base `56d4b8c`)
 
