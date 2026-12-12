@@ -39,6 +39,34 @@
 //! `include!(concat!(env!("OUT_DIR"), …))` resolve through the arena, not
 //! the disk. INV-07: every noun here is a real external interface — a
 //! spawned worker, a spawned build-script process — never a simulation.
+//!
+//! ## The registry half (§3.2, the handoff's "Not-run" item)
+//!
+//! The build-dependency slice the W33 completion note landed compiles
+//! *vendored path deps* — a version-only request (a registry build dep) was
+//! refused honestly because its source is not in the checkout. The
+//! machine-readable handoff (`docs/STATUS.md`, "Not-run (honest, §0
+//! environment honesty)") names that refusal the slice's remaining gap:
+//!
+//! > "Registry build dependencies (non-path) — the §3.2 build-dep slice
+//! >  compiles vendored path deps; a registry build dep refuses honestly
+//! >  (its source is not in the checkout)."
+//!
+//! This half closes it with the established placement (§0: wrap the
+//! existing core, add the real I/O edge): the resolution *decision* is the
+//! sans-IO [`decide_registry_source`] — the lock's pinned registry row
+//! (`smelt_cas::Lockfile`, §2.1's "Parse `Cargo.lock` … by content")
+//! against the extracted trees the *local* cargo registry cache carries —
+//! and the real edges read the lock, list the cache, and compile the
+//! resolved trees to host rlibs through real workers (the same
+//! `compile_build_dep` path the vendored slice rides). The honesty
+//! boundary moves with the facts: a dep the lock pins but the cache does
+//! not carry is refused, never guessed from a neighboring version — the
+//! planted control is the wrong-version detector (§3.7). The registry
+//! source's trust root stays local-only (zero network, the §4.3 posture):
+//! cargo already extracted and checksummed the tree at fetch time, and the
+//! driver keys the bytes it reads (INV-01: a value is valid by its key or
+//! its read-list).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -48,8 +76,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use smelt_cas::{
-    FileStore, Group, Key, MappedStore, Profile, ReadList, RerunOp, RerunReport, Store, Tag,
-    drive_rerun, join_out_dir,
+    FileStore, Group, Key, LockPackage, Lockfile, MappedStore, Profile, ReadList, RerunOp,
+    RerunReport, Store, Tag, drive_rerun, join_out_dir,
 };
 
 use crate::pool::{DriverError, Pool, io_error};
@@ -257,10 +285,11 @@ fn reader_out_dir(smelt_dir: &Path, package: &str) -> PathBuf {
     smelt_dir.join("build-out").join(package)
 }
 
-/// One build dependency a package's `[build-dependencies]` declares as a
-/// path dependency (the §3.2 slice: the vendored-fixture shape — a registry
-/// build dependency's source is not in the checkout, so there is nothing to
-/// compile and the resolver refuses honestly rather than guessing).
+/// One build dependency a package's `[build-dependencies]` declares — a
+/// path dependency out of the checkout, or a registry dependency resolved
+/// from the local cargo registry cache (the §3.2 slice plus its registry
+/// half: the vendored-fixture shape and the version-only shape both end at
+/// a real source dir a worker compiles).
 #[derive(Clone, Debug)]
 pub struct BuildDepPlan {
     /// The crate name the `--extern` binds the compiled rlib under.
@@ -269,14 +298,29 @@ pub struct BuildDepPlan {
     pub source: PathBuf,
     /// The `[package].edition` the dep's manifest declares (`2015` default).
     pub edition: String,
-    /// The names of the path deps this dep's own `[dependencies]` declare
-    /// (compiled first, so the `--extern` list is dependency-first).
+    /// The names of the deps this dep's own `[dependencies]` declare
+    /// (compiled first, so the `--extern` list is dependency-first; path
+    /// deps resolve out of the checkout, registry deps through the
+    /// registry half).
     pub deps: Vec<String>,
 }
 
-/// Parse one manifest's `[package]` name/edition and the path-dep names of
-/// one dependency table. Returns `(name, edition, path-dep names)`.
-fn parse_dep_manifest(manifest_dir: &Path) -> Result<(String, String, Vec<String>), DriverError> {
+/// One registry dependency a manifest's dependency table declares: the
+/// package name and the `version` request it carries (`None` when the
+/// entry names no version).
+pub(crate) type RegistryRequest = (String, Option<String>);
+
+/// Parse one manifest's `[package]` name/edition and the path-dep and
+/// registry-dep requests of one dependency table. Returns `(name, edition,
+/// path-dep names, registry-dep requests)`. The split is the declared
+/// `path` key: an entry with one is a checkout dep, an entry without one is
+/// a version request (a registry dep the lock pins — or, honestly refused
+/// at resolution, a git/patched dep the registry half cannot serve). The
+/// registry requests carry the manifest's `version` string when it declares
+/// one — the exact pin the resolution matches multi-row locks against.
+fn parse_dep_manifest(
+    manifest_dir: &Path,
+) -> Result<(String, String, Vec<String>, Vec<RegistryRequest>), DriverError> {
     let manifest_path = manifest_dir.join("Cargo.toml");
     let bytes = fs::read(&manifest_path)
         .map_err(|error| io_error(&format!("reading {}", manifest_path.display()), &error))?;
@@ -304,35 +348,43 @@ fn parse_dep_manifest(manifest_dir: &Path) -> Result<(String, String, Vec<String
         .and_then(toml::Value::as_str)
         .unwrap_or("2015")
         .to_owned();
-    let path_deps = table
-        .get("dependencies")
-        .and_then(toml::Value::as_table)
-        .map(|deps| {
-            deps.iter()
-                .filter_map(|(dep_name, value)| {
-                    value
-                        .as_table()
-                        .and_then(|decl| decl.get("path"))
+    let mut path_deps = Vec::new();
+    let mut registry_deps: Vec<RegistryRequest> = Vec::new();
+    if let Some(deps) = table.get("dependencies").and_then(toml::Value::as_table) {
+        for (dep_name, value) in deps {
+            let Some(decl) = value.as_table() else {
+                continue;
+            };
+            if decl.get("path").and_then(toml::Value::as_str).is_some() {
+                path_deps.push(dep_name.clone());
+            } else {
+                registry_deps.push((
+                    dep_name.clone(),
+                    decl.get("version")
                         .and_then(toml::Value::as_str)
-                        .map(|_| dep_name.clone())
-                })
-                .collect::<Vec<String>>()
-        })
-        .unwrap_or_default();
-    Ok((name, edition, path_deps))
+                        .map(ToOwned::to_owned),
+                ));
+            }
+        }
+    }
+    Ok((name, edition, path_deps, registry_deps))
 }
 
-/// Resolve the path-dependency graph a package's `[build-dependencies]`
-/// declares, dependencies-first so the compile order links. Registry build
-/// dependencies (a version request with no `path`) are refused honestly:
-/// their source is not in the checkout, and §3.2's compile is a real rustc
-/// invocation that needs real sources — the vendored-fixture shape carries
-/// path deps.
+/// Resolve the dependency graph a package's `[build-dependencies]`
+/// declares, dependencies-first so the compile order links. A `path`
+/// request resolves inside the checkout (the vendored-fixture shape); a
+/// version request resolves through the registry half — the lock's pinned
+/// registry row against the local cargo registry cache
+/// ([`decide_registry_source`]), walked recursively over the dep's own
+/// `[dependencies]` (a registry dep's registry deps resolve the same way).
 ///
 /// # Errors
 ///
-/// Returns [`DriverError::Io`] when a manifest is unreadable or a build
-/// dependency is not a path dependency.
+/// Returns [`DriverError::Io`] when a manifest is unreadable, and
+/// [`DriverError::Ingest`] when a registry request the lock pins no
+/// registry row for, or pins a version the local cache does not carry,
+/// refuses honestly — or when the closure would link two versions of one
+/// crate name under one `--extern`.
 pub(crate) fn resolve_build_deps(
     root: &Path,
     package: &str,
@@ -350,22 +402,63 @@ pub(crate) fn resolve_build_deps(
     let Some(build_deps) = build_deps else {
         return Ok(Vec::new());
     };
-    // Depth-first resolution: each dep's manifest declares its own path
-    // deps; a node is planned after its dependencies and never twice.
+    // Depth-first resolution: each dep's manifest declares its own deps; a
+    // node is planned after its dependencies and never twice. Path nodes
+    // dedup by crate name; registry nodes by name and version (a registry
+    // closure can carry two versions of one name — which then refuses: one
+    // crate name links per build script).
     let mut order: Vec<BuildDepPlan> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut path_seen: BTreeSet<String> = BTreeSet::new();
+    let mut registry_seen: BTreeMap<String, String> = BTreeMap::new();
+    // The registry half's context (§2.1 "Parse `Cargo.lock` … by
+    // content"): the lock cargo resolved, and the extracted trees the local
+    // registry cache carries per dep name. Loaded lazily — a pure-path
+    // closure (the vendored-fixture shape) never touches them.
+    let mut lock: Option<Lockfile> = None;
+    let mut cache: BTreeMap<String, Vec<CacheSource>> = BTreeMap::new();
     for (dep_name, value) in build_deps {
-        let Some(path) = value
+        if let Some(path) = value
             .as_table()
             .and_then(|decl| decl.get("path"))
             .and_then(toml::Value::as_str)
-        else {
-            return Err(DriverError::Io(format!(
-                "the build dependency {dep_name} of {package} is not a path dependency (the \
-                 §3.2 build-dep compile needs real sources in the checkout)"
+        {
+            resolve_build_dep(&manifest_dir.join(path), &mut order, &mut path_seen)?;
+            continue;
+        }
+        if lock.is_none() {
+            lock = Some(lockfile_of(root)?);
+        }
+        let lock = lock
+            .as_ref()
+            .expect("the registry half's lock loaded above");
+        let version_req = value
+            .as_table()
+            .and_then(|decl| decl.get("version"))
+            .and_then(toml::Value::as_str);
+        let sources = cached_sources(dep_name, &mut cache)?;
+        let source = decide_registry_source(dep_name, version_req, &lock.packages, &sources)?;
+        resolve_registry_dep(
+            source,
+            lock,
+            &mut order,
+            &mut path_seen,
+            &mut registry_seen,
+            &mut cache,
+        )?;
+    }
+    // One crate name links per build script: a closure mixing a path node
+    // and a registry node of the same name would bind one `--extern` name
+    // to two rlibs. (Registry-registry collisions refuse inside the walk;
+    // path-path dedups by name.)
+    let mut linked: BTreeSet<String> = BTreeSet::new();
+    for plan in &order {
+        if !linked.insert(plan.name.replace('-', "_")) {
+            return Err(DriverError::Ingest(format!(
+                "the build dependency closure of {package} carries two versions of {} (one \
+                 crate name links per build script)",
+                plan.name
             )));
-        };
-        resolve_build_dep(&manifest_dir.join(path), &mut order, &mut seen)?;
+        }
     }
     Ok(order)
 }
@@ -381,7 +474,10 @@ fn resolve_build_dep(
     let canonical = source
         .canonicalize()
         .map_err(|error| io_error(&format!("resolving {}", source.display()), &error))?;
-    let (name, edition, path_deps) = parse_dep_manifest(&canonical)?;
+    // A path node's own version-only deps stay the path slice's flat
+    // semantics (ignored — the vendored-fixture shape declares its closure
+    // as path deps); the registry half's nodes walk theirs.
+    let (name, edition, path_deps, _registry_deps) = parse_dep_manifest(&canonical)?;
     if seen.contains(&name) {
         return Ok(());
     }
@@ -423,6 +519,326 @@ fn dep_path_of(dir: &Path, dep_name: &str) -> Result<PathBuf, DriverError> {
             ))
         })?;
     Ok(dir.join(path))
+}
+
+/// One extracted source tree the local cargo registry cache carries: a
+/// `<name>-<version>` dir under `$CARGO_HOME/registry/src/<index-hash>/` —
+/// the tree cargo extracted and checksummed when it fetched the crate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheSource {
+    /// The crate name the tree was listed for.
+    pub name: String,
+    /// The crate version the tree carries (the dir name's tail).
+    pub version: String,
+    /// The extracted source dir.
+    pub dir: PathBuf,
+}
+
+/// The registry half's resolution decision (sans-IO, the drive_* pattern —
+/// §3.7): the lock's pinned registry row for `dep` against the extracted
+/// trees the local cargo registry cache carries. Resolves the tree the
+/// lock pins — and refuses, naming both versions, when the cache carries a
+/// *neighboring* version: serving the neighboring tree would compile bytes
+/// the lock never pinned, INV-01's missing-input bug (the planted control
+/// pins this as the wrong-version detector).
+///
+/// The lock lookup rides the [`LockPackage`] rows §2.1's
+/// `smelt_cas::Lockfile::parse` produces: the registry half resolves only
+/// rows whose `source` is a registry — a patched or path-resolved row
+/// carries its source inside the checkout and must be declared as a path
+/// dep. A name the lock resolved to several registry versions pins only
+/// when `version_req` names one exactly (the manifest's `version = "…"`
+/// string); otherwise the resolution refuses — guessing a row among
+/// several is the same missing-input bug at the lock level.
+///
+/// # Errors
+///
+/// Returns [`DriverError::Ingest`] when the lock pins no registry row for
+/// `dep`, when it resolved several registry versions and `version_req`
+/// names none exactly, or when it pins a version the cache does not carry
+/// (the refusal names the pin and every version the cache does carry, with
+/// the remedy).
+pub fn decide_registry_source<'a>(
+    dep: &str,
+    version_req: Option<&str>,
+    lock: &[LockPackage],
+    cache: &'a [CacheSource],
+) -> Result<&'a CacheSource, DriverError> {
+    let rows: Vec<&LockPackage> = lock
+        .iter()
+        .filter(|row| {
+            row.name == dep
+                && row
+                    .source
+                    .as_deref()
+                    .is_some_and(|source| source.starts_with("registry"))
+        })
+        .collect();
+    let pin = match rows.as_slice() {
+        [] => {
+            return Err(DriverError::Ingest(format!(
+                "the workspace Cargo.lock pins no registry package {dep} — a patched, git-, \
+                 or path-resolved dep must be declared as a path dependency (the registry \
+                 half resolves the lock's registry rows)"
+            )));
+        }
+        [only] => *only,
+        many => {
+            let Some(req) = version_req else {
+                let versions = many
+                    .iter()
+                    .map(|row| row.version.as_str())
+                    .collect::<Vec<&str>>()
+                    .join(", ");
+                return Err(DriverError::Ingest(format!(
+                    "the workspace Cargo.lock resolved several registry versions of {dep} \
+                     ({versions}) — the registry half resolves unambiguous pins only, so \
+                     the request must name one exactly (or vendor the dependency as a \
+                     path dep)"
+                )));
+            };
+            let Some(exact) = many.iter().find(|row| row.version == req) else {
+                let versions = many
+                    .iter()
+                    .map(|row| row.version.as_str())
+                    .collect::<Vec<&str>>()
+                    .join(", ");
+                return Err(DriverError::Ingest(format!(
+                    "the workspace Cargo.lock resolved several registry versions of {dep} \
+                     ({versions}) and the request {req} names none exactly — the registry \
+                     half resolves unambiguous pins only (or vendor the dependency as a \
+                     path dep)"
+                )));
+            };
+            *exact
+        }
+    };
+    if let Some(tree) = cache.iter().find(|tree| tree.version == pin.version) {
+        return Ok(tree);
+    }
+    let mut cached_versions: Vec<&str> = cache.iter().map(|tree| tree.version.as_str()).collect();
+    cached_versions.sort_unstable();
+    cached_versions.dedup();
+    let listed = if cached_versions.is_empty() {
+        format!("no {dep} source tree")
+    } else {
+        format!("{dep} {}", cached_versions.join(", "))
+    };
+    Err(DriverError::Ingest(format!(
+        "the lock pins {dep} {}, but the local cargo registry cache carries {listed} — \
+         refusing rather than guessing a neighboring version (build the workspace with \
+         cargo once to warm the cache, or vendor the dependency as a path dep)",
+        pin.version
+    )))
+}
+
+/// The workspace's resolved lock (§2.1): the registry half's version pins.
+/// The lock cargo wrote at resolution time is the source of truth — the
+/// driver never re-resolves.
+///
+/// # Errors
+///
+/// Returns [`DriverError::Ingest`] when the workspace carries no lock
+/// (with the remedy) or the lock does not parse; [`DriverError::Io`] when
+/// the file is unreadable.
+fn lockfile_of(root: &Path) -> Result<Lockfile, DriverError> {
+    let path = root.join("Cargo.lock");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(DriverError::Ingest(format!(
+                "the workspace carries no Cargo.lock at {} — the registry build-dep half \
+                 resolves the lock cargo wrote (run cargo once to resolve it, or declare \
+                 path dependencies)",
+                path.display()
+            )));
+        }
+        Err(error) => return Err(io_error(&format!("reading {}", path.display()), &error)),
+    };
+    Lockfile::parse(&bytes)
+        .map_err(|error| DriverError::Ingest(format!("the workspace Cargo.lock: {error}")))
+}
+
+/// The extracted source trees the local cargo registry cache carries for
+/// one dep name: the `<name>-<version>` dirs under
+/// `$CARGO_HOME/registry/src/<index-hash>/` (`CARGO_HOME` env, else the
+/// HOME-relative default cargo writes). A cache cargo never populated
+/// yields an empty list — the resolution then refuses with the remedy, it
+/// never reaches the network (the §4.3 local-only posture: the driver
+/// vendors and fetches nothing).
+///
+/// # Errors
+///
+/// Returns [`DriverError::Io`] when a directory walk fails, and
+/// [`DriverError::Ingest`] when neither `CARGO_HOME` nor `HOME` names a
+/// cache root.
+fn registry_cache_sources(dep_name: &str) -> Result<Vec<CacheSource>, DriverError> {
+    let cargo_home = match std::env::var_os("CARGO_HOME") {
+        Some(home) => PathBuf::from(home),
+        None => match std::env::var_os("HOME") {
+            Some(home) => PathBuf::from(home).join(".cargo"),
+            None => {
+                return Err(DriverError::Ingest(
+                    "the local cargo registry cache cannot be located: neither CARGO_HOME \
+                     nor HOME is set"
+                        .to_owned(),
+                ));
+            }
+        },
+    };
+    let src = cargo_home.join("registry").join("src");
+    let Ok(indices) = fs::read_dir(&src) else {
+        // A cache cargo never populated: no trees — the resolution refuses
+        // with the cache's remedy rather than reaching the network.
+        return Ok(Vec::new());
+    };
+    let prefix = format!("{dep_name}-");
+    let mut found = Vec::new();
+    for index in indices {
+        let index =
+            index.map_err(|error| io_error(&format!("walking {}", src.display()), &error))?;
+        let index = index.path();
+        if !index.is_dir() {
+            continue;
+        }
+        let trees = fs::read_dir(&index)
+            .map_err(|error| io_error(&format!("walking {}", index.display()), &error))?;
+        for tree in trees {
+            let tree = tree
+                .map_err(|error| io_error(&format!("walking {}", index.display()), &error))?
+                .path();
+            if !tree.is_dir() {
+                continue;
+            }
+            let Some(name) = tree.file_name().and_then(std::ffi::OsStr::to_str) else {
+                continue;
+            };
+            let Some(version) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            // The tail is the version only if it parses as one: a dep named
+            // `foo` must not claim a `foo-bar-1.0.0` tree (another crate
+            // whose name shares the prefix).
+            if !version
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_digit())
+            {
+                continue;
+            }
+            found.push(CacheSource {
+                name: dep_name.to_owned(),
+                version: version.to_owned(),
+                dir: tree,
+            });
+        }
+    }
+    found.sort_by(|a, b| a.version.cmp(&b.version));
+    Ok(found)
+}
+
+/// The cache rows for one dep name, listed once per name per resolution.
+///
+/// # Errors
+///
+/// Propagates [`registry_cache_sources`]' failures.
+fn cached_sources(
+    dep_name: &str,
+    cache: &mut BTreeMap<String, Vec<CacheSource>>,
+) -> Result<Vec<CacheSource>, DriverError> {
+    if let Some(sources) = cache.get(dep_name) {
+        return Ok(sources.clone());
+    }
+    let sources = registry_cache_sources(dep_name)?;
+    cache.insert(dep_name.to_owned(), sources.clone());
+    Ok(sources)
+}
+
+/// One depth-first node of the registry half's walk: resolve the dep's
+/// manifest out of its cache tree, plan its own deps first (path deps out
+/// of the checkout, registry deps through the lock + cache), then file the
+/// dep itself. Dedup is by crate name and version — a registry closure can
+/// carry two versions of one name, which refuses (one crate name links per
+/// build script).
+///
+/// # Errors
+///
+/// Returns [`DriverError::Io`] when the dep's manifest is unreadable, and
+/// propagates the resolution's [`DriverError::Ingest`] refusals.
+fn resolve_registry_dep(
+    source: &CacheSource,
+    lock: &Lockfile,
+    order: &mut Vec<BuildDepPlan>,
+    path_seen: &mut BTreeSet<String>,
+    registry_seen: &mut BTreeMap<String, String>,
+    cache: &mut BTreeMap<String, Vec<CacheSource>>,
+) -> Result<(), DriverError> {
+    let canonical = source
+        .dir
+        .canonicalize()
+        .map_err(|error| io_error(&format!("resolving {}", source.dir.display()), &error))?;
+    let (name, edition, path_deps, registry_requests) = parse_dep_manifest(&canonical)?;
+    let extern_name = name.replace('-', "_");
+    if let Some(planned) = registry_seen.get(&extern_name) {
+        if *planned == source.version {
+            return Ok(());
+        }
+        return Err(DriverError::Ingest(format!(
+            "the build dependency closure needs two versions of {name} ({planned} and {}) — \
+             one crate name links per build script",
+            source.version
+        )));
+    }
+    registry_seen.insert(extern_name, source.version.clone());
+    for path_dep in &path_deps {
+        // A dep's own path dep resolves relative to the dep's manifest dir.
+        let dep_source = dep_path_of(&canonical, path_dep)?;
+        resolve_build_dep(&dep_source, order, path_seen)?;
+    }
+    // The node's resolved closure is the LOCK row's dependency list — the
+    // manifest's table over-approximates it (optional and target-gated deps
+    // the resolution did not enable are declared but never resolved). Only
+    // the requests the row lists walk; the rest never compiled.
+    let resolved = lock
+        .packages
+        .iter()
+        .find(|row| row.name == source.name && row.version == source.version)
+        .ok_or_else(|| {
+            DriverError::Ingest(format!(
+                "the workspace Cargo.lock carries no row for {name} {} (the registry half \
+                 resolved its tree from the cache)",
+                source.version
+            ))
+        })?;
+    let resolved_names: BTreeSet<&str> = resolved
+        .dependencies
+        .iter()
+        .map(|dep| dep.name.as_str())
+        .collect();
+    let mut walked = Vec::new();
+    for (registry_dep, version_req) in &registry_requests {
+        if !resolved_names.contains(registry_dep.as_str()) {
+            continue;
+        }
+        let sources = cached_sources(registry_dep, cache)?;
+        let pinned = decide_registry_source(
+            registry_dep,
+            version_req.as_deref(),
+            &lock.packages,
+            &sources,
+        )?;
+        resolve_registry_dep(pinned, lock, order, path_seen, registry_seen, cache)?;
+        walked.push(registry_dep.clone());
+    }
+    let mut deps = path_deps;
+    deps.extend(walked);
+    order.push(BuildDepPlan {
+        name,
+        source: canonical,
+        edition,
+        deps,
+    });
+    Ok(())
 }
 
 /// The host binary path the worker compiles `build.rs` to.
