@@ -53,6 +53,24 @@ pub enum DriverError {
     Worker(String),
     /// The fixture's `Cargo.lock` or manifests did not ingest (§2.1).
     Ingest(String),
+    /// The records store failed, with its typed [`Error`] kept so the
+    /// §2.1 exit-3 corruption class survives the driver edge instead of
+    /// flattening into a string (`is_corruption`, INV-05).
+    Store(Error),
+}
+
+impl DriverError {
+    /// Whether the failure is store corruption: the §2.1 contract's exit-3
+    /// class ("store corruption detected (never serve wrong bytes, INV-05)")
+    /// reachable through the driver edge, classified by the store's own
+    /// [`Error::is_corruption`].
+    #[must_use]
+    pub fn is_corruption(&self) -> bool {
+        match self {
+            Self::Store(error) => error.is_corruption(),
+            Self::Io(_) | Self::Worker(_) | Self::Ingest(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for DriverError {
@@ -61,6 +79,7 @@ impl fmt::Display for DriverError {
             Self::Io(message) => write!(formatter, "driver I/O failed: {message}"),
             Self::Worker(message) => write!(formatter, "worker failed: {message}"),
             Self::Ingest(message) => write!(formatter, "ingestion failed: {message}"),
+            Self::Store(error) => write!(formatter, "the records store failed: {error}"),
         }
     }
 }
@@ -69,7 +88,7 @@ impl std::error::Error for DriverError {}
 
 impl From<Error> for DriverError {
     fn from(error: Error) -> Self {
-        Self::Io(error.to_string())
+        Self::Store(error)
     }
 }
 
@@ -1479,5 +1498,36 @@ fn loader_path(libdir: &Path) -> String {
     match std::env::var_os("LD_LIBRARY_PATH") {
         Some(existing) => format!("{}:{}", libdir.display(), existing.to_string_lossy()),
         None => libdir.display().to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DriverError, Error};
+
+    // §2.1's exit-3 class must survive the driver edge: the store error
+    // keeps its typed variant on `DriverError::Store` instead of
+    // flattening into an `Io` string (INV-05), so `is_corruption`
+    // classifies it.
+    #[test]
+    fn a_typed_store_error_keeps_its_corruption_class_through_drivererror() {
+        let error = DriverError::from(Error::Torn);
+        assert_eq!(error, DriverError::Store(Error::Torn));
+        assert!(error.is_corruption(), "a torn store is corruption");
+        assert!(
+            DriverError::from(Error::WrongBytes).is_corruption(),
+            "served-wrong-bytes is corruption"
+        );
+    }
+
+    #[test]
+    fn refusals_that_served_no_corrupt_bytes_stay_out_of_the_class() {
+        assert!(
+            !DriverError::from(Error::NotFound).is_corruption(),
+            "an absent key is staleness, not corruption"
+        );
+        assert!(!DriverError::Io("pipe closed".to_owned()).is_corruption());
+        assert!(!DriverError::Worker("job refused".to_owned()).is_corruption());
+        assert!(!DriverError::Ingest("no [package]".to_owned()).is_corruption());
     }
 }
