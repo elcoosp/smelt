@@ -822,6 +822,16 @@ fn assemble_current(pass: &BuildPass<'_>, slice: &[SliceUnit], position: usize) 
     for (_, key) in &pass.unit_sources[&unit.graph_index] {
         current.push(Group::Source, *key);
     }
+    // §3.1 W34: a consumer crate's read-list folds the content keys of the
+    // proc-macro dylibs it depends on, under `Source` — the macro the
+    // consumer expands is a read the result key must fold in (§3.1 "every
+    // read ... becomes part of the result's key"). The dylib's path joins
+    // the `--extern` table in `dep_pairs_of`; the content key joins here.
+    if let Some(macro_reads) = pass.unit_macro_reads.get(&unit.graph_index) {
+        for &key in macro_reads {
+            current.push(Group::Source, key);
+        }
+    }
     for &dep in &unit.cg_deps {
         if let Some(key) = slice[dep].rlib_key {
             current.push(Group::Deps, key);
@@ -1051,7 +1061,8 @@ fn dep_pairs_of(pass: &BuildPass<'_>, position: usize) -> Vec<(String, PathBuf)>
         .enumerate()
         .map(|(pos, &index)| (index, pos))
         .collect();
-    unit.deps
+    let mut pairs: Vec<(String, PathBuf)> = unit
+        .deps
         .iter()
         .filter_map(|dep| position_of.get(dep).map(|&pos| (dep, pos)))
         .map(|(dep, _pos)| {
@@ -1059,7 +1070,16 @@ fn dep_pairs_of(pass: &BuildPass<'_>, position: usize) -> Vec<(String, PathBuf)>
             let rlib = pass.out_dir.join(format!("lib{}.rlib", dep_unit.name));
             (dep_unit.name.clone(), rlib)
         })
-        .collect()
+        .collect();
+    // §3.1 W34: append the proc-macro dylib's path as an extra `--extern`
+    // pair — a consumer crate that depends on a `[lib] proc-macro = true`
+    // crate binds the host dylib here, so its compile resolves the macro
+    // through the CAS-keyed dylib (not a disk lib). The dylib's content key
+    // joins the read-list in `assemble_current`.
+    if let Some(macro_externs) = pass.unit_externs.get(&graph_index) {
+        pairs.extend(macro_externs.iter().cloned());
+    }
+    pairs
 }
 
 /// Place every ready node into the shortest preferred-class deque
