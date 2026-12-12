@@ -36,5 +36,9 @@ harness = false
 name = "native"
 harness = false
 
+[[bench]]
+name = "proc_macro"
+harness = false
+
 [lints]
 workspace = true
