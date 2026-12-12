@@ -77,7 +77,9 @@ pub mod vfs;
 pub mod worker;
 
 pub use build_script::{BuildScriptOutcome, BuildScriptPlan, BuildScriptPrior};
-pub use native::{NativeOutcome, NativePrior, parse_cc_argv, shim_env};
+pub use native::{
+    NativeOutcome, NativePrior, ShimRoute, ShimRun, parse_cc_argv, route_cc_argv, shim_env,
+};
 pub use pool::{
     BuildReport, BuildRequest, Certificate, DriverError, GenerationRecord, Pool, UnitOutcome,
     UnitRecord, UnitWhy, WhySummary, generation_certificate, generation_certificate_key,
