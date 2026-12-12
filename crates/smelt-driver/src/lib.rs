@@ -76,7 +76,9 @@ pub mod speculate;
 pub mod vfs;
 pub mod worker;
 
-pub use build_script::{BuildScriptOutcome, BuildScriptPlan, BuildScriptPrior};
+pub use build_script::{
+    BuildScriptOutcome, BuildScriptPlan, BuildScriptPrior, CacheSource, decide_registry_source,
+};
 pub use native::{
     NativeOutcome, NativePrior, ShimRoute, ShimRun, parse_cc_argv, route_cc_argv, shim_env,
 };
