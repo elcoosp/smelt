@@ -106,7 +106,10 @@ fn write_fixture(dir: &Path) {
 /// Measure the §3.1 sandbox keying decision (the sans-IO core) directly: the
 /// cold and warm calls both pay one `drive_sandbox` over the recorded reads.
 /// The honest drive answers `Ok` with no violations; the key is stable across
-/// calls whose inputs hold.
+/// calls whose inputs hold. The second op drives the checkout-local keying
+/// the driver's manifest-reader classification feeds (§3.1 "a manifest-
+/// reading macro is keyed checkout-local"): the same decision with the
+/// checkout identity folded in, measuring the classification's key cost.
 fn bench_decide() {
     let macro_dylib = Key::of(b"macrocrate dylib bytes");
     let input = Key::of(b"macrocrate/src/lib.rs");
@@ -128,6 +131,7 @@ fn bench_decide() {
         let report = decide(&op, &recorded, None);
         let wall = start.elapsed();
         assert!(report.violations.is_empty(), "the honest drive is clean");
+        assert!(!report.checkout_local, "a plain macro keys content-only");
         walls.push(wall);
     }
     let total: f64 = walls.iter().map(|w| w.as_secs_f64() * 1e6).sum();
@@ -137,6 +141,42 @@ fn bench_decide() {
          command=`cargo test -p smelt-driver --bench proc_macro`; commit unrecorded — INV-12's \
          REF-class entry is W31's)",
         total / n
+    );
+
+    // The manifest-reader row: the recorded reads carry the manifest's
+    // content key, so the driver's classification (§3.1) sets
+    // `loads_manifest_reader` and the result key folds the checkout in.
+    let manifest_key = Key::of(b"macrocrate/Cargo.toml");
+    recorded.push(smelt_cas::Group::Source, manifest_key);
+    let checkout = Key::domain("smelt checkout 1", &[b"/ws/checkout".as_slice()]);
+    let reader_op = smelt_cas::SandboxOp {
+        macro_dylib,
+        input,
+        recorded: recorded.clone(),
+        loads_manifest_reader: true,
+        checkout,
+        content_only: false,
+        backend_failed: false,
+        unit: 0,
+    };
+    let mut reader_walls = Vec::with_capacity(CALLS);
+    for _ in 0..CALLS {
+        let start = Instant::now();
+        let report = decide(&reader_op, &recorded, None);
+        let wall = start.elapsed();
+        assert!(report.violations.is_empty(), "the honest drive is clean");
+        assert!(
+            report.checkout_local,
+            "a manifest-reading macro keys checkout-local"
+        );
+        reader_walls.push(wall);
+    }
+    let reader_total: f64 = reader_walls.iter().map(|w| w.as_secs_f64() * 1e6).sum();
+    println!(
+        "decide-checkout-local calls={CALLS} mean={:7.2}µs (runner=development, \
+         corpus=bench-procmacro, command=`cargo test -p smelt-driver --bench proc_macro`; \
+         commit unrecorded — INV-12's REF-class entry is W31's)",
+        reader_total / n
     );
 }
 
