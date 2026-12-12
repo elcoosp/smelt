@@ -713,10 +713,12 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         let exec = build_script::BuildScriptExec {
             root: &request.root,
             arena_path: &arena_path,
+            records_path: &records_path,
             driver: &driver,
             smelt_dir: &smelt_dir,
             incremental: &incremental,
             worker_count: request.workers,
+            cc: "cc",
         };
         let run = build_script::execute(
             plan,
