@@ -92,22 +92,28 @@ impl std::error::Error for GcError {}
 
 impl From<Error> for GcError {
     fn from(error: Error) -> Self {
-        match error {
-            // INV-05's class: torn or inconsistent bytes are corruption.
-            Error::Torn
-            | Error::Integrity
-            | Error::BadCrc
-            | Error::BadMagic
-            | Error::WrongBytes
-            | Error::Truncated => Self::Corruption(error.to_string()),
-            other => Self::Store(other.to_string()),
+        // INV-05's class, classified by the store error itself so this
+        // edge and the driver edge agree on exactly which bytes count.
+        if error.is_corruption() {
+            Self::Corruption(error.to_string())
+        } else {
+            Self::Store(error.to_string())
         }
     }
 }
 
 impl From<DriverError> for GcError {
     fn from(error: DriverError) -> Self {
-        Self::Driver(error.to_string())
+        match error {
+            // The typed store error keeps its §2.1 exit-3 class through
+            // the driver edge (`DriverError::Store`, INV-05); the gc
+            // command drives the driver's certificate chain, so a torn
+            // store reached through it must still report corruption.
+            DriverError::Store(store) if store.is_corruption() => {
+                Self::Corruption(store.to_string())
+            }
+            other => Self::Driver(other.to_string()),
+        }
     }
 }
 
@@ -489,4 +495,28 @@ fn retired_files(smelt_dir: &Path) -> Result<Vec<(Retired, PathBuf)>, GcError> {
         ));
     }
     Ok(retired)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DriverError, Error, GcError};
+
+    // §2.1's exit-3 class must survive both conversion edges the gc
+    // command owns: the store error's own class (INV-05) and the typed
+    // store error the driver now carries (`DriverError::Store`).
+    #[test]
+    fn a_typed_store_error_classified_by_the_store_itself() {
+        assert!(matches!(GcError::from(Error::Torn), GcError::Corruption(_)));
+        assert!(matches!(GcError::from(Error::Full), GcError::Store(_)));
+    }
+
+    #[test]
+    fn a_corruption_through_the_driver_edge_still_reports_corruption() {
+        let corruption = GcError::from(DriverError::Store(Error::WrongBytes));
+        assert!(corruption.is_corruption());
+        assert!(
+            !GcError::from(DriverError::Worker("job refused".to_owned())).is_corruption(),
+            "a worker refusal is a command failure, not corruption"
+        );
+    }
 }
