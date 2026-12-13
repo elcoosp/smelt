@@ -453,6 +453,7 @@ dependencies = [
 name = "smelt-codegen"
 version = "1.0.0"
 dependencies = [
+ "libc",
  "smelt-cas",
  "smelt-driver",
 ]
