@@ -29,7 +29,6 @@ extern crate rustc_target;
 use std::hint::black_box;
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
 
 use smelt_cas::{Measurement, Metric, planted_over_budget};
 use xtask::bounds::{
@@ -93,10 +92,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(corpus_external_closure(generated_lock), None);
 
     // The real seam: generate, cold-build, then a warm-edit cycle through
-    // the real driver. On the plan's layered shape the W09 warm path
-    // reruns non-reaching units after a leaf edit (reported drift), so the
-    // seam's honest answer is the INV-04 refusal naming the reran set —
-    // the bench enforces exactly that teeth-having answer.
+    // the real driver. The W09 fold transient (the metadata container
+    // clobbering a dependency's rlib path, the FE/CG harvest race leaving a
+    // different artifact than the one the CAS content-addressed) is
+    // root-caused and eliminated — §5's completion note at `06b274c` records
+    // the row, and `a_fanin3_warm_edit_rebuilds_exactly_the_leaf` pins the
+    // resolved behavior: a leaf edit on the layered shape rebuilds EXACTLY
+    // the leaf, so the bench records the row instead of the refusal. INV-04's
+    // teeth stay where they belong: the probe's planted control and the W31
+    // test's root-edit refusal (`the_probe_rejects_an_edit_that_rebuilds_
+    // past_the_leaf`).
     let spec = CorpusSpec::new(CRATES, LOC, FANIN, 0x0053_4D45_4C54)?;
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -123,23 +128,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         leaf,
         driver: Some(driver),
         workers: 1,
-        warmups: 0,
+        warmups: 1,
         reps: 1,
         corpus: format!("CORPUS-{CRATES}-BENCH"),
     };
-    let started = Instant::now();
-    let refusal = probe_warm_edit(black_box(&opts)).err();
-    let total = started.elapsed();
-    let refusal = refusal.expect("the layered warm path refuses a non-clean cycle");
-    println!(
-        "warm edit (CORPUS-{CRATES}, {LOC} loc/crate): refused after {total:?} — {refusal} | \
-         §4.1 budget {} µs is REF-MAC derived (this run: DEV-SANDBOX, gates nothing — INV-12); \
-         the measured row lands once the W09 fold converges under edits",
-        Metric::WarmEdit.budget_us(),
+    let reading = probe_warm_edit(black_box(&opts))
+        .expect("the resolved warm path records the row (§5 completion note, `06b274c`)");
+    assert_eq!(
+        reading.units_rebuilt, 1,
+        "INV-04: only the leaf rebuilds on the layered corpus: {reading:?}"
+    );
+    assert_eq!(
+        reading.warmup_anomalies, 0,
+        "no spurious same-layer reds survive the fold-transient fix: {reading:?}"
     );
     assert!(
-        refusal.to_string().contains("rebuilt past its unit"),
-        "the refusal names the granularity breach: {refusal}"
+        reading.p50_us > 0 && reading.p99_us >= reading.p50_us,
+        "a real warm build takes time and p99 bounds p50: {reading:?}"
+    );
+    println!(
+        "warm edit (CORPUS-{CRATES}, {LOC} loc/crate): p50 {} µs, p99 {} µs — units_rebuilt {}, \
+         warmup_anomalies {} | §4.1 budget {} µs is REF-MAC derived (this run: DEV-class, \
+         gates nothing — INV-12); the CORPUS-RG launch row lands at the REF-class gate",
+        reading.p50_us,
+        reading.p99_us,
+        reading.units_rebuilt,
+        reading.warmup_anomalies,
+        Metric::WarmEdit.budget_us(),
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
