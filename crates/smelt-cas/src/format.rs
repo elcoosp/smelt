@@ -157,6 +157,11 @@ pub enum Tag {
     /// sets the codegen backend derived from live MIR. Domain-keyed by
     /// crate name, so it is not content-addressed.
     Selection = 17,
+    /// A compiled executable a bin unit linked (§2.4.5, W37): the stock
+    /// `--crate-type=bin --emit=link` artifact of record. Content-addressed
+    /// — the key is the BLAKE3 of the executable bytes — exactly like a
+    /// recorded `.rlib`.
+    Binary = 18,
 }
 
 impl Tag {
@@ -181,6 +186,7 @@ impl Tag {
             Self::Identity => 15,
             Self::IngotIndex => 16,
             Self::Selection => 17,
+            Self::Binary => 18,
         }
     }
 
@@ -213,6 +219,7 @@ impl Tag {
             15 => Self::Identity,
             16 => Self::IngotIndex,
             17 => Self::Selection,
+            18 => Self::Binary,
             _ => return None,
         };
         Some((tag, executable))
@@ -221,7 +228,10 @@ impl Tag {
     /// True when the key must equal the BLAKE3 of the payload.
     #[must_use]
     pub const fn content_addressed(self) -> bool {
-        matches!(self, Self::Blob | Self::Rlib | Self::NativeObject)
+        matches!(
+            self,
+            Self::Blob | Self::Rlib | Self::NativeObject | Self::Binary
+        )
     }
 }
 
