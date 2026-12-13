@@ -41,7 +41,14 @@
 //!   cargo — the documented boundary of the "by CONTENT" rule.
 //! * **One lib per package**: a manifest's `[lib]` target (any name) replaces
 //!   the default-named lib unit the lockfile implies; cargo builds exactly
-//!   one lib per package.
+//!   one lib per package. The `[lib]` `path` override rides the target spec
+//!   (W35) so the driver ingests the source root the manifest names.
+//! * **The edition is a per-manifest fact** (W35): a manifest's
+//!   `[package].edition` folds into the unit key — a manifest that moves
+//!   editions lands in a new generation. A package the workspace carries no
+//!   manifest of builds under cargo's 2015 default at ingest time; the
+//!   driver compiles it under the edition its resolved manifest declares
+//!   and folds that edition into the record's `Flags` read.
 //! * **Unit keys are topological**: a unit's key covers its dependency unit
 //!   keys, computed post-order. A cyclic graph is [`Error::Ingest`] — cargo
 //!   rejects cyclic lib dependencies too; the build-script and proc-macro
@@ -142,6 +149,68 @@ impl TargetKind {
     }
 }
 
+/// The per-manifest Rust edition a package's units compile under (§1.4: the
+/// unit DAG is `package × profile × target` and the manifest's `edition`
+/// folds into the unit identity — W35). Cargo's rule is the one this parser
+/// mirrors: a manifest that omits `edition` builds under 2015.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Edition {
+    /// The 2015 edition — cargo's default when a manifest omits `edition`.
+    E2015 = 0,
+    /// The 2018 edition.
+    E2018 = 1,
+    /// The 2021 edition.
+    E2021 = 2,
+    /// The 2024 edition.
+    E2024 = 3,
+}
+
+impl Edition {
+    /// Numeric discriminant written into the unit key and the graph record.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// Inverse of [`code`](Self::code). Unknown codes are rejected.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::E2015),
+            1 => Some(Self::E2018),
+            2 => Some(Self::E2021),
+            3 => Some(Self::E2024),
+            _ => None,
+        }
+    }
+
+    /// The manifest spelling this edition value stands for (`"2015"`…).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::E2015 => "2015",
+            Self::E2018 => "2018",
+            Self::E2021 => "2021",
+            Self::E2024 => "2024",
+        }
+    }
+
+    /// The edition a manifest string declares. An unknown spelling is
+    /// `None` — the caller refuses rather than guessing a compile the
+    /// manifest never named.
+    #[must_use]
+    pub fn from_manifest(value: &str) -> Option<Self> {
+        match value {
+            "2015" => Some(Self::E2015),
+            "2018" => Some(Self::E2018),
+            "2021" => Some(Self::E2021),
+            "2024" => Some(Self::E2024),
+            _ => None,
+        }
+    }
+}
+
 /// The dependency kind a manifest declares: normal dependencies gate every
 /// unit of their dependent; dev-dependencies gate only test and bench units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -192,13 +261,24 @@ pub struct Lockfile {
     pub packages: Vec<LockPackage>,
 }
 
-/// One target a manifest declares: its cargo kind and its name.
+/// One target a manifest declares: its cargo kind, its name, the source
+/// path it overrides (W35), and the proc-macro flag (W36's boundary
+/// classification reads it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetSpec {
     /// The target's cargo kind.
     pub kind: TargetKind,
     /// The target's name.
     pub name: String,
+    /// The declared `path` override, spelled as the manifest writes it
+    /// (relative to the package root). `None` is cargo's default layout —
+    /// `src/lib.rs` for a lib, `src/bin/<name>.rs` for a bin, and so on.
+    /// The driver ingests the target's source tree from this root.
+    pub path: Option<String>,
+    /// Whether the target compiles as a compiler proc-macro (`[lib]
+    /// proc-macro = true`). A crate whose lib carries the flag refuses the
+    /// normal lib path honestly — the §3.1 host-dylib pass is its route.
+    pub proc_macro: bool,
 }
 
 /// One dependency declaration a manifest makes, with the feature request it
@@ -226,6 +306,9 @@ pub struct Manifest {
     pub package: String,
     /// The `[package].version` the manifest declares.
     pub version: String,
+    /// The `[package].edition` the manifest declares; cargo's default
+    /// (2015) when it omits the field.
+    pub edition: Edition,
     /// The targets the manifest declares. A manifest that declares no target
     /// at all implies the default lib target.
     pub targets: Vec<TargetSpec>,
@@ -249,6 +332,11 @@ pub struct Unit {
     pub kind: TargetKind,
     /// Target name (a lib unit is named after its lib target).
     pub name: String,
+    /// The edition the package's manifest declares (cargo's 2015 default
+    /// for a package the workspace carries no manifest of — W35). The unit
+    /// key folds it, so a manifest that moves editions lands in a new
+    /// generation instead of serving a record compiled under the old one.
+    pub edition: Edition,
     /// The effective feature set folded from every workspace requester.
     pub features: BTreeSet<String>,
     /// The unit's content key: [`UNIT_KEY_LABEL`] over the semantic fields and
@@ -416,9 +504,11 @@ impl Manifest {
     /// # Errors
     ///
     /// Returns [`Error::Ingest`] when the bytes are not UTF-8, not a TOML
-    /// document, or `[package]` lacks `name` or `version`; a declared target
-    /// with neither a `name` nor a `path` to derive one from is also an
-    /// error — the unit axis would otherwise be guessed.
+    /// document, or `[package]` lacks `name` or `version`; a declared
+    /// target whose `path` has no file stem to derive a `[[bin]]`-style
+    /// name from is also an error, and so is an `[package].edition` value
+    /// outside 2015/2018/2021/2024 — the compile axis would otherwise be
+    /// guessed.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
         let text = std::str::from_utf8(bytes)
             .map_err(|_| Error::Ingest("manifest is not UTF-8".to_string()))?;
@@ -432,13 +522,31 @@ impl Manifest {
             .ok_or_else(|| Error::Ingest("manifest [package] has no name".to_string()))?;
         let version = table_string(package_table, "version")
             .ok_or_else(|| Error::Ingest(format!("manifest [package] {package} has no version")))?;
+        // The per-manifest edition (W35): the declared value, or cargo's
+        // 2015 default when the field is absent. An unknown spelling is an
+        // error — guessing a compile the manifest never named is the
+        // missing-input bug.
+        let edition = match table_string(package_table, "edition") {
+            Some(value) => Edition::from_manifest(&value).ok_or_else(|| {
+                Error::Ingest(format!(
+                    "manifest [package] {package} declares an unknown edition {value:?} — \
+                     the parser reads 2015/2018/2021/2024 only"
+                ))
+            })?,
+            None => Edition::E2015,
+        };
 
         let mut targets = Vec::new();
         if let Some(lib) = root.get("lib").and_then(toml::Value::as_table) {
-            let name = target_name(lib, "lib", &package)?;
+            let (name, path) = target_decl(lib, "lib", &package)?;
             targets.push(TargetSpec {
                 kind: TargetKind::Lib,
+                proc_macro: lib
+                    .get("proc-macro")
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false),
                 name,
+                path,
             });
         }
         for (field, kind) in [
@@ -453,8 +561,13 @@ impl Manifest {
                             "manifest {package} declares a non-table [[{field}]] entry"
                         )));
                     };
-                    let name = target_name(table, field, &package)?;
-                    targets.push(TargetSpec { kind, name });
+                    let (name, path) = target_decl(table, field, &package)?;
+                    targets.push(TargetSpec {
+                        kind,
+                        proc_macro: false,
+                        name,
+                        path,
+                    });
                 }
             }
         }
@@ -462,7 +575,9 @@ impl Manifest {
             // No target section at all: cargo's implicit default lib.
             targets.push(TargetSpec {
                 kind: TargetKind::Lib,
+                proc_macro: false,
                 name: package.clone(),
+                path: None,
             });
         }
 
@@ -488,6 +603,7 @@ impl Manifest {
         Ok(Self {
             package,
             version,
+            edition,
             targets,
             dependencies,
             declared_features,
@@ -495,25 +611,44 @@ impl Manifest {
     }
 }
 
-/// A target's name: its explicit `name`, or the stem of its `path`.
-fn target_name(table: &toml::Table, section: &str, package: &str) -> Result<String, Error> {
+/// A target's name and declared `path` override, by cargo's naming rules:
+/// the explicit `name` wins; a `[[bin]]`/`[[test]]`/`[[bench]]` with a
+/// `path` but no name takes the path's stem; a `[lib]` takes the package
+/// name even when a `path` is declared. The `path` value rides the spec
+/// when declared (W35's `[lib] path` support — the driver ingests the
+/// source tree the override points at).
+///
+/// # Errors
+///
+/// Returns [`Error::Ingest`] when the target's path has no file stem to
+/// derive a name from.
+fn target_decl(
+    table: &toml::Table,
+    section: &str,
+    package: &str,
+) -> Result<(String, Option<String>), Error> {
+    let path = table_string(table, "path");
     if let Some(name) = table_string(table, "name") {
-        return Ok(name);
+        return Ok((name, path));
     }
-    if let Some(path) = table_string(table, "path") {
-        let stem = std::path::Path::new(&path)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .ok_or_else(|| {
-                Error::Ingest(format!(
-                    "manifest [package] {package}: [[{section}]] path {path:?} has no file stem"
-                ))
-            })?;
-        return Ok(stem.to_string());
+    if let Some(path) = &path {
+        if section != "lib" {
+            let stem = std::path::Path::new(path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .ok_or_else(|| {
+                    Error::Ingest(format!(
+                        "manifest [package] {package}: [[{section}]] path {path:?} has no \
+                         file stem"
+                    ))
+                })?;
+            return Ok((stem.to_string(), Some(path.clone())));
+        }
+        // [lib]: cargo names the lib after the package even when the path
+        // override moves the root.
+        return Ok((package.to_owned(), Some(path.clone())));
     }
-    Err(Error::Ingest(format!(
-        "manifest [package] {package}: [[{section}]] declares neither name nor path"
-    )))
+    Ok((package.to_owned(), None))
 }
 
 /// The sorted, `\u{1f}`-joined feature set a unit's key hashes.
@@ -523,10 +658,12 @@ fn features_part(features: &BTreeSet<String>) -> String {
 
 /// Manifest facts the ingestion collects before any unit exists: the feature
 /// requests every workspace manifest makes, the `[lib]` names that replace
-/// default-named lib units, and the manifests indexed by package name.
+/// default-named lib units, the declared editions, and the manifests indexed
+/// by package name.
 struct Workspace<'a> {
     requests: BTreeMap<String, FeatureRequests>,
     lib_names: BTreeMap<String, String>,
+    editions: BTreeMap<String, Edition>,
     manifest_of: BTreeMap<&'a str, &'a Manifest>,
 }
 
@@ -541,6 +678,7 @@ impl<'a> Workspace<'a> {
     fn collect(manifests: &'a [Manifest]) -> Result<Self, Error> {
         let mut requests: BTreeMap<String, FeatureRequests> = BTreeMap::new();
         let mut lib_names: BTreeMap<String, String> = BTreeMap::new();
+        let mut editions: BTreeMap<String, Edition> = BTreeMap::new();
         let mut manifest_of: BTreeMap<&str, &Manifest> = BTreeMap::new();
         for manifest in manifests {
             if manifest_of
@@ -552,6 +690,7 @@ impl<'a> Workspace<'a> {
                     manifest.package
                 )));
             }
+            editions.insert(manifest.package.clone(), manifest.edition);
             for spec in &manifest.targets {
                 if spec.kind == TargetKind::Lib {
                     lib_names.insert(manifest.package.clone(), spec.name.clone());
@@ -567,6 +706,7 @@ impl<'a> Workspace<'a> {
         Ok(Self {
             requests,
             lib_names,
+            editions,
             manifest_of,
         })
     }
@@ -594,6 +734,19 @@ impl<'a> Workspace<'a> {
             .get(package)
             .cloned()
             .unwrap_or_else(|| package.to_string())
+    }
+
+    /// The edition `package`'s units compile under: the manifest's declared
+    /// value, or cargo's 2015 default for a package the workspace carries
+    /// no manifest of (a resolved external crate — its manifest is not a
+    /// workspace byte, so the default is what the content rule can know;
+    /// the driver folds the resolved manifest's true edition into the
+    /// compile argv and the record's `Flags` read at build time).
+    fn edition_of(&self, package: &str) -> Edition {
+        self.editions
+            .get(package)
+            .copied()
+            .unwrap_or(Edition::E2015)
     }
 }
 
@@ -646,6 +799,7 @@ fn build_units(
     for package in &lock.packages {
         let features = workspace.features_of(&package.name);
         let lib_name = workspace.lib_name_of(&package.name);
+        let edition = workspace.edition_of(&package.name);
         for profile in [Profile::Dev, Profile::Release] {
             units.push(Unit {
                 package: package.name.clone(),
@@ -653,6 +807,7 @@ fn build_units(
                 profile,
                 kind: TargetKind::Lib,
                 name: lib_name.clone(),
+                edition,
                 features: features.clone(),
                 key: Key::from_bytes([0; 32]),
                 deps: Vec::new(),
@@ -693,6 +848,7 @@ fn build_units(
                     profile,
                     kind: spec.kind,
                     name: spec.name.clone(),
+                    edition: manifest.edition,
                     features: workspace.features_of(&manifest.package),
                     key: Key::from_bytes([0; 32]),
                     deps: Vec::new(),
@@ -878,6 +1034,7 @@ impl Graph {
             let name = self.units[unit].name.clone();
             let profile = self.units[unit].profile;
             let kind = self.units[unit].kind;
+            let edition = self.units[unit].edition;
             let features = features_part(&self.units[unit].features);
             let dep_keys = self.units[unit]
                 .deps
@@ -893,6 +1050,7 @@ impl Graph {
                     &[profile.code()],
                     &[kind.code()],
                     name.as_bytes(),
+                    &[edition.code()],
                     features.as_bytes(),
                     &dep_keys,
                 ],
@@ -906,6 +1064,15 @@ impl Graph {
     #[must_use]
     pub fn units(&self) -> &[Unit] {
         &self.units
+    }
+
+    /// Mutable unit access, for the driver's post-ingest facts: a
+    /// registry-resolved unit's true edition comes from the manifest the
+    /// cache tree declares (W36) — the graph ingested the cargo 2015
+    /// default because no workspace byte names it. Keys stay as computed:
+    /// the read-list's `Flags` group covers the compile-time edition.
+    pub fn units_mut(&mut self) -> &mut [Unit] {
+        &mut self.units
     }
 
     /// Unit count.
@@ -961,6 +1128,7 @@ impl Graph {
             push_str(&mut out, &unit.name);
             out.push(unit.profile.code());
             out.push(unit.kind.code());
+            out.push(unit.edition.code());
             push_u32(
                 &mut out,
                 u32::try_from(unit.features.len()).map_err(|_| Error::Overflow)?,
@@ -1001,6 +1169,7 @@ impl Graph {
             let name = cursor.string()?;
             let profile = Profile::from_code(cursor.u8()?).ok_or(Error::Integrity)?;
             let kind = TargetKind::from_code(cursor.u8()?).ok_or(Error::Integrity)?;
+            let edition = Edition::from_code(cursor.u8()?).ok_or(Error::Integrity)?;
             let feature_count = cursor.u32()? as usize;
             let mut features = BTreeSet::new();
             for _ in 0..feature_count {
@@ -1023,6 +1192,7 @@ impl Graph {
                     profile,
                     kind,
                     name,
+                    edition,
                     features,
                     key: Key::from_bytes(key),
                     deps,
