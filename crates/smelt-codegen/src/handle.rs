@@ -58,6 +58,93 @@ pub fn fallbacks_path() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
+/// The cross-process write lock every plugin store commit takes
+/// (§2.3.6): the two-phase pool runs P-class front-end sessions
+/// concurrently, and two processes committing a snapshot-per-commit
+/// store would each append their own live-set image — the second
+/// commit's snapshot replaces the first's records, and a fallback
+/// reason (INV-01) or an ingot index the other session wrote is lost.
+/// The lock is an exclusive `flock(2)` on a sibling `<store>.lock` file
+/// spanning open → insert → commit → flush, so serialized commits each
+/// carry the records their predecessors landed.
+struct CommitLock(libc::c_int);
+
+impl CommitLock {
+    /// Acquire the exclusive lock on `store`'s sibling lock file,
+    /// creating the file when missing. Blocking: a concurrent front-end's
+    /// commit is milliseconds of work, and the session cannot proceed
+    /// without its record landing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic when the lock file cannot be opened or the
+    /// lock cannot be taken.
+    fn acquire(store: &Path) -> Result<Self, String> {
+        let mut lock_path = store.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let lock_path = PathBuf::from(lock_path);
+        // SAFETY: `open(2)` with O_CREAT|O_RDWR; the descriptor is stored
+        // and closed in `Drop`. No invariants are involved.
+        let fd = unsafe {
+            libc::open(
+                lock_path.as_os_str().as_encoded_bytes().as_ptr().cast(),
+                libc::O_CREAT | libc::O_RDWR,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "{}: the commit lock failed to open",
+                lock_path.display()
+            ));
+        }
+        // SAFETY: `flock(2)` applies to the descriptor acquired above and
+        // is released in `Drop`; no invariants are involved.
+        let locked = unsafe { libc::flock(fd, libc::LOCK_EX) };
+        if locked != 0 {
+            // SAFETY: the descriptor this call owns, closed before the
+            // error returns.
+            unsafe { libc::close(fd) };
+            return Err(format!(
+                "{}: the commit lock failed to take",
+                lock_path.display()
+            ));
+        }
+        Ok(Self(fd))
+    }
+}
+
+impl Drop for CommitLock {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor this lock owns is released exactly once,
+        // on drop.
+        unsafe {
+            libc::flock(self.0, libc::LOCK_UN);
+            libc::close(self.0);
+        }
+    }
+}
+
+/// The env-edge commit the five plugin record paths share: take the
+/// store's cross-process commit lock, open or recreate the store (the
+/// same torn-file recovery the coordinator applies, §3.6 invariant 5),
+/// run the record write, and drop the lock. The closure's `open →
+/// insert → commit → flush` stays inside the lock, so two concurrent
+/// front-end sessions' commits serialize with each carrying the other's
+/// records.
+///
+/// # Errors
+///
+/// Returns the lock's or the store's failure, rendered with its context.
+fn commit_locked(
+    path: &Path,
+    write: impl FnOnce(&mut FileStore) -> Result<(), String>,
+) -> Result<(), String> {
+    let _lock = CommitLock::acquire(path)?;
+    let mut store = open_or_create(path)?;
+    write(&mut store)
+}
+
 /// Write the per-crate fallback record into `store` under
 /// [`plugin_fallback_key`] (§2.4.5 "the plugin records the reason"). The
 /// record is the cas core's frame with an empty unit list: the *reason*
@@ -101,8 +188,7 @@ pub fn record_fallback(crate_name: &str) -> Result<(), String> {
         "smelt-codegen: SMELT_FALLBACKS is not set; the coordinator names the records store"
             .to_owned()
     })?;
-    let mut store = open_or_create(path)?;
-    record_fallback_at(&mut store, crate_name)
+    commit_locked(path, |store| record_fallback_at(store, crate_name))
 }
 
 /// Write the crate's compile-identity record into `store` (§2.4.2, W10b):
@@ -152,8 +238,7 @@ pub fn record_identity(crate_name: &str, record: &IdentityRecord) -> Result<(), 
         "smelt-codegen: SMELT_FALLBACKS is not set; the coordinator names the records store"
             .to_owned()
     })?;
-    let mut store = open_or_create(path)?;
-    record_identity_at(&mut store, crate_name, record)
+    commit_locked(path, |store| record_identity_at(store, crate_name, record))
 }
 
 /// Write the crate's behaviour-selection record into `store` (§2.4.2,
@@ -204,8 +289,7 @@ pub fn record_selection(crate_name: &str, record: &SelectionRecord) -> Result<()
         "smelt-codegen: SMELT_FALLBACKS is not set; the coordinator names the records store"
             .to_owned()
     })?;
-    let mut store = open_or_create(path)?;
-    record_selection_at(&mut store, crate_name, record)
+    commit_locked(path, |store| record_selection_at(store, crate_name, record))
 }
 
 /// The selection record the plugin last derived for `crate_name` from
@@ -305,8 +389,7 @@ pub fn record_ingots(crate_name: &str, ingots: &CrateIngots) -> Result<(), Strin
         "smelt-codegen: SMELT_FALLBACKS is not set; the coordinator names the records store"
             .to_owned()
     })?;
-    let mut store = open_or_create(path)?;
-    record_ingots_at(&mut store, crate_name, ingots)
+    commit_locked(path, |store| record_ingots_at(store, crate_name, ingots))
 }
 
 /// The ingot index the plugin last emitted for `crate_name` from `store`,
@@ -467,8 +550,9 @@ pub fn record_metadata_serve(rlib_path: &Path, served: Key) -> Result<(), String
         "smelt-codegen: SMELT_FALLBACKS is not set; the coordinator names the records store"
             .to_owned()
     })?;
-    let mut store = open_or_create(path)?;
-    record_metadata_serve_at(&mut store, rlib_path, served)
+    commit_locked(path, |store| {
+        record_metadata_serve_at(store, rlib_path, served)
+    })
 }
 
 /// Open the records store, recreating it when a previous session left it
