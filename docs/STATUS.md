@@ -18,7 +18,7 @@ closes).
 | W05 | DONE | `32bc6c2`/`cbd2895` | 2026-12-07 | — |
 | W06 | DONE | `01a22e7`/`00a83c9` | 2026-12-07 | — |
 | W07 | DONE | baseline audit | 2026-12-07 | — |
-| W08 | DONE (stale-plan) | `eb5ebbf` | 2026-12-07 | trait real, unwired slice-1 (plugin = W11) |
+| W08 | DONE (stale-plan) | `eb5ebbf` | 2026-12-07 | — |
 | W09 | DONE (this session) | `06b274c` | 2026-12-11 | fold-transient root-caused + closed (see §5 note); REF-MAC budget not-run |
 | W10a | DONE | `77d12a1` | 2026-12-07 | — |
 | W10b | DONE (stale-plan) | `eb5ebbf` | 2026-12-07 | — |
