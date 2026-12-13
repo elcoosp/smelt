@@ -935,6 +935,24 @@ fn build_edges(
                 })?;
             dep_indices.push(index);
         }
+        // W37: a package's bin gates on its own package's lib — cargo
+        // links every bin against its package's lib automatically, so the
+        // edge is part of the resolved graph even when no manifest byte
+        // names it. A package with no lib unit (bin-only) has no edge to
+        // fold.
+        if unit.kind == TargetKind::Bin {
+            let lib_name = workspace.lib_name_of(&unit.package);
+            let own_lib = units.iter().position(|candidate| {
+                candidate.package == unit.package
+                    && candidate.profile == unit.profile
+                    && candidate.kind == TargetKind::Lib
+                    && candidate.name == lib_name
+            });
+            match own_lib {
+                Some(index) if !dep_indices.contains(&index) => dep_indices.push(index),
+                _ => {}
+            }
+        }
         all_deps.push(dep_indices);
     }
     Ok(all_deps)
