@@ -679,6 +679,8 @@ core and `FallbackRecord` are in place to wrap.
 
 ### Phase P8 — Real-world source model (authored at base `e94d68e`, 2026-12-13)
 
+**Phase P8 execution ratchet (this session, base `3baaf722`, 2026-12-13).** W37 and W38 executed at base `3baaf722`: W37 landed the bin-target vertical slice through the real CLI and worker seams and the plugin-default decision (the maintainer ruling recorded in `crates/smelt/src/build.rs`'s module doc: `smelt build` loads the plugin by default, `--no-plugin` escapes, the stock fallback is recorded, never silent); W38's measurement-first pass surfaced and fixed a pre-existing mid-flight-probe bug (length-only stability committed torn metadata; dependents then carried two SVHs of one crate name — rustc's `StableCrateId` collision) and landed the all-P pool shaping on the recorded rows. The per-order lines below stay the authored snapshot; `docs/STATUS.md` is the live truth. W39 queues for the next session.
+
 The build path so far reads ONE `<package>/src/lib.rs` per unit
 (`pool.rs::ingest_sources`), schedules workspace lib units, hardcodes
 `--edition=2021` in the rustc argv, and resolves no registry sources on the
