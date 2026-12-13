@@ -24,9 +24,14 @@ pub enum Command {
         /// `--json` was given: the answer is one schema'd JSON object
         /// instead of the text report (§2.1's CLI contract).
         json: bool,
+        /// `--no-plugin` was given (W37): the build's default plugin
+        /// attempt is disabled and the stock path compiles every unit.
+        /// The report records the escape honestly either way.
+        no_plugin: bool,
     },
     /// `smelt run` — the §1.4 run lifecycle: cold path + hot-reload loop
-    /// over the in-memory image (M3, real since W20).
+    /// over the in-memory image (M3, real since W20; W37 adds the bin
+    /// workspace's real-binary cold execution).
     Run,
     /// `smelt test` — select and run tests from `CodeId` postings through
     /// the fork-server (M5, real since W27).
@@ -159,6 +164,7 @@ fn head_command(arg: &str) -> Result<Command, ParseError> {
         "build" => Ok(Command::Build {
             release: false,
             json: false,
+            no_plugin: false,
         }),
         "run" => Ok(Command::Run),
         "test" => Ok(Command::Test),
@@ -180,26 +186,42 @@ fn head_command(arg: &str) -> Result<Command, ParseError> {
 /// §1.4 signature ends in an optional positional accept one (`du [dir]`,
 /// `why [crate]`), and a dash-prefixed argument is never one of them — it is
 /// an unknown flag, a usage mistake (§2.1's exit-2 class), not a directory
-/// named `--something`. `build` takes exactly the two profile flags the
-/// §2.1 contract admits (`--release`, §5 W22's lifecycle owns the export;
-/// `--json`). The contract's `--json` belongs to exactly three commands —
-/// `du`, `why`, `build` — and is a usage mistake everywhere else; a repeat
-/// is a mistake too, never a guess.
+/// named `--something`. `build` takes exactly the flags the §2.1 contract
+/// admits (`--release`, §5 W22's lifecycle owns the export; `--json`; and
+/// W37's `--no-plugin`, the plugin-default escape — a dev-build flag
+/// only: the release lifecycle's §2.5.6 image export requires the
+/// plugin's ingot emit, so `--release --no-plugin` is a usage mistake,
+/// not a silent override). The contract's `--json` belongs to exactly
+/// three commands — `du`, `why`, `build` — and is a usage mistake
+/// everywhere else; a repeat is a mistake too, never a guess.
 fn attach(command: Command, arg: String) -> Result<Command, ParseError> {
     match command {
         Command::Build {
             release,
             json: false,
+            no_plugin,
         } if arg == "--json" => Ok(Command::Build {
             release,
             json: true,
+            no_plugin,
         }),
         Command::Build {
             release: false,
             json,
+            no_plugin,
         } if arg == "--release" => Ok(Command::Build {
             release: true,
             json,
+            no_plugin,
+        }),
+        Command::Build {
+            release: false,
+            json,
+            no_plugin: false,
+        } if arg == "--no-plugin" => Ok(Command::Build {
+            release: false,
+            json,
+            no_plugin: true,
         }),
         Command::Du { dir, json: false } if arg == "--json" => Ok(Command::Du { dir, json: true }),
         Command::Why {
@@ -299,14 +321,16 @@ mod tests {
             parse(&argv(&["build"])),
             Ok(Command::Build {
                 release: false,
-                json: false
+                json: false,
+                no_plugin: false
             })
         );
         assert_eq!(
             parse(&argv(&["build", "--release"])),
             Ok(Command::Build {
                 release: true,
-                json: false
+                json: false,
+                no_plugin: false
             })
         );
         assert_eq!(
@@ -321,6 +345,25 @@ mod tests {
             Err(ParseError::TooManyArguments {
                 command: "build",
                 unexpected: "--debug".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn build_takes_the_no_plugin_escape() {
+        assert_eq!(
+            parse(&argv(&["build", "--no-plugin"])),
+            Ok(Command::Build {
+                release: false,
+                json: false,
+                no_plugin: true
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["build", "--no-plugin", "--no-plugin"])),
+            Err(ParseError::TooManyArguments {
+                command: "build",
+                unexpected: "--no-plugin".to_owned()
             })
         );
     }
@@ -363,6 +406,7 @@ mod tests {
             Ok(Command::Build {
                 release: true,
                 json: true,
+                no_plugin: false,
             })
         );
         assert_eq!(
@@ -428,7 +472,8 @@ mod tests {
         assert_eq!(
             Command::Build {
                 release: false,
-                json: false
+                json: false,
+                no_plugin: false
             }
             .roadmap_row(),
             None
