@@ -95,16 +95,16 @@ pub fn speculate_unit(
     request: &BuildRequest,
     package: &str,
 ) -> Result<SpeculationOutcome, DriverError> {
-    let graph = ingest_fixture(&request.root)?;
-    let lib_units = schedule(&graph, request.profile);
+    let mut fixture = ingest_fixture(&request.root)?;
+    let lib_units = schedule(&fixture.graph, request.profile);
     let position = lib_units
         .iter()
-        .position(|&index| graph.units()[index].package == package)
+        .position(|&index| fixture.graph.units()[index].package == package)
         .ok_or_else(|| {
             DriverError::Ingest(format!("no lib unit speculates for package `{package}`"))
         })?;
     let index = lib_units[position];
-    let unit = &graph.units()[index];
+    let unit = fixture.graph.units()[index].clone();
 
     // The sources ride the shared arena (§1.4 build step 2): the save's
     // current bytes are hashed in, the compile's inputs are the records,
@@ -116,7 +116,7 @@ pub fn speculate_unit(
         Profile::Release => "out-release",
     });
     let mut arena = open_arena(&arena_path)?;
-    let unit_sources = ingest_sources(&mut arena, &request.root, &graph, &[index])?;
+    let ingested = ingest_sources(&mut arena, &request.root, &mut fixture, &[index])?;
     arena.commit()?;
     arena.flush()?;
 
@@ -126,7 +126,7 @@ pub fn speculate_unit(
     // is an error — the speculation never guesses a compile.
     let mut dep_pairs = Vec::new();
     for &dep in &unit.deps {
-        let dep_unit = &graph.units()[dep];
+        let dep_unit = &fixture.graph.units()[dep];
         let rlib = out_dir.join(format!("lib{}.rlib", dep_unit.name));
         if !rlib.is_file() {
             return Err(DriverError::Io(format!(
@@ -148,15 +148,12 @@ pub fn speculate_unit(
     let driver = request.driver.clone().unwrap_or_else(driver_binary);
     let rlib = out_dir.join(format!("lib{}.rlib", unit.name));
     let rmeta = out_dir.join(format!("lib{}.rmeta", unit.name));
-    let mut args = rustc_args(unit, &dep_pairs, &out_dir, "link,metadata");
+    let primary = ingested.primary[&index].clone();
+    let mut args = rustc_args(&unit, &primary, &dep_pairs, &out_dir, "link,metadata");
     args.extend(request.flags.iter().cloned());
-    let sources: Vec<(PathBuf, Key)> = unit_sources[&index]
-        .iter()
-        .map(|(path, key)| (path.clone(), *key))
-        .collect();
     let job = Job {
         args,
-        sources: unit_sources[&index]
+        sources: ingested.files[&index]
             .iter()
             .map(|(path, key)| (path.clone(), *key))
             .collect(),
@@ -197,6 +194,7 @@ pub fn speculate_unit(
     // carries none, so the record folds the job's source keys instead: the
     // exact inputs the session was given to read (INV-01), vouched again
     // by content key when the record commits its outputs.
+    let sources: Vec<(PathBuf, Key)> = ingested.files[&index].clone();
     let (outputs, reads) = speculate_reply(&outcome, &job, &sources, &unit.name)?;
     // The dep metadata keys the session compiled against: each dep rlib's
     // side-by-side `.rmeta` (the build's FE attempt emitted both), hashed
