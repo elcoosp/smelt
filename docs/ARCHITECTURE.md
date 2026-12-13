@@ -654,7 +654,7 @@ control: drop a macro read from the key ⇒ stale-expansion detector. The
 | linux-nightly | ubuntu-latest | fmt, clippy pedantic `-D warnings`, allow-scan, tests `--all-features`, benches | live (W00) |
 | macos-arm64-nightly | macos-14 (arm64) | same gates + macOS platform paths | W01 |
 | linux-x86-64 | ubuntu-latest | image x86-64 fixtures | W19 |
-| release | macos-14 | universal binary (`lipo`), sha256, extension-free artifacts | W01 skeleton, W31 full |
+| release | macos-14 | universal binary (`lipo`), sha256, extension-free artifacts | W01 skeleton (the §4.3 bounds-evidence attachment rides the REF-class gate, per the workflow header — not this lane) |
 
 Toolchain: pinned by date in `rust-toolchain.toml` (`nightly-2026-12-06`, components `rustc-dev`, `rustfmt`, `clippy`, `llvm-tools-preview`). **Bump policy (D-01):** at most monthly, via an explicit drift-fix order that runs the full matrix and notes `rustc_private` API deltas (e.g. the `-Zincremental`→`-Cincremental` move); never bump mid-order. Unsafe policy: `unsafe` confined to syscall/encoding modules with `SAFETY` comments; lock-free structures come from `crossbeam` (D-10); miri/loom where the platform allows.
 
