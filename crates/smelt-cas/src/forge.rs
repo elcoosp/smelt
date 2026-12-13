@@ -549,20 +549,8 @@ impl Body {
         }
     }
 
-    /// Push an instruction that already carries its defining handle — the
-    /// raw form the `-O2` passes and the harness use. Bumps the handle
-    /// counter past `inst.dst` so later pushes cannot alias it.
-    pub fn push_raw(&mut self, inst: Inst) -> u32 {
-        let handle = inst.defines().unwrap_or(NO_VALUE);
-        if let Some(dst) = inst.defines() {
-            self.next = self.next.max(dst.saturating_add(1));
-        }
-        self.insts.push(inst);
-        handle
-    }
-
     /// Insert an instruction at position `at`, keeping its pre-chosen
-    /// handle (see [`Body::push_raw`]).
+    /// handle: the counter never moves, so a later push cannot alias it.
     pub fn insert_raw(&mut self, at: usize, inst: Inst) {
         if let Some(dst) = inst.defines() {
             self.next = self.next.max(dst.saturating_add(1));
