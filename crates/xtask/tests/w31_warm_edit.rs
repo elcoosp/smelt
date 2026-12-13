@@ -41,8 +41,8 @@ use std::process::Command;
 use smelt_cas::Metric;
 use xtask::bounds::{
     ChecklistState, CorpusProbe, CorpusReading, CorpusStatus, RunnerContext, WarmEditOpts,
-    budget_rows, corpus_external_closure, ensure_driver, launch_section,
-    launch_section_with_corpus, planted_ready_checklist, probe_warm_edit, report_json,
+    budget_rows, corpus_closure_ruling, ensure_driver, launch_section, launch_section_with_corpus,
+    planted_ready_checklist, probe_warm_edit, report_json,
 };
 use xtask::corpus::{CorpusSpec, Package, SourceRef, generate, materialize, rg_source, write};
 
@@ -248,18 +248,65 @@ fn a_reuse_clean_warm_path_measures_the_row() {
 }
 
 #[test]
-fn a_lock_with_a_registry_closure_is_ruled_not_runnable() {
-    // The §4.3 CORPUS-RG is ripgrep's real workspace: its lockfile carries
-    // a crates.io closure the driver does not vendor, so the row rules
-    // not-run instead of pretending. A generated corpus has no sources —
-    // runnable.
-    let rg_lock = "\n[[package]]\nname = \"regex\"\nversion = \"1.11.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+fn the_closure_ruling_attempts_a_real_resolution() {
+    // The W36 ruling is a real resolution attempt over the materialized
+    // lock, not a blanket not-run: a pin the cache cannot answer refuses
+    // naming the package and version; a path-only lock (a generated
+    // corpus) keeps the probe prompt; a pin the cache answers records
+    // `resolved` (the local cache carries libc 0.2.191 exactly as the
+    // m7 registry fixtures assume — the workspace build warms it).
+    let refusal = scratch("closure-refusal");
+    fs::write(
+        refusal.join("Cargo.lock"),
+        "\n[[package]]\nname = \"smelt-closure-probe\"\nversion = \"9.9.9\"\nsource = \
+         \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    let ruled = corpus_closure_ruling(&refusal).expect("the ruling reads the lock");
+    assert_eq!(ruled.verdict, "not-run");
     assert!(
-        corpus_external_closure(rg_lock).is_some(),
-        "a registry closure rules the row not runnable"
+        ruled.reason.contains("smelt-closure-probe") && ruled.reason.contains("9.9.9"),
+        "the refusal names the package and version: {}",
+        ruled.reason
     );
-    let generated_lock = "\n[[package]]\nname = \"c000\"\nversion = \"0.1.0\"\n";
-    assert_eq!(corpus_external_closure(generated_lock), None);
+    let _ = fs::remove_dir_all(&refusal);
+
+    let resolved = scratch("closure-resolved");
+    fs::write(
+        resolved.join("Cargo.lock"),
+        "\n[[package]]\nname = \"libc\"\nversion = \"0.2.191\"\nsource = \
+         \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    let ruled = corpus_closure_ruling(&resolved).expect("the ruling reads the lock");
+    assert_eq!(
+        ruled.verdict, "resolved",
+        "the cache answers the pin: {}",
+        ruled.reason
+    );
+    assert!(
+        ruled
+            .reason
+            .contains("resolve from the local cargo registry cache"),
+        "{}",
+        ruled.reason
+    );
+    let _ = fs::remove_dir_all(&resolved);
+
+    let generated = scratch("closure-generated");
+    fs::write(
+        generated.join("Cargo.lock"),
+        "\n[[package]]\nname = \"c000\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let ruled = corpus_closure_ruling(&generated).expect("the ruling reads the lock");
+    assert_eq!(ruled.verdict, "not-run");
+    assert!(
+        ruled.reason.contains("no registry closure"),
+        "a generated corpus keeps the probe prompt: {}",
+        ruled.reason
+    );
+    let _ = fs::remove_dir_all(&generated);
 }
 
 #[test]
@@ -416,7 +463,9 @@ fn the_report_renders_a_materialized_corpus_status() {
         commit: "4649aa9700619f94cf9c66876e9549d83420e16c".to_owned(),
         tree_key: "0f0e0d0c".to_owned(),
         warm_edit: "not-run",
-        reason: "the workspace carries a registry closure the driver does not vendor",
+        reason: "the closure refuses at regex 1.11.1: the lock pins regex 1.11.1, but the \
+                 local cargo registry cache carries no regex source tree"
+            .to_owned(),
     };
     let corpus = CorpusProbe {
         warm_edit: None,
