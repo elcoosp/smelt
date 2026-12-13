@@ -183,7 +183,19 @@ impl Pool {
     #[must_use]
     pub fn new(driver: &Path, arena: &Path, incremental: &Path, count: usize) -> Self {
         let count = count.max(1);
-        let fe_slots = count - count / 2;
+        // W38's shaping: every slot is P-class (all-P). The old split
+        // (`count - count/2` P slots) left the E-class side idle on the
+        // joint/no-plugin builds where every job is a front-end — a 2-core
+        // box compiled one unit at a time (§5 Phase P8 W38: measured on
+        // this 2-vCPU host, see `m8_small_host_shape.rs`'s INV-12 rows).
+        // CG nodes keep the P fallback (the empty-preferred arm of the
+        // scheduler's `place_ready`), the FE-on-E violation is
+        // structurally impossible (there is no E class), and the QoS
+        // pin's starvation rationale ("front-ends never starved by the
+        // codegen side") loses to the idle-worker wall on a small host:
+        // the §2.3.6 edge rules live in the scheduler, not in the slot
+        // count.
+        let fe_slots = count;
         let classes = (0..count)
             .map(|slot| if slot < fe_slots { Class::P } else { Class::E })
             .collect();
@@ -633,11 +645,15 @@ pub struct BuildReport {
 pub struct UnitOutcome {
     /// The package the unit belongs to.
     pub package: String,
-    /// The lib target name (the unit's crate name).
+    /// The target name (the unit's crate name — a bin's dashes normalize
+    /// to underscores, exactly as a lib's do).
     pub name: String,
     /// The profile the unit built under.
     pub profile: Profile,
-    /// The primary output path (the rlib).
+    /// The unit's target kind: a lib's artifact of record is the rlib, a
+    /// bin's is the extension-free executable (W37).
+    pub kind: TargetKind,
+    /// The primary output path (the rlib, or the executable for a bin).
     pub rlib: PathBuf,
     /// The content key of the output bytes.
     pub output_key: Key,
@@ -685,7 +701,6 @@ pub struct BuildRequest {
 /// for storage failures.
 pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     let mut fixture = ingest_fixture(&request.root)?;
-    let lib_units = schedule(&fixture.graph, request.profile);
 
     let smelt_dir = request.root.join("target/smelt");
     fs::create_dir_all(&smelt_dir).map_err(|error| io_error("the build dir failed", &error))?;
@@ -707,20 +722,29 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     // package is not checkout-local resolves through the lock's pinned
     // registry rows against the local cargo registry cache.
     let mut arena = open_arena(&arena_path)?;
-    let mut ingested = ingest_sources(&mut arena, &request.root, &mut fixture, &lib_units)?;
+    let slice = schedule(&fixture.graph, request.profile);
+    let mut ingested = ingest_sources(&mut arena, &request.root, &mut fixture, &slice)?;
     // §3.2 W32: graph ingestion recognizes a package's `build.rs` — discover
     // the build scripts the workspace carries and ingest each script into the
     // shared arena alongside the lib sources, so the worker that compiles a
-    // script to a host binary serves it from the CAS, never the disk.
+    // script to a host binary serves it from the CAS, never the disk. One
+    // plan per package (the lib reader's): the script runs once, and the
+    // pre-pass folds its `OUT_DIR` env to every slice unit of the package
+    // (W37: the package's bin units read the same `OUT_DIR` cargo serves).
+    let lib_slice: Vec<usize> = slice
+        .iter()
+        .copied()
+        .filter(|index| fixture.graph.units()[*index].kind == TargetKind::Lib)
+        .collect();
     let build_script_plans =
-        build_script::discover(&request.root, fixture.graph.units(), &lib_units, &mut arena)?;
+        build_script::discover(&request.root, fixture.graph.units(), &lib_slice, &mut arena)?;
     // §3.1 W34: graph ingestion recognizes a `[lib] proc-macro = true` crate
     // — discover the proc-macro crates the workspace carries and ingest each
     // crate's source into the shared arena alongside the lib sources, so the
     // worker that compiles a crate to a host proc-macro dylib serves it from
     // the CAS, never the disk.
     let proc_macro_plans =
-        proc_macro::discover(&request.root, fixture.graph.units(), &lib_units, &mut arena)?;
+        proc_macro::discover(&request.root, fixture.graph.units(), &slice, &mut arena)?;
     // §3.1 W34: the proc-macro crates the workspace carries are built as host
     // dylibs by the pre-pass below, not as rlibs by the main build pass. Exclude
     // their packages from the slice the scheduler compiles, so no phantom rlib
@@ -730,7 +754,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     // from the CAS).
     let proc_macro_packages: std::collections::BTreeSet<String> =
         proc_macro_plans.keys().cloned().collect();
-    let build_lib_units: Vec<usize> = lib_units
+    let build_slice: Vec<usize> = slice
         .iter()
         .copied()
         .filter(|index| !proc_macro_packages.contains(&fixture.graph.units()[*index].package))
@@ -763,6 +787,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
             arena: &mut arena,
             unit_sources: &mut ingested.files,
             graph: &fixture.graph,
+            slice: &build_slice,
             root: &request.root,
             arena_path: &arena_path,
             records_path: &records_path,
@@ -798,14 +823,14 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
             worker_count: request.workers,
             root: &request.root,
             graph: &fixture.graph,
-            build_lib_units: &build_lib_units,
+            slice: &build_slice,
         },
     )?;
 
     let pass = BuildPass {
         request,
         graph: &fixture.graph,
-        lib_units: &build_lib_units,
+        slice_units: &build_slice,
         unit_sources: &ingested.files,
         unit_primary: &ingested.primary,
         unit_env: &unit_env,
@@ -819,7 +844,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     let generation = commit_generation(&mut records, &cert_key, certificate, &answer.unit_records)?;
     records.flush()?;
 
-    let units = build_lib_units
+    let units = build_slice
         .iter()
         .filter_map(|index| answer.outcomes.get(index).cloned())
         .collect();
@@ -868,7 +893,7 @@ struct ProcMacroCtx<'a> {
     worker_count: usize,
     root: &'a Path,
     graph: &'a Graph,
-    build_lib_units: &'a [usize],
+    slice: &'a [usize],
 }
 
 /// Run the §3.1 proc-macro host-path pre-pass: compile each proc-macro crate
@@ -913,7 +938,7 @@ fn run_proc_macros(
     ctx.arena.commit()?;
     ctx.arena.flush()?;
     let (unit_externs, unit_macro_reads) =
-        fold_consumer_externs(&dylib_by_package, ctx.graph, ctx.build_lib_units);
+        fold_consumer_externs(&dylib_by_package, ctx.graph, ctx.slice);
     Ok(ProcMacroPass {
         unit_externs,
         unit_macro_reads,
@@ -929,15 +954,17 @@ fn run_proc_macros(
 /// consumer is any scheduled lib unit whose package declares the proc-macro
 /// crate as a dependency: the graph's dep edges record the dependency by
 /// package index, resolved by package name here — the same name-based join
-/// the cargo manifest expresses.
+/// the cargo manifest expresses. W37: a bin unit consumes its proc-macros
+/// through the same fold — its `--extern` table binds the host dylib and
+/// its read-list folds the dylib's key.
 fn fold_consumer_externs(
     dylib_by_package: &BTreeMap<String, (PathBuf, Key)>,
     graph: &Graph,
-    build_lib_units: &[usize],
+    slice: &[usize],
 ) -> (ExternPairs, BTreeMap<usize, Vec<Key>>) {
     let mut unit_externs: ExternPairs = BTreeMap::new();
     let mut unit_macro_reads: BTreeMap<usize, Vec<Key>> = BTreeMap::new();
-    for &index in build_lib_units {
+    for &index in slice {
         let unit = &graph.units()[index];
         for dep in &unit.deps {
             let dep_unit = &graph.units()[*dep];
@@ -969,6 +996,10 @@ struct BuildScriptCtx<'a> {
     arena: &'a mut MappedStore,
     unit_sources: &'a mut BTreeMap<usize, Vec<(PathBuf, Key)>>,
     graph: &'a Graph,
+    /// The scheduled units (W37): the pre-pass folds each script's `OUT_DIR`
+    /// env to every slice unit of the reader's package — the package's bin
+    /// units read the same `OUT_DIR` cargo serves its bins.
+    slice: &'a [usize],
     root: &'a Path,
     arena_path: &'a Path,
     records_path: &'a Path,
@@ -1024,8 +1055,23 @@ fn run_build_scripts(
         ctx.unit_sources
             .entry(plan.reader)
             .or_default()
-            .extend(run.reader_sources);
-        unit_env.insert(plan.reader, run.reader_env);
+            .extend(run.reader_sources.clone());
+        unit_env.insert(plan.reader, run.reader_env.clone());
+        // W37: the package's bin units read the same `OUT_DIR` cargo serves
+        // its bins — the env and the OUT_DIR sources fold to every bin unit
+        // of the reader's package, so a bin that emits `include!(concat!(
+        // env!("OUT_DIR"), …))` resolves through the CAS exactly as its lib
+        // does.
+        for &index in ctx.slice {
+            let unit = &ctx.graph.units()[index];
+            if unit.kind == TargetKind::Bin && unit.package == plan.package {
+                ctx.unit_sources
+                    .entry(index)
+                    .or_default()
+                    .extend(run.reader_sources.clone());
+                unit_env.insert(index, run.reader_env.clone());
+            }
+        }
         outcomes.push(run.outcome);
     }
     ctx.arena.commit()?;
@@ -1039,7 +1085,7 @@ fn run_build_scripts(
 pub(crate) struct BuildPass<'a> {
     pub request: &'a BuildRequest,
     pub graph: &'a Graph,
-    pub lib_units: &'a [usize],
+    pub slice_units: &'a [usize],
     pub unit_sources: &'a BTreeMap<usize, Vec<(PathBuf, Key)>>,
     /// The primary source's canonical name per scheduled unit (W35): the
     /// argv's input path — the manifest's lib root (the `[lib] path`
@@ -1117,7 +1163,7 @@ pub(crate) struct IngestedSources {
     pub primary: BTreeMap<usize, PathBuf>,
 }
 
-/// Hash every scheduled lib unit's source tree into the shared arena and
+/// Hash every scheduled unit's source tree into the shared arena and
 /// return the per-unit tables (§1.4 build step 2). The tables' names are
 /// the canonical VFS spellings, not the checkout's absolute paths — the
 /// compile's path surface is checkout-free, which is what makes a compiled
@@ -1133,7 +1179,12 @@ pub(crate) struct IngestedSources {
 /// the lock's edges reach), refusing honestly when the cache lacks the
 /// exact pinned version. A scheduled unit's source is either in the
 /// checkout or a lock-pinned registry tree — anything else refuses, never
-/// guesses.
+/// guesses. W37: the slice's bin units resolve their roots the same way
+/// (the manifest's `[[bin]] path` override, cargo's `src/main.rs` autobin
+/// default, cargo's `src/bin/<name>.rs` default), and each unit's tree
+/// EXCLUDES the package's other target roots — a bin source is never a
+/// read of the lib unit, so editing `src/main.rs` never invalidates the
+/// lib (INV-04's unit granularity).
 ///
 /// # Errors
 ///
@@ -1145,15 +1196,15 @@ pub(crate) fn ingest_sources(
     arena: &mut MappedStore,
     root: &Path,
     fixture: &mut Fixture,
-    lib_units: &[usize],
+    slice: &[usize],
 ) -> Result<IngestedSources, DriverError> {
     let mut files: BTreeMap<usize, Vec<(PathBuf, Key)>> = BTreeMap::new();
     let mut primary: BTreeMap<usize, PathBuf> = BTreeMap::new();
-    for &index in lib_units {
+    for &index in slice {
         let source = resolve_source_root(root, index, fixture)?;
-        let tree = ingest_tree(arena, &source)?;
+        let tree = ingest_tree(arena, &source, &source.skip)?;
         files.insert(index, tree);
-        primary.insert(index, source.prefix.join(&source.lib_path));
+        primary.insert(index, source.prefix.join(&source.root_path));
         // W36: a registry-resolved unit carries its resolved manifest's
         // facts — the true edition (the graph ingested the cargo 2015
         // default, no workspace byte names it) and the crate name cargo
@@ -1162,19 +1213,28 @@ pub(crate) fn ingest_sources(
         // The read-list's `Flags` group covers the resolved edition (see
         // `assemble_current`) and the `Link` group the resolved name, so
         // a record compiled under one shape never serves a build of the
-        // other.
+        // other. W37: a bin's target name normalizes the same way —
+        // `tooled-bin` compiles as `tooled_bin`, and the executable rustc
+        // emits is named after the crate name.
         let units = fixture.graph.units_mut();
         units[index].edition = source.edition;
         units[index].name = source.crate_name;
     }
 
-    // One crate name links per build: two scheduled units compiling under
-    // the same `--crate-name` would collide in the out dir and in the `-L
-    // dependency` search — refused, never compiled half-guessed. The
-    // check runs on the RESOLVED names, so two versions of one package
-    // (or two dash-normalizing names) collide here.
+    // One crate name links per build: two scheduled LIB units compiling
+    // under the same `--crate-name` collide in the out dir's rlib names
+    // and in the `-L dependency` search — refused, never compiled
+    // half-guessed. The check runs on the RESOLVED names, so two versions
+    // of one package (or two dash-normalizing names) collide here. A
+    // package's own lib+bin pair shares its crate name by cargo's design
+    // and never collides: the artifacts are `lib<name>.rlib` and
+    // `<name>` — different files. Two bin units under one crate name DO
+    // collide (the same executable path) and refuse.
     let mut seen_names: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
-    for &index in lib_units {
+    for &index in slice
+        .iter()
+        .filter(|&&index| fixture.graph.units()[index].kind == TargetKind::Lib)
+    {
         let unit = &fixture.graph.units()[index];
         if let Some((prior_package, prior_version)) =
             seen_names.insert(unit.name.as_str(), (&unit.package, &unit.version))
@@ -1183,6 +1243,23 @@ pub(crate) fn ingest_sources(
                 "the scheduled closure compiles two units under the crate name {} — \
                  {} {} and {} {} collide in the output dir; one crate name links per \
                  build",
+                unit.name, prior_package, prior_version, unit.package, unit.version
+            )));
+        }
+    }
+    let mut seen_exes: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    for &index in slice
+        .iter()
+        .filter(|&&index| fixture.graph.units()[index].kind == TargetKind::Bin)
+    {
+        let unit = &fixture.graph.units()[index];
+        if let Some((prior_package, prior_version)) =
+            seen_exes.insert(unit.name.as_str(), (&unit.package, &unit.version))
+        {
+            return Err(DriverError::Ingest(format!(
+                "the scheduled closure compiles two bin units under the crate name {} — \
+                 {} {} and {} {} would emit one executable path; one binary name \
+                 links per build",
                 unit.name, prior_package, prior_version, unit.package, unit.version
             )));
         }
@@ -1201,9 +1278,20 @@ struct SourceRoot {
     /// the pin is part of the name, so two checkouts of one workspace
     /// serve identical path surfaces).
     prefix: PathBuf,
-    /// The lib root's path relative to `dir` (the manifest's `[lib] path`
-    /// override, cargo's `src/lib.rs` default).
-    lib_path: String,
+    /// The crate root's path relative to `dir` (the manifest's `[lib]`
+    /// / `[[bin]]` path override, or cargo's default: `src/lib.rs`,
+    /// `src/main.rs`, `src/bin/<name>.rs`).
+    root_path: String,
+    /// The unit's target kind: a lib's tree may also walk the
+    /// cargo-default `src/` when its override sits elsewhere (W35); a
+    /// bin's tree is its root's directory alone.
+    kind: TargetKind,
+    /// The package's OTHER target roots, relative to `dir` (W37): the
+    /// exclusion set that keeps one unit's read-list free of another
+    /// target's sources — a bin source is never a read of the lib unit,
+    /// and vice versa. A skipped entry may be a file (`src/main.rs`) or a
+    /// directory (`src/bin`, every file under it).
+    skip: Vec<String>,
     /// The crate name the unit compiles under: unchanged for a
     /// checkout-local unit (the graph's own), the resolved manifest's lib
     /// name for a registry unit (dash-normalized where cargo normalizes).
@@ -1214,8 +1302,48 @@ struct SourceRoot {
     edition: Edition,
 }
 
+/// The checkout-local half of [`resolve_source_root`]: the member and
+/// vendored path-dep layout — the crate root comes from the member
+/// manifest when the graph carries one, from the package's own manifest
+/// when a vendored path dep declares it, and from the cargo defaults for a
+/// bare source dir. The crate name and edition are the graph's own, with
+/// W37's dash normalization (the crate name cargo compiles under:
+/// `tooled-bin` compiles as `tooled_bin`, and rustc emits the executable
+/// named after the crate name).
+fn checkout_source_root(
+    unit: &Unit,
+    package_dir: PathBuf,
+    fixture: &Fixture,
+) -> Result<SourceRoot, DriverError> {
+    let (root_path, skip) = if let Some(manifest) = fixture.manifest_of.get(&unit.package) {
+        target_root_of(manifest, &unit.package, unit.kind, &unit.name)?
+    } else {
+        let manifest_path = package_dir.join("Cargo.toml");
+        if manifest_path.is_file() {
+            let bytes = fs::read(&manifest_path).map_err(|error| {
+                io_error(&format!("reading {}", manifest_path.display()), &error)
+            })?;
+            let manifest =
+                Manifest::parse(&bytes).map_err(|error| DriverError::Ingest(error.to_string()))?;
+            target_root_of(&manifest, &unit.package, unit.kind, &unit.name)?
+        } else {
+            bare_root_of(unit.kind, &unit.name)
+        }
+    };
+    let crate_name = unit.name.replace('-', "_");
+    Ok(SourceRoot {
+        dir: package_dir,
+        prefix: PathBuf::from(&unit.package),
+        root_path,
+        kind: unit.kind,
+        skip,
+        crate_name,
+        edition: unit.edition,
+    })
+}
+
 /// Resolve where one scheduled unit's source tree lives: checkout-local
-/// packages from the checkout (the manifest's lib declaration when it
+/// packages from the checkout (the manifest's target declaration when it
 /// carries one), external packages through the lock's pinned registry row
 /// against the local cargo registry cache (W36), anything else refused.
 fn resolve_source_root(
@@ -1226,33 +1354,15 @@ fn resolve_source_root(
     let unit = &fixture.graph.units()[index];
     let package_dir = root.join(&unit.package);
     if package_dir.is_dir() {
-        // Checkout-local (the member and vendored path-dep layout): the
-        // lib root comes from the member manifest when the graph carries
-        // one, from the package's own manifest when a vendored path dep
-        // declares it, and from the cargo default for a bare source dir.
-        // The crate name and edition are the graph's own.
-        let lib_path = if let Some(manifest) = fixture.manifest_of.get(&unit.package) {
-            lib_path_of(manifest, &unit.package)?
-        } else {
-            let manifest_path = package_dir.join("Cargo.toml");
-            if manifest_path.is_file() {
-                let bytes = fs::read(&manifest_path).map_err(|error| {
-                    io_error(&format!("reading {}", manifest_path.display()), &error)
-                })?;
-                let manifest = Manifest::parse(&bytes)
-                    .map_err(|error| DriverError::Ingest(error.to_string()))?;
-                lib_path_of(&manifest, &unit.package)?
-            } else {
-                "src/lib.rs".to_owned()
-            }
-        };
-        return Ok(SourceRoot {
-            dir: package_dir,
-            prefix: PathBuf::from(&unit.package),
-            lib_path,
-            crate_name: unit.name.clone(),
-            edition: unit.edition,
-        });
+        return checkout_source_root(unit, package_dir, fixture);
+    }
+    if unit.kind == TargetKind::Bin {
+        return Err(DriverError::Ingest(format!(
+            "the scheduled bin unit {} {} resolves outside the checkout — a registry \
+             bin target is a named W37+ boundary: the slice compiles checkout-local \
+             bins only (the closure ruling names the boundary, it does not fake it)",
+            unit.package, unit.version
+        )));
     }
     let row = fixture
         .lock
@@ -1322,13 +1432,120 @@ fn resolve_source_root(
         )));
     }
     let lib_path = lib_path_of(&manifest, &unit.package)?;
+    let (_, skip) = target_roots_of(&manifest, &unit.package, &lib_path)?;
     Ok(SourceRoot {
         dir: pinned.dir.clone(),
         prefix: PathBuf::from(format!("{}-{}", unit.package, unit.version)),
-        lib_path,
+        root_path: lib_path,
+        kind: TargetKind::Lib,
+        skip,
         crate_name: lib_name,
         edition: manifest.edition,
     })
+}
+
+/// A scheduled unit's crate root and exclusion set: the manifest's target
+/// declaration for its kind (`[lib]`, the `[[bin]]` whose name matches the
+/// unit's target name), or cargo's defaults. W37's exclusion set carries
+/// the package's OTHER target roots — a lib source is never a read of a
+/// bin unit and a bin source is never a read of the lib unit, so INV-04's
+/// granularity survives the lib+bin package shape (editing `src/main.rs`
+/// rebuilds the bin, never the lib).
+fn target_root_of(
+    manifest: &Manifest,
+    package: &str,
+    kind: TargetKind,
+    target_name: &str,
+) -> Result<(String, Vec<String>), DriverError> {
+    let root_path = match kind {
+        TargetKind::Lib => lib_path_of(manifest, package)?,
+        TargetKind::Bin => {
+            let spec = manifest
+                .targets
+                .iter()
+                .find(|spec| spec.kind == TargetKind::Bin && spec.name == target_name)
+                .ok_or_else(|| {
+                    DriverError::Ingest(format!(
+                        "manifest {package} declares no bin target named {target_name} — \
+                         the graph's bin unit has no manifest row to resolve its root \
+                         from"
+                    ))
+                })?;
+            bin_root_of(package, target_name, spec.path.as_deref())?
+        }
+        // Test and bench targets are not scheduled in this slice.
+        _ => {
+            return Err(DriverError::Ingest(format!(
+                "manifest {package}: target {target_name} is not a schedulable kind"
+            )));
+        }
+    };
+    let skip = target_roots_of(manifest, package, &root_path)?.1;
+    Ok((root_path, skip))
+}
+
+/// Every target root a package's manifest declares (or cargo's defaults
+/// for a bare source dir), as package-relative paths: the lib root plus
+/// every bin root. The exclusion-set source for [`target_root_of`].
+fn target_roots_of(
+    manifest: &Manifest,
+    package: &str,
+    own_root: &str,
+) -> Result<(String, Vec<String>), DriverError> {
+    let mut roots = Vec::new();
+    let lib = lib_path_of(manifest, package)?;
+    roots.push(lib.clone());
+    for spec in manifest
+        .targets
+        .iter()
+        .filter(|spec| spec.kind == TargetKind::Bin)
+    {
+        roots.push(bin_root_of(package, &spec.name, spec.path.as_deref())?);
+    }
+    let skip: Vec<String> = roots
+        .iter()
+        .filter(|root| **root != own_root)
+        .cloned()
+        .collect();
+    let mut skip = skip;
+    skip.sort();
+    skip.dedup();
+    Ok((lib, skip))
+}
+
+/// A bin target's crate root: the declared `[[bin]] path` override, or
+/// cargo's default for a declared bin — `src/bin/<name>.rs`. (The
+/// `src/main.rs` autobin never reaches this default: the ingest appends
+/// the autobin's spec with its path spelled, see [`ingest_fixture`].)
+/// The override must stay inside the package (no `..` escapes).
+fn bin_root_of(package: &str, name: &str, path: Option<&str>) -> Result<String, DriverError> {
+    let Some(path) = path else {
+        return Ok(format!("src/bin/{name}.rs"));
+    };
+    let relative = Path::new(path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(DriverError::Ingest(format!(
+            "manifest {package}: [[bin]] {name} path {path:?} leaves the package tree — \
+             the override must be a relative path inside the package"
+        )));
+    }
+    Ok(path.to_owned())
+}
+
+/// The cargo-default roots for a package the checkout carries no manifest
+/// of: the implicit lib (`src/lib.rs`) and the `src/main.rs` autobin. Both
+/// are exclusion candidates for the other's tree; a root that names no
+/// file skips nothing.
+fn bare_root_of(kind: TargetKind, _target_name: &str) -> (String, Vec<String>) {
+    let lib_root = "src/lib.rs".to_owned();
+    match kind {
+        TargetKind::Bin => ("src/main.rs".to_owned(), vec![lib_root]),
+        _ => (lib_root.clone(), vec!["src/main.rs".to_owned()]),
+    }
 }
 
 /// A manifest's lib root path: the declared `[lib] path` override, cargo's
@@ -1376,22 +1593,25 @@ fn lib_name_of(manifest: &Manifest, package: &str) -> Result<String, DriverError
     Ok(spec.name.clone())
 }
 
-/// Ingest one source tree into the arena: every regular file under the lib
-/// root's directory (plus the cargo-default `src/` when the override sits
-/// elsewhere), under canonical checkout-relative names. rustc resolves
-/// `mod foo;`, `#[path]`, and `include_str!` against the ingested table —
-/// a read outside the tree is a compile error the VFS reports honestly,
-/// never a disk read.
+/// Ingest one source tree into the arena: every regular file under the
+/// crate root's directory (plus the cargo-default `src/` for a lib whose
+/// override sits elsewhere — W35's multi-file surface), under canonical
+/// checkout-relative names. rustc resolves `mod foo;`, `#[path]`, and
+/// `include_str!` against the ingested table — a read outside the tree is
+/// a compile error the VFS reports honestly, never a disk read. W37: the
+/// package's other target roots (`skip`) never enter the table — a unit's
+/// read-list covers its own crate, not its sibling targets'.
 fn ingest_tree(
     arena: &mut MappedStore,
     source: &SourceRoot,
+    skip: &[String],
 ) -> Result<Vec<(PathBuf, Key)>, DriverError> {
-    let lib_dir = Path::new(&source.lib_path)
+    let root_dir = Path::new(&source.root_path)
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    let mut dirs = vec![lib_dir.clone()];
-    if lib_dir != Path::new("src") {
+    let mut dirs = vec![root_dir.clone()];
+    if source.kind == TargetKind::Lib && root_dir != Path::new("src") {
         dirs.push(PathBuf::from("src"));
     }
     let mut files = Vec::new();
@@ -1401,6 +1621,10 @@ fn ingest_tree(
             continue;
         }
         for relative in walk_source_dir(&walk_root, Path::new(""))? {
+            let within_package = dir.join(&relative);
+            if is_skipped(&within_package, skip) {
+                continue;
+            }
             let disk_path = walk_root.join(&relative);
             let bytes = fs::read(&disk_path)
                 .map_err(|error| io_error(&format!("reading {}", disk_path.display()), &error))?;
@@ -1408,10 +1632,19 @@ fn ingest_tree(
             if !arena.contains(&key)? {
                 arena.insert(key, Tag::Blob.pack(false), &bytes)?;
             }
-            files.push((source.prefix.join(&dir).join(&relative), key));
+            files.push((source.prefix.join(&within_package), key));
         }
     }
     Ok(files)
+}
+
+/// Whether a walked file's package-relative path sits under one of the
+/// skipped target roots: the path IS the root (the sibling target's crate
+/// file) or it lives under it (the sibling's mod tree, a `src/bin`
+/// subtree). `Path::starts_with` compares components, so `src/main.rs.bak`
+/// never matches `src/main.rs`.
+fn is_skipped(path: &Path, skip: &[String]) -> bool {
+    skip.iter().any(|root| path.starts_with(root))
 }
 
 /// Every regular file under `dir`, as paths relative to it composed with
@@ -1477,6 +1710,7 @@ pub(crate) fn reused_outcome(
             package: unit.package.clone(),
             name: unit.name.clone(),
             profile: unit.profile,
+            kind: unit.kind,
             rlib: path.clone(),
             output_key: key,
             rebuilt: false,
@@ -1608,7 +1842,11 @@ pub(crate) struct Fixture {
 }
 
 /// Read the fixture's lockfile and member manifests, ingest the unit graph
-/// by content — never running cargo (§2.1).
+/// by content — never running cargo (§2.1). W37: cargo's implicit bin
+/// discovery (`autobins`) joins the member manifests before the graph
+/// ingests, so a `src/main.rs` autobin and `src/bin/*` files become bin
+/// units without a manifest byte naming them — the same targets cargo
+/// would build, resolved from the checkout's own files.
 pub(crate) fn ingest_fixture(root: &Path) -> Result<Fixture, DriverError> {
     let lock_bytes = fs::read(root.join("Cargo.lock"))
         .map_err(|error| io_error("Cargo.lock is missing", &error))?;
@@ -1622,6 +1860,7 @@ pub(crate) fn ingest_fixture(root: &Path) -> Result<Fixture, DriverError> {
             .map_err(|error| io_error(&format!("{member}/Cargo.toml is missing"), &error))?;
         let manifest =
             Manifest::parse(&bytes).map_err(|error| DriverError::Ingest(error.to_string()))?;
+        let manifest = with_discovered_bins(root, member, manifest);
         manifest_of.insert(manifest.package.clone(), manifest.clone());
         manifests.push(manifest);
     }
@@ -1632,6 +1871,105 @@ pub(crate) fn ingest_fixture(root: &Path) -> Result<Fixture, DriverError> {
         lock,
         manifest_of,
     })
+}
+
+/// Append the member's implicit targets (cargo's `autolib`/`autobins`
+/// defaults): the `src/lib.rs` implicit lib when the manifest declares no
+/// `[lib]` but the file exists, the `src/main.rs` autobin — named after
+/// the package, its root spelled `src/main.rs` — and every
+/// `src/bin/<stem>.rs` file and `src/bin/<dir>/main.rs` root, named after
+/// the stem. A target the manifest already declares (or one whose resolved
+/// root would collide with a declared bin's) is never appended twice. The
+/// manifest parser stays content-only: existence is a filesystem fact, and
+/// this is the only place the ingest reads the checkout's tree.
+fn with_discovered_bins(root: &Path, member: &str, mut manifest: Manifest) -> Manifest {
+    let package_dir = root.join(member);
+    // The implicit lib (cargo's autolib): `src/lib.rs` is a lib target even
+    // when the manifest only declares bins. The spec carries no path — the
+    // resolution default (`src/lib.rs`) spells it.
+    if package_dir.join("src/lib.rs").is_file()
+        && !manifest
+            .targets
+            .iter()
+            .any(|spec| spec.kind == TargetKind::Lib)
+    {
+        manifest.targets.push(smelt_cas::TargetSpec {
+            kind: TargetKind::Lib,
+            name: manifest.package.clone(),
+            path: None,
+            proc_macro: false,
+        });
+    }
+    let bin_specs = |path: &str, name: &str| smelt_cas::TargetSpec {
+        kind: TargetKind::Bin,
+        name: name.to_owned(),
+        path: Some(path.to_owned()),
+        proc_macro: false,
+    };
+    // The declared bins' resolved roots (a path-less [[bin]] defaults to
+    // `src/bin/<name>.rs`) and names — the dedup sets.
+    let declared: Vec<(String, String)> = manifest
+        .targets
+        .iter()
+        .filter(|spec| spec.kind == TargetKind::Bin)
+        .map(|spec| {
+            let root = spec
+                .path
+                .clone()
+                .unwrap_or_else(|| format!("src/bin/{}.rs", spec.name));
+            (root, spec.name.clone())
+        })
+        .collect();
+    let mut discovered = Vec::new();
+    // The src/main.rs autobin: cargo names it after the package, and an
+    // explicit [[bin]] carrying the package's name IS that target.
+    let autobin_path = "src/main.rs";
+    if package_dir.join(autobin_path).is_file()
+        && !declared.iter().any(|(root, _)| root == autobin_path)
+        && !manifest
+            .targets
+            .iter()
+            .any(|spec| spec.kind == TargetKind::Bin && spec.name == manifest.package)
+    {
+        discovered.push((autobin_path.to_owned(), manifest.package.clone()));
+    }
+    // The src/bin/* discovery: each .rs file and each directory's main.rs,
+    // named after the stem.
+    let bin_dir = package_dir.join("src/bin");
+    if let Ok(entries) = fs::read_dir(&bin_dir) {
+        let mut roots: Vec<(String, String)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                    continue;
+                };
+                roots.push((format!("src/bin/{stem}.rs"), stem.to_owned()));
+            } else if path.is_dir() {
+                let main = path.join("main.rs");
+                if main.is_file()
+                    && let Some(stem) = path.file_name().and_then(|name| name.to_str())
+                {
+                    roots.push((format!("src/bin/{stem}/main.rs"), stem.to_owned()));
+                }
+            }
+        }
+        roots.sort();
+        roots.dedup();
+        discovered.extend(roots);
+    }
+    for (root, name) in discovered {
+        if !declared
+            .iter()
+            .any(|(declared_root, _)| *declared_root == root)
+            && !declared
+                .iter()
+                .any(|(_, declared_name)| *declared_name == name)
+        {
+            manifest.targets.push(bin_specs(&root, &name));
+        }
+    }
+    manifest
 }
 
 /// The workspace member list, read from the root manifest by content.
@@ -1656,13 +1994,16 @@ fn workspace_members(root: &Path) -> Result<Vec<String>, DriverError> {
         .collect())
 }
 
-/// The lib units of `profile` in dependency order (a DFS post-order over
+/// The build slice of `profile` in dependency order (a DFS post-order over
 /// the unit graph's edges; §1.4: the unit DAG is `package × profile ×
 /// target`, and the ingest produces a lib unit per profile — the request's
 /// profile picks the slice). W36: the DFS reaches through the lock's edges,
 /// so the closure's external lib units — the registry-resolved crates — are
 /// admitted alongside the workspace members; their source resolution is
-/// [`ingest_sources`]'s registry half.
+/// [`ingest_sources`]'s registry half. W37: the bin units join the slice —
+/// a bin sits after its own package's lib (the ingest's automatic edge) and
+/// after every declared dependency's lib, and compiles through the same
+/// stock path.
 pub(crate) fn schedule(graph: &Graph, profile: Profile) -> Vec<usize> {
     let units = graph.units();
     let mut order = Vec::new();
@@ -1670,7 +2011,10 @@ pub(crate) fn schedule(graph: &Graph, profile: Profile) -> Vec<usize> {
     for &index in graph.workspace_units() {
         visit(units, index, &mut done, &mut order);
     }
-    order.retain(|index| units[*index].kind == TargetKind::Lib && units[*index].profile == profile);
+    order.retain(|index| {
+        matches!(units[*index].kind, TargetKind::Lib | TargetKind::Bin)
+            && units[*index].profile == profile
+    });
     order
 }
 
@@ -1686,13 +2030,16 @@ fn visit(units: &[Unit], index: usize, done: &mut [bool], order: &mut Vec<usize>
 }
 
 /// The rustc argv one unit compiles with (without `argv[0]`): the stock
-/// LLVM fallback path, one rlib and one standalone `.rmeta` per unit
-/// (§2.4.5; the W08 metadata ingest reads the second output into the arena).
-/// The edition is the unit's own (W35: the manifest's declaration, cargo's
-/// 2015 default folded into the unit key; a registry-resolved unit carries
-/// the edition its cache-tree manifest declares). The source rides under
-/// its canonical name — the compile's inputs are the arena's records, never
-/// the checkout's disk paths.
+/// LLVM fallback path, one rlib and one standalone `.rmeta` per lib unit
+/// (§2.4.5; the W08 metadata ingest reads the second output into the
+/// arena), and one extension-free executable per bin unit (W37 — the
+/// crate type is the unit's own target kind, and rustc names the
+/// executable after the crate name). The edition is the unit's own (W35:
+/// the manifest's declaration, cargo's 2015 default folded into the unit
+/// key; a registry-resolved unit carries the edition its cache-tree
+/// manifest declares). The source rides under its canonical name — the
+/// compile's inputs are the arena's records, never the checkout's disk
+/// paths.
 pub(crate) fn rustc_args(
     unit: &Unit,
     source: &Path,
@@ -1700,12 +2047,16 @@ pub(crate) fn rustc_args(
     out_dir: &Path,
     emit: &str,
 ) -> Vec<String> {
+    let crate_type = match unit.kind {
+        TargetKind::Bin => "bin",
+        _ => "lib",
+    };
     let mut args = vec![
         format!("--edition={}", unit.edition.label()),
         "--crate-name".to_owned(),
         unit.name.clone(),
         "--crate-type".to_owned(),
-        "lib".to_owned(),
+        crate_type.to_owned(),
         format!("--emit={emit}"),
         "--out-dir".to_owned(),
         out_dir.display().to_string(),
