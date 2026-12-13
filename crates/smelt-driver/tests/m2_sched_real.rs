@@ -89,21 +89,25 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// The harness pool shape (the plan-era two-worker pool). `Pool::new`
-/// splits workers − workers/2 slots P-class, so this shape carries one FE
-/// slot — see the overlap-witness ruling at the trace assertion below.
-const WORKERS: usize = 2;
+/// The harness pool shape. `Pool::new` splits workers − workers/2 slots
+/// P-class, so this shape carries TWO FE slots — the §2.3.6 overlap
+/// witness needs two FE slots (the R1 rider: the plan-era two-worker
+/// shape carried one, where the witness was a machine-speed race and the
+/// assert could never fire; the structural root cause is `plugin: None`
+/// putting every joint FE+CG session on the single P slot). W38 owns the
+/// small-host pool-shape measurement; this harness pins the witnessable
+/// shape.
+const WORKERS: usize = 4;
 
 fn request(dir: &Path) -> BuildRequest {
     BuildRequest {
         root: dir.to_path_buf(),
-        // The plan-era harness shape. The pool splits workers − workers/2
-        // P-class FE slots (`Pool::new`), so two workers carry ONE FE slot:
-        // the §2.3.6 overlap witness is then a machine-speed race (the
-        // dependent's FE queues behind its siblings while the dependency's
-        // CG — which starts at that dependency's FE session end — commits),
-        // and the trace assertion below records it honestly instead of
-        // pretending. A pool with two FE slots keeps the full pin.
+        // The witnessable harness shape. The pool splits workers −
+        // workers/2 P-class FE slots (`Pool::new`), so four workers carry
+        // TWO FE slots: a dependency's stock re-invocation (its CG node,
+        // joint-mode on a P slot) overlaps its dependent's FE attempt
+        // structurally — the trace assertion below FIREs on any
+        // ≥2-core host instead of racing machine speed.
         workers: WORKERS,
         driver: Some(PathBuf::from(env!("CARGO_BIN_EXE_smelt-driver"))),
         plugin: None,
@@ -153,10 +157,10 @@ fn trace_fully_serialized(trace: &smelt_driver::sched::SchedTrace) -> bool {
 /// edge rule holds (no FE started before its dependency's metadata
 /// committed, no CG before its own FE), FE stayed on the P-class slots,
 /// and the second build is a clean no-op — the warm path the §2.3.4
-/// address canonicalization protects. The overlap witness is ruled by the
-/// pool's FE-slot count (see the trace assertion below): the plan-era
-/// two-worker pool carries one FE slot, where the witness is a
-/// machine-speed race and the row records not-run honestly.
+/// address canonicalization protects. The overlap witness fires on any
+/// ≥2-core host (the R1 rider): the four-worker pool carries two FE
+/// slots, so the overlap is structural, not a machine-speed race; the
+/// single-execution-host honesty guard stays.
 #[test]
 fn the_two_phase_cascade_overlaps_a_cg_with_b_fe() {
     let dir = scratch("corpus50");
@@ -190,34 +194,30 @@ fn the_two_phase_cascade_overlaps_a_cg_with_b_fe() {
 
     // The trace assertion: some dependency's CG (its stock re-invocation)
     // overlapped its dependent's FE (the plugin attempt) — the overlap
-    // the §2.3.6 edge rule exists to create. Whether the real trace can
-    // WITNESS the overlap is a property of the pool shape and the host's
-    // timing mix, not of correctness: with one FE slot the dependent's FE
-    // queues behind its siblings while the dependency's CG — which starts
-    // at that dependency's FE session end — commits, and the witness
-    // becomes a machine-speed race (trace probes show single-digit-
-    // millisecond misses on one box and queue starvation on the same
-    // shape). §0 environment honesty + INV-12: when the pool cannot
-    // structurally witness the edge (fewer than two FE slots), the row
-    // records not-run with the reason instead of pretending; a pool with
-    // two FE slots on a concurrency-capable host (not fully serialized)
-    // keeps the full pin. The anti-regression teeth stay in the edge-rule
+    // the §2.3.6 edge rule exists to create. With TWO FE slots (the R1
+    // rider: workers 4, two P slots) the overlap is structural: the
+    // dependent's FE queues on the second P slot while the dependency's
+    // CG — which starts at that dependency's FE session end — commits, so
+    // the assert FIREs on any ≥2-core host. The one honesty guard that
+    // remains is the host itself: a single-execution container that never
+    // runs the pool's slots concurrently yields a fully serialized trace,
+    // and §0 environment honesty records that shape instead of pretending
+    // (§0 + INV-12). The anti-regression teeth stay in the edge-rule
     // audit above and in the planted wrong-edge control
     // (`gating_b_fe_on_a_cg_is_the_regression_the_detector_catches`).
-    let fe_slots = WORKERS - WORKERS / 2;
-    if fe_slots >= 2 && !trace_fully_serialized(&report.trace) {
+    if trace_fully_serialized(&report.trace) {
+        println!(
+            "W14 overlap row not-run: the host ran the trace fully serialized — the \
+             §2.3.6 overlap witness needs a concurrency-capable host (host \
+             available_parallelism: {}, runner class dev); the edge-rule audit and the \
+             planted wrong-edge control keep the anti-regression teeth",
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        );
+    } else {
         assert!(
             !audit.overlaps.is_empty(),
             "A.CG overlapped B.FE at least once; overlaps: {:?}",
             audit.overlaps
-        );
-    } else {
-        println!(
-            "W14 overlap row not-run: the pool carries {fe_slots} FE slot(s) — the §2.3.6 \
-             overlap witness needs two FE slots plus a concurrency-capable host (host \
-             available_parallelism: {}, runner class dev); the edge-rule audit and the \
-             planted wrong-edge control keep the anti-regression teeth",
-            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
         );
     }
     println!(
