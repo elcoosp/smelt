@@ -1,12 +1,13 @@
 # SMELT-CORE status handoff
 
 Machine-readable reconciliation handoff so the next session does not re-audit
-W00–W34. Base commit: `56d4b8c351e68415fbf10e9078c595ae608f06cd`
-(2026-12-12). The §5 per-order markers in `docs/ARCHITECTURE.md` are the
-frozen `eb5ebbf` (2026-12-07) baseline snapshot; this table is the live
-truth. "stale-plan-done" = landed in code by the baseline audit while §5
-still said NOT-STARTED/IN-PROGRESS (the drift the §5 front-matter ratchet
-closes).
+W00–W36. Base commit: `e94d68e922727a19691005c61c9f84c65da7dc49`
+(2026-12-13; advanced from `56d4b8c` by the W35/W36 delivery's front-matter
+ratchet). The §5 per-order markers in `docs/ARCHITECTURE.md` carry the
+2026-12-13 Phase P8 authored snapshot (W35–W39, acceptance lines verbatim
+from the authoring); this table is the live truth. "stale-plan-done" =
+landed in code by the baseline audit while §5 still said
+NOT-STARTED/IN-PROGRESS (the drift the §5 front-matter ratchet closes).
 
 | Order | Status | Sha / ref | Date | Next |
 | --- | --- | --- | --- | --- |
@@ -34,6 +35,11 @@ closes).
 | **W32** | **DONE (this session)** | `06b274c` | 2026-12-11 | build-script execution half (§3.2); m7_build_script green |
 | **W33** | **DONE (this PR)** | this PR | 2026-12-12 | cc native execution half (§3.3); real `cc`-crate fixture (vendored) + shim passthrough + build-dep slice; m7_cc_native green (10) |
 | **W34** | **DONE (this PR)** | this PR | 2026-12-12 | proc-macro host path (§3.1); §3.1 checkout-local clause live in the real path (manifest-reader classification + checkout identity); m7_proc_macro green (6) |
+| **W35** | **DONE (this PR)** | this PR | 2026-12-13 | multi-file crate sources + per-manifest edition (§5 Phase P8); full src/ tree ingest, `[lib] path`, VFS-served mod/`#[path]`/include, edition in unit key + argv; m8_multi_file_sources green (4, planted read-list control) |
+| **W36** | **DONE (this PR)** | this PR | 2026-12-13 | registry closure for normal dependencies (§5 Phase P8); external lib units scheduled + resolved via decide_registry_source (recursive, version-pinned, honest cache-miss refusal); m8_registry_closure green (3, neighbor-version planted control); the closure ruling records `resolved`/precise refusal (xtask bounds) |
+| **R1 (rider)** | **DONE (this PR)** | this PR | 2026-12-13 | W14 overlap witness re-pinned structural: harness `workers: 4`, the Waiting arm's FE gate no longer waits on dependency codegen (the §2.3.6 edge rule at the queuing level), the joint `(Fe, Ok)` harvest defers to the CG when `cg_open` does not hold, and the plugin's records-store commits take a cross-process `flock` (two concurrent front-ends no longer clobber each other's fallback records); the assert fires on this 2-core host |
+| **R2 (rider)** | **DONE (this PR)** | this PR | 2026-12-13 | README intro rewritten to the five-crate pinned-nightly reality; the two `### Phase P7` headers merged into one (frozen-snapshot wording kept); this table's base sha advanced to `e94d68e` |
+| **W37–W39** | AUTHORED (queued) | §5 Phase P8 | 2026-12-13 | bin targets + plugin default; small-host pool shape; warm-edit scale-up — NEXT sessions execute, do not STOP for lack of eligible work |
 
 ## Prior session's contribution (base `06b274c`, 2026-12-11)
 
@@ -49,7 +55,73 @@ closes).
   `a_reuse_clean_warm_path_measures_the_row` requires Ok;
   `a_fanin3_warm_edit_rebuilds_exactly_the_leaf` added.
 
-## This session's contribution (base `56d4b8c351e68415fbf10e9078c595ae608f06cd`, 2026-12-12)
+## This session's contribution (base `e94d68e922727a19691005c61c9f84c65da7dc49`, 2026-12-13)
+
+- **W35 · multi-file crate sources + per-manifest edition (§5 Phase P8) —
+  DONE.** `smelt_cas::ingest` carries the per-manifest facts: `Edition`
+  (2015/2018/2021/2024, cargo's 2015 default, unknown spellings refuse),
+  `TargetSpec.path` (the `[lib] path` override) and `TargetSpec.proc_macro`,
+  the edition folded into the unit key (a manifest that moves editions
+  lands in a new generation), and cargo's naming rules (`[lib]` takes the
+  package name even under a path override; a `[[bin]]` takes the path
+  stem). `pool.rs::ingest_sources` ingests each scheduled unit's whole
+  source tree (the lib root's directory plus the cargo-default `src/`)
+  under canonical checkout-relative names, so the CAS VFS serves `mod
+  foo;`/`#[path]`/`include_str!` resolution and the unit's Source
+  read-list covers every file; `rustc_args` compiles with the unit's own
+  edition. Acceptance: `crates/smelt-driver/tests/m8_multi_file_sources.rs`
+  (4 tests: the mod-tree/`#[path]`/`include_str!`/mixed-editions workspace
+  builds through real workers; warm no-op + one-module edit rebuilds
+  exactly its reach; cross-checkout byte identity over the multi-file
+  crates; planted control — a generation record missing a module's read
+  is detected and rebuilds).
+- **W36 · registry closure for normal dependencies (§5 Phase P8) — DONE.**
+  `schedule()` admits the closure's external lib units (the lock's edges
+  already reach them); `ingest_sources` resolves a unit whose package is
+  not checkout-local through `decide_registry_source` against the local
+  cargo registry cache — recursive through the graph's own edges, version-
+  pinned, refusing (never guessing) when the cache lacks the exact version —
+  and carries the resolved manifest's facts onto the unit (the true edition,
+  and the crate name cargo compiles under: a package name's dashes normalize
+  to underscores, `find-msvc-tools` compiles as `find_msvc_tools`; a true
+  lib rename refuses). One crate name links per build: two scheduled units
+  under one `--crate-name` collide and refuse. `xtask bounds`' ruling is a
+  REAL resolution attempt now (`corpus_closure_ruling` replaces the blanket
+  `corpus_external_closure`): CORPUS-RG records `resolved` with the named
+  W37+ boundaries (proc-macro crates, bin targets, feature resolution) or
+  the precise refusing package/version. Acceptance:
+  `crates/smelt-driver/tests/m8_registry_closure.rs` (3 tests: the
+  `cc`→`shlex`+`find-msvc-tools`+`jobserver`+`libc` closure builds cold
+  through real workers; warm no-op + member edit rebuilds exactly the
+  member; planted control — a lock pinning `libc 0.2.999` against the
+  cached `0.2.191` neighbor refuses naming both).
+- **R1 · the W14 overlap witness re-pinned structural — the assert fires on
+  this 2-core host.** Root causes fixed, in the order they were found: (1)
+  the two concurrent front-ends' plugin records-store commits clobbered
+  each other (a snapshot-per-commit store with two writer processes loses
+  the first writer's fallback record, and INV-01's worker-side check then
+  refuses the fallback the diagnostic announced) — the plugin's five
+  env-edge record paths now take a cross-process `flock` on a sibling
+  `<store>.lock` spanning open→insert→commit→flush; (2) the Waiting arm's
+  FE gate was `fe_open && cg_open` — the FE waited for its dependency's
+  CODEGEN, the exact over-synchronization §2.3.6 forbids, so the trace was
+  fully serialized at any pool width — the FE gate is `fe_deps` alone now
+  (the joint `(Fe, Ok)` harvest defers to the CG re-invocation when
+  `cg_open` does not hold, keeping the read-list complete); (3) the
+  harness runs `workers: 4` (two P-class FE slots). `A.CG ∥ B.FE` overlaps
+  recorded on the two-crate probe (`overlaps: [(0, 1)]`, zero violations)
+  and on CORPUS-50; the `trace_fully_serialized` single-execution-host
+  honesty guard stays. W38 still owns the small-host pool-shape
+  measurement.
+- **R2 · doc ratchets.** The README intro's monolith-era claim ("this crate
+  implements its durable, stable seams on stable Rust") is rewritten to the
+  five-crate pinned-nightly + rustc-dev reality; the two `### Phase P7`
+  headers in `docs/ARCHITECTURE.md` are merged into one (frozen-snapshot
+  wording kept); §5 gains the Phase P8 authoring ratchet and the W35–W39
+  orders (acceptance lines verbatim); this table's base sha advances to
+  `e94d68e`.
+
+## Prior delivery's contribution (base `56d4b8c351e68415fbf10e9078c595ae608f06cd`, 2026-12-12)
 
 - **W33 · cc native execution half (§3.3) — completed to its acceptance
   line.** The shim routes non-compile invocations through (`route_cc_argv` /
