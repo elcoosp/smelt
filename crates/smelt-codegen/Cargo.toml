@@ -9,6 +9,7 @@ description = "SMELT-CORE's one codegen backend (§2.4): the `-Zcodegen-backend`
 
 [dependencies]
 smelt-cas = { path = "../smelt-cas" }
+libc.workspace = true
 
 [dev-dependencies]
 smelt-driver = { path = "../smelt-driver" }
