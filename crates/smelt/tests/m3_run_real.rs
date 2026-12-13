@@ -94,10 +94,13 @@ struct UnitRow {
     profile: String,
     status: String,
     rlib_file: String,
+    /// The unit's target kind (`lib`, or W37's `bin`).
+    kind: String,
 }
 
 /// Parse the report's `units:` section — the line format both commands
-/// render (`  pkg name (profile): rlib [status] key`).
+/// render (W37's kind-aware spelling: `  pkg name (kind profile): rlib
+/// [status] key`).
 fn unit_rows(report: &str) -> Vec<UnitRow> {
     let mut rows = Vec::new();
     for line in report.lines() {
@@ -114,11 +117,10 @@ fn unit_rows(report: &str) -> Vec<UnitRow> {
         let Some(name) = tokens.next() else {
             continue;
         };
-        let Some(profile) = tokens.next().and_then(|token| {
-            token
-                .strip_prefix('(')
-                .and_then(|rest| rest.strip_suffix("):"))
-        }) else {
+        let Some(kind) = tokens.next().and_then(|token| token.strip_prefix('(')) else {
+            continue;
+        };
+        let Some(profile) = tokens.next().and_then(|token| token.strip_suffix("):")) else {
             continue;
         };
         let Some(rlib) = tokens.next() else {
@@ -134,6 +136,7 @@ fn unit_rows(report: &str) -> Vec<UnitRow> {
         rows.push(UnitRow {
             package: package.to_owned(),
             name: name.to_owned(),
+            kind: kind.to_owned(),
             profile: profile.to_owned(),
             status: status.to_owned(),
             rlib_file: Path::new(rlib)
