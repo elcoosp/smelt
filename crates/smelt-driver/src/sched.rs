@@ -69,7 +69,7 @@ use std::time::{Duration, Instant};
 use crossbeam_deque::Steal;
 use smelt_cas::{
     Class, FileStore, Grant, Group, Jobserver, Key, MappedStore, Phase, Profile, ReadList,
-    SpeculationRecord, Store, Tag, explain, metadata_key, speculation_head_decode,
+    SpeculationRecord, Store, Tag, TargetKind, explain, metadata_key, speculation_head_decode,
     speculation_head_key,
 };
 
@@ -329,6 +329,15 @@ struct InFlight {
     pending: Pending,
     grant: Option<Grant>,
     rmeta_len: Option<u64>,
+    /// The last probed `.rmeta` content key. The stability probe compares
+    /// CONTENT, not just length: a metadata file rewritten in place can sit
+    /// at one length across two polls while its bytes still move, and a
+    /// length-stable-but-torn commit made dependents compile against
+    /// different bytes of the same crate — two SVHs of one crate name in
+    /// one dep graph, which rustc reports as colliding `StableCrateId`
+    /// values (the no-plugin CORPUS-50 cold build surfaced it; the
+    /// plugin-fallback flow's CG re-invocation masked the window).
+    rmeta_key: Option<Key>,
     /// The FE node's metadata already committed mid-flight (§2.3.6: the
     /// phase boundary is the commit, not the outcome).
     fe_committed: bool,
@@ -352,6 +361,12 @@ struct SliceUnit {
     name: String,
     unit_key: Key,
     profile: Profile,
+    /// The unit's target kind (W37): a lib rides the full two-phase FE/CG
+    /// flow (dependents' metadata gates read its `.rmeta`); a bin is
+    /// CG-only — nothing gates on a bin's metadata (rustc's `--emit=metadata`
+    /// for a bin crate is an empty file, measured), so the bin goes straight
+    /// to its stock link once its dependencies' rlibs land.
+    kind: TargetKind,
     /// The slice positions whose FE must commit before this unit's FE.
     fe_deps: Vec<usize>,
     /// The slice positions whose CG must commit before this unit's CG.
@@ -365,7 +380,8 @@ struct SliceUnit {
     /// §2.3.4 address — what dependents' sessions are served.
     metadata: Option<(PathBuf, Key)>,
     /// The rlib's content key, fresh (CG harvest) or prior-verified
-    /// (reuse); the record's `deps` group folds it.
+    /// (reuse); the record's `deps` group folds it. For a bin, the
+    /// executable's content key.
     rlib_key: Option<Key>,
     /// The unit's final record, in schedule order.
     record: Option<UnitRecord>,
@@ -377,9 +393,16 @@ struct SliceUnit {
 }
 
 impl SliceUnit {
-    /// The rlib path the record keeps: the out dir's canonical name.
+    /// The artifact path the record keeps: the out dir's canonical name —
+    /// `lib<name>.rlib` for a lib, the extension-free executable named
+    /// after the crate name for a bin (rustc's `--crate-type=bin
+    /// --emit=link` output).
     fn rlib_path(&self, out_dir: &Path) -> PathBuf {
-        out_dir.join(format!("lib{}.rlib", self.name))
+        if self.kind == TargetKind::Bin {
+            out_dir.join(&self.name)
+        } else {
+            out_dir.join(format!("lib{}.rlib", self.name))
+        }
     }
 
     /// The `.rmeta` beside it: the FE's committed output.
@@ -645,6 +668,7 @@ fn dispatch_ready(
                 pending,
                 grant,
                 rmeta_len: None,
+                rmeta_key: None,
                 fe_committed: false,
             });
         }
@@ -684,18 +708,18 @@ impl Slot {
 fn build_slice(pass: &BuildPass<'_>) -> Vec<SliceUnit> {
     let units = pass.graph.units();
     let position_of: BTreeMap<usize, usize> = pass
-        .lib_units
+        .slice_units
         .iter()
         .enumerate()
         .map(|(position, &index)| (index, position))
         .collect();
-    pass.lib_units
+    pass.slice_units
         .iter()
         .map(|&index| {
             let unit = &units[index];
-            // §1.4's slice scope: only the scheduled lib units carry
-            // edges; any other dep is outside this pass, as in the serial
-            // slice this scheduler supersedes.
+            // §1.4's slice scope: only the scheduled units carry edges; any
+            // other dep is outside this pass, as in the serial slice this
+            // scheduler supersedes.
             let fe_deps: Vec<usize> = unit
                 .deps
                 .iter()
@@ -707,6 +731,7 @@ fn build_slice(pass: &BuildPass<'_>) -> Vec<SliceUnit> {
                 name: unit.name.clone(),
                 unit_key: unit.key,
                 profile: unit.profile,
+                kind: unit.kind,
                 fe_deps: fe_deps.clone(),
                 cg_deps: fe_deps,
                 stage: Stage::Waiting,
@@ -762,6 +787,36 @@ fn advance_unit(
         .all(|&dep| slice[dep].rlib_key.is_some());
     match slice[position].stage {
         Stage::Waiting => {
+            // W37: a bin unit is CG-only. Nothing gates on a bin's metadata
+            // (a bin crate has no exportable metadata — rustc's metadata
+            // emit for `--crate-type=bin` is an empty file), so the bin
+            // skips the FE phase and the §2.4.1 plugin attempt entirely:
+            // its stock link dispatches as soon as its dependencies' rlibs
+            // land. The reuse decision runs the same gate the libs run —
+            // the recorded reads must still explain the current inputs and
+            // the executable must verify by content — and the named
+            // boundary holds: bin hot-patch (a body-GOT executor for a
+            // linked binary) is not faked here; the dev-image executor
+            // stays the lib path.
+            if slice[position].kind == TargetKind::Bin {
+                if !cg_open || slice[position].cg_queued {
+                    return Ok(false);
+                }
+                if let Some(prior) = prior {
+                    restore_rlib_from_cas(records, prior, &slice[position], pass.out_dir)?;
+                    let current = assemble_current(pass, slice, position);
+                    if reuse_is_clean(pass, prior, &slice[position], &current) {
+                        resolve_reuse(pass, slice, position, prior, current, &state.base);
+                        return Ok(true);
+                    }
+                }
+                // The bin is stale: its executable must never answer again.
+                let exe = slice[position].rlib_path(pass.out_dir);
+                let _ = fs::remove_file(&exe);
+                slice[position].cg_queued = true;
+                state.ready_cg.push_back(position);
+                return Ok(true);
+            }
             if !fe_open || slice[position].fe_queued {
                 return Ok(false);
             }
@@ -997,11 +1052,12 @@ impl SliceUnit {
 /// riding the wire, `--emit=link,metadata` so the front-end's standalone
 /// `.rmeta` lands where the phase boundary reads it. The input is the
 /// unit's primary source under its canonical name (W35), and the whole
-/// source table rides the job so `mod` resolution reads the CAS.
+/// source table rides the job so `mod` resolution reads the CAS. Lib units
+/// only: a bin never dispatches an FE (it is CG-only, W37).
 fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
-    let unit = &pass.graph.units()[pass.lib_units[position]];
-    let sources = &pass.unit_sources[&pass.lib_units[position]];
-    let primary = &pass.unit_primary[&pass.lib_units[position]];
+    let unit = &pass.graph.units()[pass.slice_units[position]];
+    let sources = &pass.unit_sources[&pass.slice_units[position]];
+    let primary = &pass.unit_primary[&pass.slice_units[position]];
     let rlib = pass.out_dir.join(format!("lib{}.rlib", unit.name));
     let rmeta = rmeta_of(&rlib);
     let dep_pairs = dep_pairs_of(pass, position);
@@ -1020,7 +1076,7 @@ fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
             plugin: pass.plugin.as_ref().map(|path| path.display().to_string()),
             env: pass
                 .unit_env
-                .get(&pass.lib_units[position])
+                .get(&pass.slice_units[position])
                 .cloned()
                 .unwrap_or_default(),
         },
@@ -1030,14 +1086,23 @@ fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
 }
 
 /// The CG re-invocation's job (§2.4.5): stock rustc, `--emit=link` — the
-/// rlib artifact of record, and never a second `.rmeta` to rewrite the
-/// arena's canonical attempt metadata.
+/// rlib artifact of record for a lib, the extension-free executable for a
+/// bin (W37: the bin's stock link, `--crate-type=bin`, plugin absent —
+/// the plugin is the lib forge path, and a bin compiles through the stock
+/// path), and never a second `.rmeta` to rewrite the arena's canonical
+/// attempt metadata.
 fn cg_job(pass: &BuildPass<'_>, position: usize) -> Pending {
-    let unit = &pass.graph.units()[pass.lib_units[position]];
-    let sources = &pass.unit_sources[&pass.lib_units[position]];
-    let primary = &pass.unit_primary[&pass.lib_units[position]];
-    let rlib = pass.out_dir.join(format!("lib{}.rlib", unit.name));
-    let rmeta = rmeta_of(&rlib);
+    let graph_index = pass.slice_units[position];
+    let unit = &pass.graph.units()[graph_index];
+    let sources = &pass.unit_sources[&graph_index];
+    let primary = &pass.unit_primary[&graph_index];
+    let (artifact, outputs) = if unit.kind == TargetKind::Bin {
+        let exe = pass.out_dir.join(&unit.name);
+        (exe.clone(), vec![exe])
+    } else {
+        let rlib = pass.out_dir.join(format!("lib{}.rlib", unit.name));
+        (rlib.clone(), vec![rlib])
+    };
     let dep_pairs = dep_pairs_of(pass, position);
     let mut args = rustc_args(unit, primary, &dep_pairs, pass.out_dir, "link");
     args.extend(pass.request.flags.iter().cloned());
@@ -1050,15 +1115,11 @@ fn cg_job(pass: &BuildPass<'_>, position: usize) -> Pending {
                 .iter()
                 .map(|(path, key)| (path.clone(), *key))
                 .collect(),
-            outputs: vec![rlib.clone()],
+            outputs,
             plugin: None,
-            env: pass
-                .unit_env
-                .get(&pass.lib_units[position])
-                .cloned()
-                .unwrap_or_default(),
+            env: pass.unit_env.get(&graph_index).cloned().unwrap_or_default(),
         },
-        rmeta,
+        rmeta: rmeta_of(&artifact),
         attempts: 0,
     }
 }
@@ -1070,12 +1131,14 @@ fn cg_job(pass: &BuildPass<'_>, position: usize) -> Pending {
 /// before any metadata loader runs, so the path must exist for the FE
 /// attempt to resolve the crate — and the §2.3.4 bridge serves the bytes
 /// from the arena at one memcpy. At the CG gate the path holds the real
-/// rlib artifact of record, whose CG gate guarantees it landed.
+/// rlib artifact of record, whose CG gate guarantees it landed. Every
+/// dependency in the gate set is a lib unit (a bin is a leaf — no unit
+/// gates on one).
 fn dep_pairs_of(pass: &BuildPass<'_>, position: usize) -> Vec<(String, PathBuf)> {
-    let graph_index = pass.lib_units[position];
+    let graph_index = pass.slice_units[position];
     let unit = &pass.graph.units()[graph_index];
     let position_of: BTreeMap<usize, usize> = pass
-        .lib_units
+        .slice_units
         .iter()
         .enumerate()
         .map(|(pos, &index)| (index, pos))
@@ -1359,7 +1422,15 @@ fn try_commit_metadata(
     if bytes.len() as u64 != len || bytes.first_chunk::<4>() != Some(&RMETA_MAGIC) {
         return Ok(false);
     }
+    // The content half of the stability probe: the bytes must repeat
+    // across two polls at the same length before they are the committed
+    // metadata (see `rmeta_key`). A first sighting of these bytes is
+    // exactly that first sighting — the next poll decides.
     let key = Key::of(&bytes);
+    if state.rmeta_key != Some(key) {
+        state.rmeta_key = Some(key);
+        return Ok(false);
+    }
     let rlib = unit.rlib_path(pass.out_dir);
     arena
         .insert(metadata_key(&rlib), Tag::Metadata.pack(false), &bytes)
@@ -1669,7 +1740,14 @@ fn process_outcome(
         }
         (_, Outcome::Err(message)) => {
             pool.retire(slot);
-            Err(DriverError::Worker(message))
+            // The refusal names the unit (the error-context convention):
+            // a compile failure answers "which unit failed", and the
+            // worker's own diagnostic rides the message.
+            let unit = &slice[position];
+            Err(DriverError::Worker(format!(
+                "the {}::{} unit failed to compile: {message}",
+                unit.package, unit.name
+            )))
         }
         (NodePhase::Cg, Outcome::Fallback(reason)) => Err(DriverError::Worker(format!(
             "a CG session reported a fallback without a plugin attempt: {reason}"
@@ -1729,25 +1807,39 @@ fn harvest_unit(
     outputs: &[PathBuf],
     base: &Instant,
 ) -> Result<(UnitOutcome, UnitRecord, Key), DriverError> {
-    let (rlib_path, metadata_pair) = {
+    // W37: a bin's record keeps the executable alone — it has no committed
+    // `.rmeta` pair (the unit never ran an FE; nothing gates on a bin's
+    // metadata).
+    let (artifact_path, metadata_pair) = {
         let unit = &slice[position];
-        (
-            unit.rlib_path(pass.out_dir),
-            unit.metadata
-                .clone()
-                .expect("the FE committed before the CG harvested"),
-        )
+        if unit.kind == TargetKind::Bin {
+            (unit.rlib_path(pass.out_dir), None)
+        } else {
+            (
+                unit.rlib_path(pass.out_dir),
+                Some(
+                    unit.metadata
+                        .clone()
+                        .expect("the FE committed before the CG harvested"),
+                ),
+            )
+        }
     };
     let output_path = outputs
         .iter()
-        .find(|path| path.as_path() == rlib_path.as_path())
+        .find(|path| path.as_path() == artifact_path.as_path())
         .cloned()
         .ok_or_else(|| DriverError::Worker("a worker reported no outputs".to_owned()))?;
     let bytes = fs::read(&output_path)
         .map_err(|error| io_error(&format!("reading {}", output_path.display()), &error))?;
     let output_key = Key::of(&bytes);
+    let output_tag = if slice[position].kind == TargetKind::Bin {
+        Tag::Binary
+    } else {
+        Tag::Rlib
+    };
     records
-        .insert(output_key, Tag::Rlib.pack(false), &bytes)
+        .insert(output_key, output_tag.pack(false), &bytes)
         .map_err(DriverError::from)?;
     let mut current = assemble_current(pass, slice, position);
     for group in Group::ALL {
@@ -1759,13 +1851,14 @@ fn harvest_unit(
         run.commit_us = now_us;
     }
     let profile = unit.profile;
+    let kind = unit.kind;
     let (package, name, unit_key) = (unit.package.clone(), unit.name.clone(), unit.unit_key);
-    let (rmeta, metadata_key_of_bytes) = metadata_pair;
     Ok((
         UnitOutcome {
             package: package.clone(),
             name: name.clone(),
             profile,
+            kind,
             rlib: output_path.clone(),
             output_key,
             rebuilt: true,
@@ -1775,7 +1868,12 @@ fn harvest_unit(
             name,
             unit_key,
             read_list: current,
-            outputs: vec![(output_path, output_key), (rmeta, metadata_key_of_bytes)],
+            outputs: match metadata_pair {
+                Some((rmeta, metadata_key_of_bytes)) => {
+                    vec![(output_path, output_key), (rmeta, metadata_key_of_bytes)]
+                }
+                None => vec![(output_path, output_key)],
+            },
         },
         output_key,
     ))
