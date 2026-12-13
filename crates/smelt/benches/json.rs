@@ -147,6 +147,7 @@ fn build_bench(schema: &Schema) {
             package: format!("crate-{index}"),
             name: format!("lib-{index}"),
             profile: smelt_cas::Profile::Dev,
+            kind: smelt_cas::TargetKind::Lib,
             rlib: PathBuf::from(format!("target/smelt/out/lib-{index}.rlib")),
             output_key: Key::of(format!("out {index}").as_bytes()),
             rebuilt: index % 2 == 0,
