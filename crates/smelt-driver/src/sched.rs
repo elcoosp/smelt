@@ -723,10 +723,11 @@ fn build_slice(pass: &BuildPass<'_>) -> Vec<SliceUnit> {
         .collect()
 }
 
-/// One unit's gate pass: queue the FE when its gate opens (running the
-/// reuse decision on the way), queue the CG when the FE committed and the
-/// dependency rlibs resolved. Returns whether anything changed, so the
-/// caller can cascade.
+/// One unit's gate pass: queue the FE when its metadata gate opens (the
+/// plan's §2.3.6 edge rule: "FE of a unit gates on the metadata of each
+/// dependency, never on its codegen" — running the reuse decision on the
+/// way), queue the CG when the FE committed and the dependency rlibs
+/// resolved. Returns whether anything changed, so the caller can cascade.
 fn advance_unit(
     pass: &BuildPass<'_>,
     records: &mut FileStore,
@@ -746,15 +747,22 @@ fn advance_unit(
     // ran ahead of a dependency's would record a read-list the next
     // generation can never explain — the spurious-rerun shape the reuse
     // decision exists to prevent (§3.6 invariant 1: a key missing an
-    // input is a bug). The plan's overlap survives untouched: `A.CG`
-    // still overlaps `B.FE` (the FE gate is `fe_deps` alone).
+    // input is a bug). The FE gate is `fe_deps` alone — the R1 ruling:
+    // the Waiting arm's former `fe_open && cg_open` conjunction made the
+    // FE wait for its dependency's CODEGEN, the exact over-synchronization
+    // §2.3.6 forbids, and the reason the overlap witness could never fire
+    // (the trace recorded fully serialized cascades). The joint-harvest
+    // hazard the conjunction guarded — a `(Fe, Ok)` session completing
+    // while its dependencies' rlibs are still in flight — is answered at
+    // the harvest, not the gate: that arm defers to the CG re-invocation
+    // when `cg_open` does not hold (see `process_outcome`).
     let cg_open = slice[position]
         .cg_deps
         .iter()
         .all(|&dep| slice[dep].rlib_key.is_some());
     match slice[position].stage {
         Stage::Waiting => {
-            if !(fe_open && cg_open) || slice[position].fe_queued {
+            if !fe_open || slice[position].fe_queued {
                 return Ok(false);
             }
             if let Some(prior) = prior {
@@ -845,7 +853,14 @@ fn assemble_current(pass: &BuildPass<'_>, slice: &[SliceUnit], position: usize) 
         joined_args.extend_from_slice(arg.as_bytes());
         joined_args.push(b'\n');
     }
-    let flags_key = Key::domain("smelt flags 1", &[&joined_args]);
+    // The compile's `--edition` rides the Flags group (W35): the edition is
+    // a compiler flag the record must cover, and for a registry-resolved
+    // unit (W36) it is a build-time resolution — the cache-tree manifest's
+    // declaration — so the read-list pins it beyond the ingest-time unit
+    // key.
+    let edition = pass.graph.units()[unit.graph_index].edition;
+    let edition_bytes = [edition.code()];
+    let flags_key = Key::domain("smelt flags 1", &[&joined_args, &edition_bytes]);
     let link_key = Key::domain("smelt link 1", &[unit.name.as_bytes()]);
     current.push(Group::Link, link_key);
     current.push(Group::Flags, flags_key);
@@ -980,14 +995,17 @@ impl SliceUnit {
 
 /// The FE attempt's job (§2.4.1): the stock argv with the plugin path
 /// riding the wire, `--emit=link,metadata` so the front-end's standalone
-/// `.rmeta` lands where the phase boundary reads it.
+/// `.rmeta` lands where the phase boundary reads it. The input is the
+/// unit's primary source under its canonical name (W35), and the whole
+/// source table rides the job so `mod` resolution reads the CAS.
 fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
     let unit = &pass.graph.units()[pass.lib_units[position]];
     let sources = &pass.unit_sources[&pass.lib_units[position]];
+    let primary = &pass.unit_primary[&pass.lib_units[position]];
     let rlib = pass.out_dir.join(format!("lib{}.rlib", unit.name));
     let rmeta = rmeta_of(&rlib);
     let dep_pairs = dep_pairs_of(pass, position);
-    let mut args = rustc_args(unit, &dep_pairs, pass.out_dir, "link,metadata");
+    let mut args = rustc_args(unit, primary, &dep_pairs, pass.out_dir, "link,metadata");
     args.extend(pass.request.flags.iter().cloned());
     Pending {
         position,
@@ -1017,10 +1035,11 @@ fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
 fn cg_job(pass: &BuildPass<'_>, position: usize) -> Pending {
     let unit = &pass.graph.units()[pass.lib_units[position]];
     let sources = &pass.unit_sources[&pass.lib_units[position]];
+    let primary = &pass.unit_primary[&pass.lib_units[position]];
     let rlib = pass.out_dir.join(format!("lib{}.rlib", unit.name));
     let rmeta = rmeta_of(&rlib);
     let dep_pairs = dep_pairs_of(pass, position);
-    let mut args = rustc_args(unit, &dep_pairs, pass.out_dir, "link");
+    let mut args = rustc_args(unit, primary, &dep_pairs, pass.out_dir, "link");
     args.extend(pass.request.flags.iter().cloned());
     Pending {
         position,
@@ -1584,6 +1603,23 @@ fn process_outcome(
             }
             let unit = &mut slice[position];
             commit_attempt_metadata(arena, pass, unit, &state.base)?;
+            // The R1 ruling's joint-harvest guard: the FE gate is the
+            // metadata edge alone (§2.3.6), so a plugin-success session
+            // can complete while its dependencies' rlibs are still in
+            // codegen — a harvest NOW would record a `deps` read-list the
+            // next generation can never explain (§3.6 invariant 1: a key
+            // missing an input is a bug). The stage is FeCommitted (the
+            // metadata boundary closed above), so the CG gate takes over:
+            // when the dependencies' rlibs land, the CG re-invocation
+            // completes the unit with the full read-list — the same
+            // re-invocation flow a recorded fallback drives.
+            let cg_open = slice[position]
+                .cg_deps
+                .iter()
+                .all(|&dep| slice[dep].rlib_key.is_some());
+            if !cg_open {
+                return Ok(());
+            }
             let (outcome, record, rlib_key) = harvest_unit(
                 pass,
                 records,
