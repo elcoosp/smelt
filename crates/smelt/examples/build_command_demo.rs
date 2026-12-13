@@ -47,9 +47,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     argv.push(std::env::args_os().next().unwrap_or_default());
     argv.push(std::ffi::OsString::from("build"));
     argv.extend(std::env::args_os().skip(1));
-    let (release, json) = match cli::parse(&argv) {
-        Ok(Command::Build { release, json }) => (release, json),
-        Ok(_) | Err(cli::ParseError::NoCommand) => (false, false),
+    let (release, json, _no_plugin) = match cli::parse(&argv) {
+        Ok(Command::Build {
+            release,
+            json,
+            no_plugin,
+        }) => (release, json, no_plugin),
+        Ok(_) | Err(cli::ParseError::NoCommand) => (false, false, false),
         Err(error) => {
             eprintln!("error: {error}");
             return Ok(());
