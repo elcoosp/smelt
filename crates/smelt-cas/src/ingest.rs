@@ -408,12 +408,6 @@ impl Lockfile {
             packages,
         })
     }
-
-    /// The resolved packages with the given name.
-    #[must_use]
-    pub fn packages_named(&self, name: &str) -> Vec<&LockPackage> {
-        self.packages.iter().filter(|p| p.name == name).collect()
-    }
 }
 
 impl Manifest {
