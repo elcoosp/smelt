@@ -13,6 +13,39 @@
 //! report. The no-op path is real here: when the stored generation's
 //! read-lists still explain the current inputs and every output verifies
 //! by content, no worker is spawned at all.
+//!
+//! ## The plugin default (W37's maintainer decision)
+//!
+//! The plan's W37 order leaves one question open: "decide and document
+//! whether `smelt build` loads the plugin by default (build.rs:78
+//! currently `plugin: None` — run/test/release do load it)." The
+//! maintainer's decision, recorded here and in the PR body:
+//! **`smelt build` loads the plugin by default when the dylib is
+//! locatable** — the same locator `run`/`test` drive
+//! ([`crate::run::plugin_dylib`], beside the driver binary, rebuilt on
+//! demand) — with `--no-plugin` as the escape, and an **honest, recorded
+//! stock fallback when it is not locatable** — never silent. The tradeoffs,
+//! in the open:
+//!
+//! * **For the default:** the flagship command then exercises the same
+//!   §2.4.1→§2.4.5 plugin attempt/fallback machinery run/test/release
+//!   already drive, and the plugin's per-crate compile-identity and
+//!   behaviour-selection records (W10b/W26) commit during a plain `smelt
+//!   build` — which is exactly what `smelt test`'s selection diff reads,
+//!   so `build` → `test` works end-to-end with no plugin invocation from
+//!   the user (§5 W37's acceptance (c)).
+//! * **The cost:** every lib unit pays the attempt's compile before the
+//!   §2.4.5 stock re-invocation completes it (a recorded fallback, never a
+//!   guess — INV-01), and a workspace where the dylib is not locatable
+//!   pays one locator probe. Both costs are bounded and both are recorded
+//!   in the report's `plugin:` line, so a build is never slower without
+//!   the user being able to see why — and `--no-plugin` restores the exact
+//!   pre-W37 stock slice when the attempt is not wanted.
+//! * **Why not `plugin: None` forever:** the flagship command would stay
+//!   the only lifecycle that never exercises the backend, and the plan's
+//!   records commit (the §2.4.4 identity/ingot records) would stay
+//!   unreachable from the command every other lifecycle feeds — the
+//!   plugin-default decision closes that gap.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -33,24 +66,65 @@ pub fn run() -> Result<String, DriverError> {
 }
 
 /// Run `smelt build` over an explicit root (the tests' entry, and the
-/// example's). Same engine, same report.
+/// example's). Same engine, same report. The plugin default applies: the
+/// dylib is attempted when locatable, the stock fallback is recorded when
+/// it is not.
 ///
 /// # Errors
 ///
 /// Returns the driver's failure.
 pub fn run_at(root: &Path) -> Result<String, DriverError> {
-    Ok(render(root, &execute_at(root)?))
+    let (report, plugin_note) = execute_at(root, false)?;
+    Ok(render(root, &report, &plugin_note))
+}
+
+/// Run `smelt build --no-plugin` over an explicit root: the same lifecycle
+/// with the plugin attempt disabled — the report records the escape
+/// honestly, never silently.
+///
+/// # Errors
+///
+/// Returns the driver's failure.
+pub fn run_no_plugin_at(root: &Path) -> Result<String, DriverError> {
+    let (report, plugin_note) = execute_at(root, true)?;
+    Ok(render(root, &report, &plugin_note))
+}
+
+/// Run `smelt build --no-plugin` over the working directory.
+///
+/// # Errors
+///
+/// Returns the driver's failure.
+pub fn run_no_plugin() -> Result<String, DriverError> {
+    let root = std::env::current_dir().map_err(|error| {
+        DriverError::Io(format!("the working directory is unreadable: {error}"))
+    })?;
+    run_no_plugin_at(&root)
 }
 
 /// Run `smelt build --json` over an explicit root: the same lifecycle,
 /// answered as the §2.1 contract's one schema'd JSON object instead of the
-/// text report.
+/// text report. (The JSON object is the schema'd unit report; the plugin
+/// decision is the text report's `plugin:` line.)
 ///
 /// # Errors
 ///
 /// Returns the driver's failure.
 pub fn run_json_at(root: &Path) -> Result<String, DriverError> {
-    let report = execute_at(root)?;
+    let (report, _plugin_note) = execute_at(root, false)?;
+    let mut object = crate::json::build_object(root, &report).to_string();
+    object.push('\n');
+    Ok(object)
+}
+
+/// Run `smelt build --json --no-plugin` over an explicit root: the escaped
+/// lifecycle, answered as the §2.1 JSON object.
+///
+/// # Errors
+///
+/// Returns the driver's failure.
+pub fn run_json_no_plugin_at(root: &Path) -> Result<String, DriverError> {
+    let (report, _plugin_note) = execute_at(root, true)?;
     let mut object = crate::json::build_object(root, &report).to_string();
     object.push('\n');
     Ok(object)
@@ -68,14 +142,56 @@ pub fn run_json() -> Result<String, DriverError> {
     run_json_at(&root)
 }
 
+/// Run `smelt build --json --no-plugin` over the working directory.
+///
+/// # Errors
+///
+/// Returns the driver's failure.
+pub fn run_json_no_plugin() -> Result<String, DriverError> {
+    let root = std::env::current_dir().map_err(|error| {
+        DriverError::Io(format!("the working directory is unreadable: {error}"))
+    })?;
+    run_json_no_plugin_at(&root)
+}
+
 /// The engine both answers share: the §1.4 lifecycle over the pool, plus
-/// the answer's §2.2.6 lease.
-fn execute_at(root: &Path) -> Result<BuildReport, DriverError> {
+/// the answer's §2.2.6 lease, plus the W37 plugin decision — the request's
+/// `plugin` field is the locator's answer, and the note records which of
+/// the three honest shapes the command took (attempted / disabled / stock
+/// fallback) so the report never guesses.
+///
+/// # Errors
+///
+/// Returns the driver's failure.
+fn execute_at(root: &Path, no_plugin: bool) -> Result<(BuildReport, String), DriverError> {
+    // W37's decision (see the module doc): the plugin is attempted by
+    // default through the same locator run/test drive; `--no-plugin`
+    // disables the attempt; a locator miss is the recorded stock fallback.
+    let (plugin, plugin_note) = if no_plugin {
+        (
+            None,
+            "plugin: disabled (--no-plugin) — every unit compiles stock".to_owned(),
+        )
+    } else {
+        match crate::run::plugin_dylib() {
+            Ok(dylib) => (
+                Some(dylib.clone()),
+                format!(
+                    "plugin: attempted ({}) — lib units ride the §2.4.1 attempt",
+                    dylib.display()
+                ),
+            ),
+            Err(reason) => (
+                None,
+                format!("plugin: not locatable — the stock fallback is recorded: {reason}"),
+            ),
+        }
+    };
     let request = BuildRequest {
         root: root.to_path_buf(),
         workers: worker_count(),
         driver: None,
-        plugin: None,
+        plugin,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
     };
@@ -85,7 +201,7 @@ fn execute_at(root: &Path) -> Result<BuildReport, DriverError> {
     // trusts the scan, so the protocol may not fail silently.
     let _lease = crate::gc::LeaseGuard::hold_answer(root)
         .map_err(|error| DriverError::Io(error.to_string()))?;
-    Ok(report)
+    Ok((report, plugin_note))
 }
 
 /// The pool size: the machine's parallelism (§2.3.1 spawns N workers; the
@@ -95,13 +211,14 @@ fn worker_count() -> usize {
 }
 
 /// The report the command prints.
-fn render(root: &std::path::Path, report: &BuildReport) -> String {
+fn render(root: &std::path::Path, report: &BuildReport, plugin_note: &str) -> String {
     let mut text = String::new();
     let _ = writeln!(text, "smelt build {}", root.display());
     let _ = writeln!(text, "units:  {}", report.units.len());
     for unit in &report.units {
         let _ = writeln!(text, "{}", unit_line(unit));
     }
+    let _ = writeln!(text, "{plugin_note}");
     let _ = writeln!(
         text,
         "generation {} committed{}",
@@ -118,10 +235,17 @@ fn render(root: &std::path::Path, report: &BuildReport) -> String {
 /// One unit's report line — the format the `build` command and the `run`
 /// command's build section share, so the two answers read the same.
 pub(crate) fn unit_line(unit: &UnitOutcome) -> String {
+    let kind = match unit.kind {
+        smelt_cas::TargetKind::Bin => "bin",
+        smelt_cas::TargetKind::Lib => "lib",
+        smelt_cas::TargetKind::Test => "test",
+        smelt_cas::TargetKind::Bench => "bench",
+    };
     format!(
-        "  {} {} ({}): {} [{}] {}",
+        "  {} {} ({} {}): {} [{}] {}",
         unit.package,
         unit.name,
+        kind,
         profile_name(unit.profile),
         unit.rlib.display(),
         if unit.rebuilt { "rebuilt" } else { "reused" },
