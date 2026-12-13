@@ -403,7 +403,7 @@ fn harness_selections(
     let plugin = crate::run::plugin_dylib()?;
     let arena = root.join("target/smelt/arena.cas");
     let fallbacks = root.join("target/smelt/fallbacks.cas");
-    let out = out_dir(root);
+    let out = harness_dir(root)?;
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
     for crate_name in crates {
         let mut args = harness_args(root, crate_name, &out);
@@ -476,7 +476,7 @@ fn fallback_binaries(
     root: &Path,
     crates: &[String],
 ) -> Result<BTreeMap<String, PathBuf>, TestError> {
-    let out = out_dir(root);
+    let out = harness_dir(root)?;
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
     let mut binaries = BTreeMap::new();
     for crate_name in crates {
@@ -597,7 +597,7 @@ fn execute(
                 continue;
             }
             let request = AttemptRequest {
-                binary: out_dir(root).join(&test.crate_name),
+                binary: harness_dir(root)?.join(&test.crate_name),
                 test: test.test_name.clone(),
                 timeout: options.attempt_timeout,
             };
@@ -727,10 +727,21 @@ fn workspace_members(root: &Path) -> Result<Vec<String>, TestError> {
 }
 
 /// The coordinator's out dir for the dev profile — the same derivation
-/// the pool applies, so the harness binaries bind the rlibs the workers
+/// the pool applies, so the harness sessions bind the rlibs the workers
 /// produced.
 fn out_dir(root: &Path) -> PathBuf {
     root.join("target/smelt/out")
+}
+
+/// The harness binaries' own directory (W37): `rustc --test` names the
+/// harness binary after the crate, and a bin unit's real executable lives
+/// at `out/<crate-name>` — one directory cannot hold both. The harness
+/// sessions write into `out-smelt-test/`, so the build's artifact of
+/// record and the fork-server's harness binary never overwrite each other.
+fn harness_dir(root: &Path) -> Result<PathBuf, TestError> {
+    let dir = root.join("target/smelt/out-smelt-test");
+    std::fs::create_dir_all(&dir).map_err(|error| io_failure("the harness dir failed", &error))?;
+    Ok(dir)
 }
 
 /// The rlib path a dependency unit's stock session emitted.
