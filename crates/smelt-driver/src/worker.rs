@@ -28,11 +28,12 @@
 //! (the ICE hook aborts) reach the coordinator as a closed pipe — same
 //! recovery.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use rustc_driver_impl::catch_fatal_errors;
-use smelt_cas::{FileStore, Store};
+use smelt_cas::{FileStore, Key, Store};
 
 /// The `QoS` class the pool's spawn env pins this worker to (§2.3.6): the
 /// E-class slots run codegen, link, and IO, and their processes announce
@@ -240,6 +241,56 @@ pub fn run_worker(input: &mut impl BufRead, output: &mut impl Write, env: &Worke
     }
 }
 
+/// Open the shared CAS arena and materialize the job's source table into
+/// the session's VFS. The coordinator grows the shared mapping while
+/// sessions run — every metadata commit appends a segment and flips the
+/// two-slot head — and a fixed-length mapping whose head already points
+/// past it reads torn: the head's bytes are page-cache coherent, so two
+/// flips after the map leave both slots naming segments beyond the
+/// window, at open or at the table's first gets. One bounded retry remaps
+/// the grown file and re-runs the table; a store that stays torn past the
+/// retries is reported honestly — recovery returns committed values or
+/// absence, never wrong bytes (§3.6 invariant 5).
+///
+/// # Errors
+///
+/// Returns a diagnostic when the store stays torn past the retries, the
+/// arena fails to open otherwise, or the session VFS fails to materialize.
+fn materialize_session_vfs(
+    arena: &std::path::Path,
+    table: &BTreeMap<PathBuf, Key>,
+) -> Result<RamVfs, String> {
+    const RETRIES: usize = 4;
+    let mut torn = 0;
+    loop {
+        let store = match smelt_cas::MappedStore::open(arena) {
+            Ok(store) => store,
+            Err(smelt_cas::Error::Torn) if torn < RETRIES => {
+                torn += 1;
+                std::thread::sleep(std::time::Duration::from_millis(
+                    20 * u64::try_from(torn).unwrap_or(1),
+                ));
+                continue;
+            }
+            Err(error) => {
+                return Err(format!("the shared CAS arena failed to open: {error}"));
+            }
+        };
+        match materialize(&store, table) {
+            Ok(vfs) => return Ok(vfs),
+            Err(smelt_cas::Error::Torn) if torn < RETRIES => {
+                torn += 1;
+                std::thread::sleep(std::time::Duration::from_millis(
+                    20 * u64::try_from(torn).unwrap_or(1),
+                ));
+            }
+            Err(error) => {
+                return Err(format!("the session VFS failed to materialize: {error}"));
+            }
+        }
+    }
+}
+
 /// One compile session: materialize the VFS, drive `compiler_entrypoint`
 /// once, collect the declared outputs. When the job carries a plugin path
 /// (§2.4.1), the session loads the backend under `-Zcodegen-backend`; a
@@ -263,14 +314,11 @@ pub fn run_worker(input: &mut impl BufRead, output: &mut impl Write, env: &Worke
 /// what makes the engine's warm path warm while the §2.4.5 probe thrashes
 /// only its own corner.
 fn run_session(env: &WorkerEnv, job: &Job) -> Result<Outcome, String> {
-    let vfs = {
-        let store = smelt_cas::MappedStore::open(&env.arena)
-            .map_err(|error| format!("the shared CAS arena failed to open: {error}"))?;
-        materialize(&store, &job.sources)
-            .map_err(|error| format!("the session VFS failed to materialize: {error}"))?
-        // The store drops here: the mapping's write side belongs to the
-        // coordinator alone, and the session holds only its own RAM arena.
-    };
+    // The session's RAM arena: materialized out of the shared mapping, the
+    // only CAS edge this compile reads. The store drops after
+    // materialization — the mapping's write side belongs to the
+    // coordinator alone, and the session holds only its own RAM arena.
+    let vfs = materialize_session_vfs(&env.arena, &job.sources)?;
 
     // §2.3.5 (W09): the session's incremental store — the coordinator's
     // per-root RAM directory, subdivided per config kind so the stock
@@ -354,7 +402,12 @@ fn crate_name(args: &[String]) -> Option<&str> {
 
 /// Whether the plugin recorded a fallback reason for `crate_name` in the
 /// coordinator-named records store (§2.4.5, INV-01: an unrecorded fallback
-/// is refused, never served). A missing store reads as *not recorded*.
+/// is refused, never served). A missing store reads as *not recorded*. The
+/// store grows while the pool runs — a sibling session's commit appends a
+/// segment and flips the two-slot head — so a fixed-length mapping whose
+/// head already points past it reads torn exactly like the session arena
+/// ([`materialize_session_vfs`]); one bounded retry remaps the grown file
+/// before the check reports *not recorded*.
 fn fallback_recorded(env: &WorkerEnv, crate_name: &str) -> bool {
     let Some(path) = &env.fallbacks else {
         return false;
@@ -362,12 +415,19 @@ fn fallback_recorded(env: &WorkerEnv, crate_name: &str) -> bool {
     if !path.exists() {
         return false;
     }
-    let Ok(store) = FileStore::open(path) else {
-        return false;
-    };
-    store
-        .get(&smelt_cas::plugin_fallback_key(crate_name))
-        .is_ok_and(|hit| hit.is_some())
+    let key = smelt_cas::plugin_fallback_key(crate_name);
+    for attempt in 0..=2 {
+        match FileStore::open(path).and_then(|store| store.get(&key)) {
+            Ok(hit) => return hit.is_some(),
+            Err(smelt_cas::Error::Torn) if attempt < 2 => {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    20 * u64::try_from(attempt + 1).unwrap_or(1),
+                ));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// The module's contract self-check: a session environment missing the
