@@ -83,18 +83,26 @@ impl CommitLock {
         let mut lock_path = store.as_os_str().to_os_string();
         lock_path.push(".lock");
         let lock_path = PathBuf::from(lock_path);
-        // SAFETY: `open(2)` with O_CREAT|O_RDWR; the descriptor is stored
-        // and closed in `Drop`. No invariants are involved.
-        let fd = unsafe {
-            libc::open(
-                lock_path.as_os_str().as_encoded_bytes().as_ptr().cast(),
-                libc::O_CREAT | libc::O_RDWR,
-                0o600,
-            )
-        };
+        // `open(2)` takes a NUL-terminated C string: the path crosses the
+        // FFI as a `CString`, never as a bare byte slice — an unterminated
+        // buffer's open reads past the path and fails intermittently
+        // (W37's plugin-default builds exercise this lock on every lib
+        // unit, which is how the latent shape surfaced).
+        let c_path =
+            std::ffi::CString::new(lock_path.as_os_str().as_encoded_bytes()).map_err(|_| {
+                format!(
+                    "{}: the commit lock path carries a NUL",
+                    lock_path.display()
+                )
+            })?;
+        // SAFETY: `open(2)` with O_CREAT|O_RDWR on a NUL-terminated path;
+        // the descriptor is stored and closed in `Drop`. No invariants are
+        // involved.
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o600) };
         if fd < 0 {
+            let errno = std::io::Error::last_os_error();
             return Err(format!(
-                "{}: the commit lock failed to open",
+                "{}: the commit lock failed to open: {errno}",
                 lock_path.display()
             ));
         }
