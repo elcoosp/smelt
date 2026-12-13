@@ -665,14 +665,16 @@ fn lockfile_of(root: &Path) -> Result<Lockfile, DriverError> {
 /// HOME-relative default cargo writes). A cache cargo never populated
 /// yields an empty list — the resolution then refuses with the remedy, it
 /// never reaches the network (the §4.3 local-only posture: the driver
-/// vendors and fetches nothing).
+/// vendors and fetches nothing). `pub`: the W36 normal-dependency closure
+/// (pool.rs source resolution) and the xtask corpus ruling drive the same
+/// walk.
 ///
 /// # Errors
 ///
 /// Returns [`DriverError::Io`] when a directory walk fails, and
 /// [`DriverError::Ingest`] when neither `CARGO_HOME` nor `HOME` names a
 /// cache root.
-fn registry_cache_sources(dep_name: &str) -> Result<Vec<CacheSource>, DriverError> {
+pub fn registry_cache_sources(dep_name: &str) -> Result<Vec<CacheSource>, DriverError> {
     let cargo_home = match std::env::var_os("CARGO_HOME") {
         Some(home) => PathBuf::from(home),
         None => match std::env::var_os("HOME") {
