@@ -27,25 +27,36 @@ use std::path::Path;
 use std::process::Command;
 
 use xtask::bounds::{
-    CORPUS_REPS, CORPUS_WARMUPS, WarmEditOpts, corpus_external_closure, ensure_driver,
+    CORPUS_REPS, CORPUS_WARMUPS, WarmEditOpts, corpus_closure_ruling, ensure_driver,
     probe_warm_edit,
 };
 use xtask::corpus::{CorpusSpec, Package, generate, rg_source, write};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // The §4.3 CORPUS-RG pin and its honest ruling: ripgrep's workspace
-    // carries a registry closure the driver does not vendor, so the
-    // materialized corpus records `not-run` until the vendoring row lands.
+    // The §4.3 CORPUS-RG pin and its W36 ruling: the closure resolution is
+    // real — every registry row the lock pins resolves against the local
+    // cargo registry cache, `resolved` with the named boundaries, or the
+    // precise refusing package/version. The demo shows the refusal shape
+    // on a probe pin the cache cannot answer.
     let source = rg_source();
     println!(
         "CORPUS-RG: {} @ {} (fetched via {})",
         source.url, source.pin, source.fetch_ref
     );
-    let rg_lock = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
+    let probe_dir = std::env::temp_dir().join(format!("smelt-demo-closure-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&probe_dir);
+    std::fs::create_dir_all(&probe_dir)?;
+    std::fs::write(
+        probe_dir.join("Cargo.lock"),
+        "\n[[package]]\nname = \"smelt-closure-probe\"\nversion = \"9.9.9\"\nsource = \
+         \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )?;
+    let ruled = corpus_closure_ruling(&probe_dir)?;
     println!(
-        "CORPUS-RG warm-edit ruling: {}",
-        corpus_external_closure(rg_lock).expect("a registry closure is ruled not runnable")
+        "closure ruling (probe pin 9.9.9): {} — {}",
+        ruled.verdict, ruled.reason
     );
+    let _ = std::fs::remove_dir_all(&probe_dir);
 
     // The warm-edit corpus: the plan's shape, sized for a demo (the
     // command's default is the same probe at the plan's scale).
