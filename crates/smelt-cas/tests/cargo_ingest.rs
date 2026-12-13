@@ -25,7 +25,7 @@
 //! §2.3.6 two-phase scheduler, whose adjacency the ingestion now supplies.
 
 use smelt_cas::{
-    Graph, Lockfile, Manifest, MemoryStore, Profile, Store, Tag, TargetKind, drive_sched,
+    Edition, Graph, Lockfile, Manifest, MemoryStore, Profile, Store, Tag, TargetKind, drive_sched,
 };
 
 /// The resolved graph: a workspace package and one registry dependency.
@@ -245,4 +245,110 @@ fn graph_encodes_and_stores_deterministically() {
     assert_eq!(keys_of(&graph), keys_of(&reopened));
     assert_eq!(graph.sched_adjacency(), reopened.sched_adjacency());
     assert_eq!(graph.workspace_units(), reopened.workspace_units());
+}
+
+/// §5 W35: the per-manifest edition folds into the unit identity. A
+/// manifest that declares an edition carries it onto every unit; a
+/// manifest that omits `edition` builds under cargo's 2015 default; an
+/// unknown spelling refuses; and two workspaces identical but for the
+/// edition produce different unit keys — a manifest that moves editions
+/// lands in a new generation instead of serving a record compiled under
+/// the old one.
+#[test]
+fn the_manifest_edition_folds_into_the_unit_identity() {
+    let manifest = |text: &str| Manifest::parse(text.as_bytes()).expect("the manifest parses");
+    let declared =
+        manifest("[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    assert_eq!(declared.edition, Edition::E2024);
+    let omitted = manifest("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    assert_eq!(
+        omitted.edition,
+        Edition::E2015,
+        "cargo's default is 2015 when the field is absent"
+    );
+    assert!(
+        Manifest::parse(b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"1999\"\n")
+            .is_err()
+    );
+
+    let units_of = |text: &str| {
+        let manifest = manifest(text);
+        let lock =
+            Lockfile::parse("[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n".as_bytes())
+                .expect("the lock parses");
+        Graph::ingest(&lock, &[manifest]).expect("the graph ingests")
+    };
+    let e2021 = units_of("[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    let e2024 = units_of("[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    let key = |graph: &Graph, kind: TargetKind| {
+        graph
+            .units()
+            .iter()
+            .find(|unit| unit.kind == kind && unit.profile == Profile::Dev)
+            .expect("the unit exists")
+            .key
+    };
+    assert_ne!(
+        key(&e2021, TargetKind::Lib),
+        key(&e2024, TargetKind::Lib),
+        "the edition is part of the unit key"
+    );
+    let same = units_of("[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    assert_eq!(
+        key(&e2021, TargetKind::Lib),
+        key(&same, TargetKind::Lib),
+        "same bytes, same key"
+    );
+}
+
+/// §5 W35: the `[lib] path` override rides the target spec, and cargo's
+/// naming rules hold — a lib is named after its package even when the
+/// path override moves the root; a `[[bin]]` takes the path stem.
+#[test]
+fn the_lib_path_override_rides_the_target_spec() {
+    let manifest = Manifest::parse(
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"lib/main.rs\"\n\n\
+         [[bin]]\npath = \"src/tool.rs\"\n",
+    )
+    .expect("the manifest parses");
+    let lib = manifest
+        .targets
+        .iter()
+        .find(|spec| spec.kind == TargetKind::Lib)
+        .expect("the lib target parses");
+    assert_eq!(lib.name, "demo", "cargo names the lib after the package");
+    assert_eq!(lib.path.as_deref(), Some("lib/main.rs"));
+    let bin = manifest
+        .targets
+        .iter()
+        .find(|spec| spec.kind == TargetKind::Bin)
+        .expect("the bin target parses");
+    assert_eq!(bin.name, "tool", "cargo names a path bin after the stem");
+    assert_eq!(bin.path.as_deref(), Some("src/tool.rs"));
+}
+
+/// §5 W36: a manifest's proc-macro flag rides the lib spec, so the
+/// boundary classification (the corpus closure ruling, the driver's
+/// proc-macro pass) reads it from the parsed bytes.
+#[test]
+fn the_proc_macro_flag_rides_the_lib_spec() {
+    let plain = Manifest::parse(b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n")
+        .expect("the manifest parses");
+    let lib = plain
+        .targets
+        .iter()
+        .find(|spec| spec.kind == TargetKind::Lib)
+        .expect("the implicit lib parses");
+    assert!(!lib.proc_macro, "a plain lib is not a proc-macro");
+    let macro_crate = Manifest::parse(
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[lib]\nproc-macro = true\n",
+    )
+    .expect("the manifest parses");
+    assert!(
+        macro_crate
+            .targets
+            .iter()
+            .any(|spec| spec.kind == TargetKind::Lib && spec.proc_macro),
+        "the proc-macro flag parses"
+    );
 }
