@@ -30,6 +30,13 @@
 //! git racy-clean rule, W29's "history-lost full-sweep rule"): every idle
 //! poll re-derives the save set from the filesystem and resumes.
 //!
+//! W37 splits the COLD path on the workspace's shape: a workspace whose
+//! build scheduled bin units executes the real binaries — one spawned
+//! child process per bin, its stdout and exit status observed and reported
+//! ([`execute_bins_cold`]) — while an image workspace keeps the §1.4
+//! lifecycle above in full. The named boundary holds: bin hot-patch is not
+//! faked; the dev-image body-GOT executor remains the lib hot-patch path.
+//!
 //! The module also carries the loop's sans-IO decision core
 //! ([`audit_reload`]): the §1.4 cycle's step order, audited over the real
 //! cycle's own record, with the planted control for the plan's DST
@@ -302,6 +309,18 @@ impl RunSession {
     /// start.
     pub fn start_at(root: &Path) -> Result<Self, RunError> {
         let report = drive_build(root)?;
+        Self::start_at_with_report(root, report)
+    }
+
+    /// The cold path over an ALREADY-driven build report: `run_at` builds
+    /// once and routes — a bin workspace executes the real binaries, an
+    /// image workspace enters here (W37's split, no double build).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunError`] naming the step that failed: the records
+    /// store, the image link, or the watcher's start.
+    pub fn start_at_with_report(root: &Path, report: BuildReport) -> Result<Self, RunError> {
         let store = open_records(root)?;
         let mut image = dev_image_for(host_isa())?;
         let mut handles = Vec::new();
@@ -607,13 +626,134 @@ pub fn run() -> Result<String, RunError> {
 }
 
 /// Run `smelt run` over an explicit root (the tests' entry, and the
-/// example's). Same lifecycle, same report.
+/// example's). Same lifecycle, same report. W37 splits the cold path on
+/// the workspace's shape: a workspace whose build scheduled bin units
+/// executes the REAL binaries — one spawned child process per bin, its
+/// stdout and exit status observed and reported — while an image workspace
+/// (the forge emit's ingots) keeps the §1.4 image lifecycle below. The
+/// named boundary holds: bin hot-patch is not faked — the dev-image
+/// body-GOT executor remains the lib hot-patch path, and a bin workspace's
+/// save/edit loop is a later order's business.
 ///
 /// # Errors
 ///
 /// Returns the failing lifecycle step's [`RunError`].
 pub fn run_at(root: &Path) -> Result<String, RunError> {
-    RunSession::start_at(root).map(|session| session.render())
+    let report = drive_build(root)?;
+    let bins: Vec<&UnitOutcome> = report
+        .units
+        .iter()
+        .filter(|unit| unit.kind == smelt_cas::TargetKind::Bin)
+        .collect();
+    if !bins.is_empty() {
+        let executions = execute_bins_cold(root, &bins)?;
+        return Ok(render_bin_cold(root, &report, &executions));
+    }
+    RunSession::start_at_with_report(root, report).map(|session| session.render())
+}
+
+/// One bin unit's cold execution facts (W37): the artifact the build
+/// linked, the child's own stdout, and the exit status the child exited
+/// with — observed, never simulated. `exit_code` is the numeric status
+/// (`Some` when the child exited normally), `success` whether it exited
+/// successfully; a signal kill carries neither.
+#[derive(Clone, Debug)]
+pub struct BinExecution {
+    /// The package the bin unit belongs to.
+    pub package: String,
+    /// The bin's crate name (dashes normalize, exactly as the unit's).
+    pub name: String,
+    /// The executable the build emitted (the artifact of record).
+    pub artifact: PathBuf,
+    /// The child's stdout, decoded for the report.
+    pub stdout: String,
+    /// The numeric exit code, when the child exited normally.
+    pub exit_code: Option<i32>,
+    /// Whether the child exited successfully.
+    pub success: bool,
+}
+
+/// Execute every bin unit's real binary cold: spawn the executable as a
+/// child process of this command (no shell, no re-execution of the build —
+/// the §1.4 cold path's "exec"), capture its stdout, and carry the exit
+/// status. A spawn failure is the lifecycle's error; a child that exits
+/// nonzero is OBSERVED, not an error — the report carries the status.
+///
+/// # Errors
+///
+/// Returns [`RunError::Io`] when a binary fails to start.
+fn execute_bins_cold(root: &Path, bins: &[&UnitOutcome]) -> Result<Vec<BinExecution>, RunError> {
+    let mut executions = Vec::new();
+    for bin in bins {
+        let output = std::process::Command::new(&bin.rlib)
+            .current_dir(root)
+            .output()
+            .map_err(|error| {
+                RunError::Io(format!(
+                    "the binary {} failed to start as a child process: {error}",
+                    bin.rlib.display()
+                ))
+            })?;
+        executions.push(BinExecution {
+            package: bin.package.clone(),
+            name: bin.name.clone(),
+            artifact: bin.rlib.clone(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            exit_code: output.status.code(),
+            success: output.status.success(),
+        });
+    }
+    Ok(executions)
+}
+
+/// The bin workspace's report: the build section (the same unit lines the
+/// `build` command prints), then one cold-execution block per spawned
+/// child — the child's stdout and its observed exit status.
+fn render_bin_cold(root: &Path, report: &BuildReport, executions: &[BinExecution]) -> String {
+    let mut text = String::new();
+    let _ = writeln!(text, "smelt run {}", root.display());
+    let _ = writeln!(text, "units:  {}", report.units.len());
+    for unit in &report.units {
+        let _ = writeln!(text, "{}", crate::build::unit_line(unit));
+    }
+    let _ = writeln!(
+        text,
+        "cold run — the real binaries (one spawned child per bin unit):"
+    );
+    for execution in executions {
+        let status = execution.exit_code.map_or_else(
+            || {
+                if execution.success {
+                    "exit status: success".to_owned()
+                } else {
+                    "exit status: killed by signal".to_owned()
+                }
+            },
+            |code| format!("exit status: {code}"),
+        );
+        let _ = writeln!(
+            text,
+            "  {}::{} ({}) {} | stdout:",
+            execution.package,
+            execution.name,
+            execution.artifact.display(),
+            status
+        );
+        for line in execution.stdout.lines() {
+            let _ = writeln!(text, "    {line}");
+        }
+    }
+    let _ = writeln!(
+        text,
+        "generation {} committed{}",
+        report.generation,
+        if report.already_built {
+            " (already built: the stored reads still explain the inputs)"
+        } else {
+            ""
+        }
+    );
+    text
 }
 
 /// The build lifecycle the run command drives: the §1.4 steps the `build`
