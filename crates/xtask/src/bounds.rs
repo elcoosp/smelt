@@ -849,7 +849,7 @@ fn push_launch_json(text: &mut String, launch: &LaunchSection) {
             escape(&corpus.commit),
             escape(&corpus.tree_key),
             escape(corpus.warm_edit),
-            escape(corpus.reason),
+            escape(&corpus.reason),
         );
     }
     let _ = writeln!(text, "  ]");
@@ -963,8 +963,10 @@ pub struct CorpusReading {
 }
 
 /// One §4.3 corpus the run recorded: a materialized corpus's identity and
-/// the honest warm-edit ruling for it. A corpus whose workspace carries a
-/// registry closure records `not-run` with the reason — never a fake row.
+/// the W36 closure ruling for it. A resolution the cache cannot answer
+/// records `not-run` with the precise refusing package/version — never a
+/// fake row; a resolved closure records `resolved` with its named
+/// boundaries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CorpusStatus {
     /// The plan's corpus name (`CORPUS-RG`).
@@ -974,10 +976,13 @@ pub struct CorpusStatus {
     pub commit: String,
     /// The tree key the materialization recorded (hex), or empty.
     pub tree_key: String,
-    /// The warm-edit row's stable verdict token (`measured` | `not-run`).
+    /// The row's stable verdict token: `measured` when the warm-edit probe
+    /// ran, `resolved` when the W36 closure ruling resolved (the
+    /// boundaries that still refuse a build are named in `reason`),
+    /// `not-run` otherwise.
     pub warm_edit: &'static str,
     /// The reason the row stands as it does.
-    pub reason: &'static str,
+    pub reason: String,
 }
 
 /// The corpus-tier readings one run carries, into
@@ -1068,16 +1073,153 @@ pub struct WarmEditOpts {
     pub corpus: String,
 }
 
-/// Whether a corpus's lockfile carries a registry closure the driver
-/// cannot build (§3.1's honesty boundary: the driver vendors nothing).
-/// `Some(reason)` rules the corpus-tier row not-run; a generated corpus's
-/// path-only lock is `None` — runnable.
-#[must_use]
-pub fn corpus_external_closure(lock: &str) -> Option<&'static str> {
-    let registry = lock
-        .lines()
-        .any(|line| line.trim_start().starts_with("source = \"registry"));
-    registry.then_some("the workspace carries a registry closure the driver does not vendor")
+/// The ruling one materialized corpus's registry closure records (§5 W36).
+///
+/// Before W36 the ruling was a blanket `not-run`: any `source = "registry"`
+/// line ruled the corpus-tier rows unmeasurable because the driver could
+/// not resolve external sources at all. Since W36 the normal-dependency
+/// path resolves the lock's pinned registry rows against the local cargo
+/// registry cache ([`smelt_driver::build_script::decide_registry_source`]),
+/// so the ruling is a REAL resolution attempt: every registry row the lock
+/// pins is resolved, and the corpus records `resolved` — with the known
+/// W37+ boundaries named (proc-macro crates, bin targets, feature
+/// resolution) — or the precise refusing package/version, never a guess
+/// and never a blanket claim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosureRuling {
+    /// The stable verdict token: `resolved` when every registry row's
+    /// exact version resolved from the local cache (the boundaries still
+    /// standing are named in `reason`); `not-run` when the resolution
+    /// refused or the corpus carries no registry closure at all.
+    pub verdict: &'static str,
+    /// The ruling's reason: the closure's shape, the named boundaries, or
+    /// the precise package and version the cache cannot answer.
+    pub reason: String,
+}
+
+/// Attempt the real closure resolution over a materialized corpus's
+/// lockfile: every `source = "registry…"` row against the local cargo
+/// registry cache, recursively honest (a cache miss refuses naming the
+/// package and version; a neighboring version is never served). Resolved
+/// rows classify their boundaries from the cache trees' own manifests:
+/// `[lib] proc-macro = true` crates and `[[bin]]` targets are the W37+
+/// slices that still refuse a normal-dep build.
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when the lockfile cannot be read or a
+/// resolved tree's manifest cannot be parsed, with the path named.
+pub fn corpus_closure_ruling(materialized: &Path) -> Result<ClosureRuling, BoundsError> {
+    let lock_path = materialized.join("Cargo.lock");
+    let lock_text = fs::read_to_string(&lock_path)
+        .map_err(|error| BoundsError::Io(format!("{}: {error}", lock_path.display())))?;
+    let lock = smelt_cas::Lockfile::parse(lock_text.as_bytes())
+        .map_err(|error| BoundsError::Io(format!("the corpus lockfile: {error}")))?;
+    let rows: Vec<&smelt_cas::LockPackage> = lock
+        .packages
+        .iter()
+        .filter(|row| {
+            row.source
+                .as_deref()
+                .is_some_and(|source| source.starts_with("registry"))
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok(ClosureRuling {
+            verdict: "not-run",
+            reason: "the workspace carries no registry closure; probe it with --warm-edit"
+                .to_owned(),
+        });
+    }
+
+    // The corpus's own boundary facts: the root manifest's bin targets and
+    // proc-macro libs are the workspace members a normal-dep build cannot
+    // compile yet, named beside the closure's own.
+    let mut proc_macros: Vec<String> = Vec::new();
+    let mut bins: Vec<String> = Vec::new();
+    let root_manifest = materialized.join("Cargo.toml");
+    if root_manifest.is_file() {
+        let bytes = fs::read(&root_manifest)
+            .map_err(|error| BoundsError::Io(format!("{}: {error}", root_manifest.display())))?;
+        let manifest = smelt_cas::Manifest::parse(&bytes)
+            .map_err(|error| BoundsError::Io(format!("{}: {error}", root_manifest.display())))?;
+        classify_boundaries(&manifest, &mut proc_macros, &mut bins);
+    }
+
+    let mut resolved = 0_usize;
+    for row in &rows {
+        let sources = smelt_driver::build_script::registry_cache_sources(&row.name)
+            .map_err(|error| BoundsError::Io(error.to_string()))?;
+        let pinned = smelt_driver::build_script::decide_registry_source(
+            &row.name,
+            Some(&row.version),
+            &lock.packages,
+            &sources,
+        );
+        let tree = match pinned {
+            Ok(tree) => tree,
+            Err(error) => {
+                return Ok(ClosureRuling {
+                    verdict: "not-run",
+                    reason: format!(
+                        "the closure refuses at {} {}: {error}",
+                        row.name, row.version
+                    ),
+                });
+            }
+        };
+        let manifest_path = tree.dir.join("Cargo.toml");
+        let bytes = fs::read(&manifest_path)
+            .map_err(|error| BoundsError::Io(format!("{}: {error}", manifest_path.display())))?;
+        let manifest = smelt_cas::Manifest::parse(&bytes)
+            .map_err(|error| BoundsError::Io(format!("{}: {error}", manifest_path.display())))?;
+        classify_boundaries(&manifest, &mut proc_macros, &mut bins);
+        resolved += 1;
+    }
+
+    proc_macros.sort();
+    proc_macros.dedup();
+    bins.sort();
+    bins.dedup();
+    let reason = if proc_macros.is_empty() && bins.is_empty() {
+        format!(
+            "all {resolved} registry packages in the closure resolve from the local \
+             cargo registry cache; the warm-edit probe may run against the corpus \
+             (feature resolution is the unmodeled remainder — W37+)"
+        )
+    } else {
+        format!(
+            "all {resolved} registry packages resolve from the local cargo registry \
+             cache; the boundaries that still refuse a build are named: proc-macro \
+             crates [{}]; bin targets [{}]; feature resolution unmodeled (W37+)",
+            proc_macros.join(", "),
+            bins.join(", ")
+        )
+    };
+    Ok(ClosureRuling {
+        verdict: "resolved",
+        reason,
+    })
+}
+
+/// Fold one manifest's boundary facts into the ruling's sets: a lib target
+/// carrying `proc-macro = true`, and every `[[bin]]` target.
+fn classify_boundaries(
+    manifest: &smelt_cas::Manifest,
+    proc_macros: &mut Vec<String>,
+    bins: &mut Vec<String>,
+) {
+    for spec in &manifest.targets {
+        match spec.kind {
+            smelt_cas::TargetKind::Lib => {
+                if spec.proc_macro {
+                    proc_macros.push(manifest.package.clone());
+                }
+            }
+            smelt_cas::TargetKind::Bin => bins.push(spec.name.clone()),
+            smelt_cas::TargetKind::Test | smelt_cas::TargetKind::Bench => {}
+        }
+    }
 }
 
 /// Build the workspace's `smelt-driver` binary through the real cargo
@@ -1361,10 +1503,11 @@ pub fn assert_rebuilt_exactly(report: &BuildReport, expected: &str) -> Result<us
 }
 
 /// The corpus status a materialized CORPUS-RG records into the report:
-/// the receipt's pin commit and tree key, plus the honest warm-edit
-/// ruling — `not-run` with the registry-closure reason when the tree's
-/// workspace carries external dependencies the driver does not vendor
-/// (§3.1's boundary), which ripgrep's real workspace does.
+/// the receipt's pin commit and tree key, plus the W36 closure ruling —
+/// the REAL resolution attempt over the tree's registry rows (`resolved`
+/// with the named W37+ boundaries, or the precise refusing package and
+/// version; a tree without registry rows keeps the probe-with-warm-edit
+/// prompt, and a tree without a lockfile records that).
 ///
 /// # Errors
 ///
@@ -1381,20 +1524,20 @@ pub fn rg_status(materialized: &Path) -> Result<CorpusStatus, BoundsError> {
         .unwrap_or_default()
         .to_owned();
     let lock_path = materialized.join("Cargo.lock");
-    let reason = if lock_path.is_file() {
-        let lock = fs::read_to_string(&lock_path)
-            .map_err(|error| BoundsError::Io(format!("{}: {error}", lock_path.display())))?;
-        corpus_external_closure(&lock)
-            .unwrap_or("the workspace carries no registry closure; probe it with --warm-edit")
+    let ruling = if lock_path.is_file() {
+        corpus_closure_ruling(materialized)?
     } else {
-        "the materialized tree carries no lockfile"
+        ClosureRuling {
+            verdict: "not-run",
+            reason: "the materialized tree carries no lockfile".to_owned(),
+        }
     };
     Ok(CorpusStatus {
         name: RG_CORPUS_NAME.to_owned(),
         commit,
         tree_key,
-        warm_edit: "not-run",
-        reason,
+        warm_edit: ruling.verdict,
+        reason: ruling.reason,
     })
 }
 
