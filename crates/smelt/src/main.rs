@@ -78,30 +78,7 @@ fn dispatch(argv: &[OsString]) -> i32 {
                 1
             }
         },
-        Command::Build {
-            release: false,
-            json: false,
-        } => {
-            let report = build::run();
-            let corruption = report.as_ref().is_err_and(DriverError::is_corruption);
-            exit_for(report, corruption)
-        }
-        Command::Build {
-            release: false,
-            json: true,
-        } => {
-            let report = build::run_json();
-            let corruption = report.as_ref().is_err_and(DriverError::is_corruption);
-            exit_for(report, corruption)
-        }
-        Command::Build {
-            release: true,
-            json: false,
-        } => exit_for(release::run(), false),
-        Command::Build {
-            release: true,
-            json: true,
-        } => exit_for(release::run_json(), false),
+        command @ Command::Build { .. } => dispatch_build(command),
         Command::Why {
             package,
             json: false,
@@ -135,6 +112,31 @@ fn dispatch(argv: &[OsString]) -> i32 {
             exit_for(report, corruption)
         }
     }
+}
+
+/// The `build` dispatch: the dev lifecycle in its four flag shapes (the
+/// plugin default and the W37 `--no-plugin` escape, text and JSON) and the
+/// release lifecycle (whose §2.5.6 export requires the plugin's ingot
+/// emit — the parser refuses the `--release --no-plugin` combination).
+fn dispatch_build(command: &Command) -> i32 {
+    let Command::Build {
+        release,
+        json,
+        no_plugin,
+    } = command
+    else {
+        return 1;
+    };
+    let report = match (release, json, no_plugin) {
+        (false, false, false) => build::run(),
+        (false, false, true) => build::run_no_plugin(),
+        (false, true, false) => build::run_json(),
+        (false, true, true) => build::run_json_no_plugin(),
+        (true, false, _) => return exit_for(release::run(), false),
+        (true, true, _) => return exit_for(release::run_json(), false),
+    };
+    let corruption = report.as_ref().is_err_and(DriverError::is_corruption);
+    exit_for(report, corruption)
 }
 
 /// The §2.1 exit contract every report-printing command answers under:
@@ -179,7 +181,7 @@ fn help() -> String {
     );
     let _ = writeln!(
         text,
-        "  build        build the crate graph through the driver pool (real, M2 slice 1)"
+        "  build        build the crate graph through the driver pool (real, M2 slice 1; W37: bin targets compile through the stock path, the plugin is attempted by default, --no-plugin escapes)"
     );
     let _ = writeln!(
         text,
@@ -191,7 +193,7 @@ fn help() -> String {
     );
     let _ = writeln!(
         text,
-        "  run          the §1.4 run lifecycle: build, link the image, execute; hot-reload per save (real, M3 — §5 W20)"
+        "  run          the §1.4 run lifecycle: build, execute — a bin workspace spawns the real binary cold (observed stdout + exit status); an image workspace links the ingots and hot-reloads per save (real, M3 — §5 W20; W37 adds the bin cold path)"
     );
     let _ = writeln!(
         text,
