@@ -1,8 +1,8 @@
 # SMELT-CORE status handoff
 
 Machine-readable reconciliation handoff so the next session does not re-audit
-W00–W36. Base commit: `e94d68e922727a19691005c61c9f84c65da7dc49`
-(2026-12-13; advanced from `56d4b8c` by the W35/W36 delivery's front-matter
+W00–W38. Base commit: `3baaf722871ae1d2950cc83a2cc82417ee0530a2`
+(2026-12-13; advanced from `e94d68e` by the W37/W38 delivery's front-matter
 ratchet). The §5 per-order markers in `docs/ARCHITECTURE.md` carry the
 2026-12-13 Phase P8 authored snapshot (W35–W39, acceptance lines verbatim
 from the authoring); this table is the live truth. "stale-plan-done" =
@@ -39,7 +39,10 @@ NOT-STARTED/IN-PROGRESS (the drift the §5 front-matter ratchet closes).
 | **W36** | **DONE (this PR)** | this PR | 2026-12-13 | registry closure for normal dependencies (§5 Phase P8); external lib units scheduled + resolved via decide_registry_source (recursive, version-pinned, honest cache-miss refusal); m8_registry_closure green (3, neighbor-version planted control); the closure ruling records `resolved`/precise refusal (xtask bounds) |
 | **R1 (rider)** | **DONE (this PR)** | this PR | 2026-12-13 | W14 overlap witness re-pinned structural: harness `workers: 4`, the Waiting arm's FE gate no longer waits on dependency codegen (the §2.3.6 edge rule at the queuing level), the joint `(Fe, Ok)` harvest defers to the CG when `cg_open` does not hold, and the plugin's records-store commits take a cross-process `flock` (two concurrent front-ends no longer clobber each other's fallback records); the assert fires on this 2-core host |
 | **R2 (rider)** | **DONE (this PR)** | this PR | 2026-12-13 | README intro rewritten to the five-crate pinned-nightly reality; the two `### Phase P7` headers merged into one (frozen-snapshot wording kept); this table's base sha advanced to `e94d68e` |
-| **W37–W39** | AUTHORED (queued) | §5 Phase P8 | 2026-12-13 | bin targets + plugin default; small-host pool shape; warm-edit scale-up — NEXT sessions execute, do not STOP for lack of eligible work |
+| **W37** | **DONE (this PR)** | this PR | 2026-12-13 | bin targets through the stock path (autobin/`[[bin]] path`/`src/bin` discovery, own-lib edges, CG-only stock bins, cross-checkout-exe byte identity); `smelt run` executes the real binary cold (spawned child, observed stdout + exit status); `smelt build` loads the plugin by default (the maintainer decision, `--no-plugin` escape, recorded stock fallback); m8_bin_targets green (7) |
+| **W38** | **DONE (this PR)** | this PR | 2026-12-13 | the no-plugin CORPUS-50 measurement surfaced a pre-existing mid-flight-probe bug (length-only stability → torn metadata commits → rustc `StableCrateId` collisions at width ≥2); the probe now compares content keys; the all-P pool shaping landed on the measured rows (see `m8_small_host_shape`); W14 witness stays pinned at workers: 4 |
+| **R1 (rider)** | **DONE (this PR)** | this PR | 2026-12-13 | the plugin's `CommitLock` lock path crossed the FFI without a NUL terminator (latent open-failure UB the plugin-default build exercises on every lib unit); it rides a `CString` now, with the errno named |
+| **W39** | AUTHORED (queued) | §5 Phase P8 | 2026-12-13 | warm-edit measurement scale-up — NEXT session executes, do not STOP for lack of eligible work |
 
 ## Prior session's contribution (base `06b274c`, 2026-12-11)
 
