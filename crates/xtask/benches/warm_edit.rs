@@ -32,7 +32,7 @@ use std::process::Command;
 
 use smelt_cas::{Measurement, Metric, planted_over_budget};
 use xtask::bounds::{
-    WarmEditOpts, corpus_external_closure, ensure_driver, measurement_rows, probe_warm_edit,
+    WarmEditOpts, corpus_closure_ruling, ensure_driver, measurement_rows, probe_warm_edit,
 };
 use xtask::corpus::{CorpusSpec, Package, generate, write};
 
@@ -41,6 +41,44 @@ use xtask::corpus::{CorpusSpec, Package, generate, write};
 const CRATES: usize = 6;
 const LOC: usize = 200;
 const FANIN: usize = 3;
+
+/// The W36 closure-ruling demo: a probe pin the cache cannot answer
+/// refuses naming the package and version; a generated corpus's path-only
+/// lock keeps the probe prompt.
+fn closure_ruling_demo() -> Result<(), Box<dyn std::error::Error>> {
+    let probe_dir =
+        std::env::temp_dir().join(format!("smelt-xtask-bench-closure-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&probe_dir);
+    std::fs::create_dir_all(&probe_dir)?;
+    std::fs::write(
+        probe_dir.join("Cargo.lock"),
+        "\n[[package]]\nname = \"smelt-closure-probe\"\nversion = \"9.9.9\"\nsource = \
+         \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )?;
+    let ruled = corpus_closure_ruling(&probe_dir)?;
+    assert_eq!(
+        ruled.verdict, "not-run",
+        "a pin the cache lacks refuses: {}",
+        ruled.reason
+    );
+    assert!(
+        ruled.reason.contains("smelt-closure-probe") && ruled.reason.contains("9.9.9"),
+        "the refusal names the package and version: {}",
+        ruled.reason
+    );
+    std::fs::write(
+        probe_dir.join("Cargo.lock"),
+        "\n[[package]]\nname = \"c000\"\nversion = \"0.1.0\"\n",
+    )?;
+    let ruled = corpus_closure_ruling(&probe_dir)?;
+    assert!(
+        ruled.reason.contains("no registry closure"),
+        "a generated corpus keeps the probe prompt: {}",
+        ruled.reason
+    );
+    let _ = std::fs::remove_dir_all(&probe_dir);
+    Ok(())
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The row derivation judges by the blaze rule: an at-budget reading is
@@ -84,12 +122,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .expect("the warm row lists");
     assert_eq!(warm.status, "over", "a past-limit reading is over");
 
-    // The not-runnable ruling: ripgrep's real lockfile shape carries a
-    // registry closure; a generated corpus's does not.
-    let rg_lock = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
-    assert!(corpus_external_closure(rg_lock).is_some());
-    let generated_lock = "[[package]]\nname = \"c000\"\n";
-    assert_eq!(corpus_external_closure(generated_lock), None);
+    // The W36 closure ruling is a real resolution attempt: a pin the cache
+    // cannot answer refuses naming the package and version; a generated
+    // corpus's path-only lock keeps the probe prompt.
+    closure_ruling_demo()?;
 
     // The real seam: generate, cold-build, then a warm-edit cycle through
     // the real driver. The W09 fold transient (the metadata container
