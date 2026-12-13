@@ -35,8 +35,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use smelt_cas::{
-    Class, Error, FileStore, Graph, Key, Lockfile, Manifest, MappedStore, Profile, ReadList, Store,
-    Tag, TargetKind, Unit, explain,
+    Class, Edition, Error, FileStore, Graph, Key, Lockfile, Manifest, MappedStore, Profile,
+    ReadList, Store, Tag, TargetKind, Unit, explain,
 };
 
 use crate::build_script::{self, BuildScriptOutcome};
@@ -684,8 +684,8 @@ pub struct BuildRequest {
 /// [`DriverError::Worker`] when a compile fails, and [`DriverError::Io`]
 /// for storage failures.
 pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
-    let graph = ingest_fixture(&request.root)?;
-    let lib_units = schedule(&graph, request.profile);
+    let mut fixture = ingest_fixture(&request.root)?;
+    let lib_units = schedule(&fixture.graph, request.profile);
 
     let smelt_dir = request.root.join("target/smelt");
     fs::create_dir_all(&smelt_dir).map_err(|error| io_error("the build dir failed", &error))?;
@@ -701,22 +701,26 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     let records_path = smelt_dir.join("records.cas");
 
     // Ingest by content: every source is hashed into the shared arena, so
-    // the workers never read a source from disk (§1.4 step 2, §2.3.3).
+    // the workers never read a source from disk (§1.4 build step 2, §2.3.3).
+    // W35: the ingest covers each package's full source tree (mods, `#[path]`,
+    // `include_str!` resolve from the CAS); W36: a scheduled unit whose
+    // package is not checkout-local resolves through the lock's pinned
+    // registry rows against the local cargo registry cache.
     let mut arena = open_arena(&arena_path)?;
-    let mut unit_sources = ingest_sources(&mut arena, &request.root, &graph, &lib_units)?;
+    let mut ingested = ingest_sources(&mut arena, &request.root, &mut fixture, &lib_units)?;
     // §3.2 W32: graph ingestion recognizes a package's `build.rs` — discover
     // the build scripts the workspace carries and ingest each script into the
     // shared arena alongside the lib sources, so the worker that compiles a
     // script to a host binary serves it from the CAS, never the disk.
     let build_script_plans =
-        build_script::discover(&request.root, graph.units(), &lib_units, &mut arena)?;
+        build_script::discover(&request.root, fixture.graph.units(), &lib_units, &mut arena)?;
     // §3.1 W34: graph ingestion recognizes a `[lib] proc-macro = true` crate
     // — discover the proc-macro crates the workspace carries and ingest each
     // crate's source into the shared arena alongside the lib sources, so the
     // worker that compiles a crate to a host proc-macro dylib serves it from
     // the CAS, never the disk.
     let proc_macro_plans =
-        proc_macro::discover(&request.root, graph.units(), &lib_units, &mut arena)?;
+        proc_macro::discover(&request.root, fixture.graph.units(), &lib_units, &mut arena)?;
     // §3.1 W34: the proc-macro crates the workspace carries are built as host
     // dylibs by the pre-pass below, not as rlibs by the main build pass. Exclude
     // their packages from the slice the scheduler compiles, so no phantom rlib
@@ -729,7 +733,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     let build_lib_units: Vec<usize> = lib_units
         .iter()
         .copied()
-        .filter(|index| !proc_macro_packages.contains(&graph.units()[*index].package))
+        .filter(|index| !proc_macro_packages.contains(&fixture.graph.units()[*index].package))
         .collect();
     arena.commit()?;
     arena.flush()?;
@@ -757,8 +761,8 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         &mut BuildScriptCtx {
             records: &mut records,
             arena: &mut arena,
-            unit_sources: &mut unit_sources,
-            graph: &graph,
+            unit_sources: &mut ingested.files,
+            graph: &fixture.graph,
             root: &request.root,
             arena_path: &arena_path,
             records_path: &records_path,
@@ -793,16 +797,17 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
             incremental: &incremental,
             worker_count: request.workers,
             root: &request.root,
-            graph: &graph,
+            graph: &fixture.graph,
             build_lib_units: &build_lib_units,
         },
     )?;
 
     let pass = BuildPass {
         request,
-        graph: &graph,
+        graph: &fixture.graph,
         lib_units: &build_lib_units,
-        unit_sources: &unit_sources,
+        unit_sources: &ingested.files,
+        unit_primary: &ingested.primary,
         unit_env: &unit_env,
         unit_externs: &proc_macro_pass.unit_externs,
         unit_macro_reads: &proc_macro_pass.unit_macro_reads,
@@ -1036,6 +1041,10 @@ pub(crate) struct BuildPass<'a> {
     pub graph: &'a Graph,
     pub lib_units: &'a [usize],
     pub unit_sources: &'a BTreeMap<usize, Vec<(PathBuf, Key)>>,
+    /// The primary source's canonical name per scheduled unit (W35): the
+    /// argv's input path — the manifest's lib root (the `[lib] path`
+    /// override, cargo's `src/lib.rs` default), spelled checkout-free.
+    pub unit_primary: &'a BTreeMap<usize, PathBuf>,
     /// The §3.2 per-unit env (W32): a reader crate whose `build.rs` wrote
     /// `$OUT_DIR/gen.rs` compiles with `OUT_DIR` set to the canonical VFS
     /// path the generated file is served from. Empty for units without a
@@ -1096,29 +1105,349 @@ fn drive_units(
     crate::sched::drive_two_phase(pass, arena_path, records, arena)
 }
 
-/// Hash every lib unit's source into the shared arena and return the
-/// per-unit (name, key) tables (§1.4 build step 2). The table's names are
-/// the canonical VFS spellings ([`unit_source_name`]), not the checkout's
-/// absolute paths — the compile's path surface is checkout-free.
+/// The per-unit ingested sources (§1.4 build step 2): the file table every
+/// session's VFS serves plus the primary source the argv names. W35 made
+/// both multi-file: a unit's table covers its whole source tree, so `mod`
+/// resolution, `#[path]`, and `include_str!` resolve from the CAS.
+pub(crate) struct IngestedSources {
+    /// Every ingested file per scheduled unit, canonical name → key.
+    pub files: BTreeMap<usize, Vec<(PathBuf, Key)>>,
+    /// The primary source's canonical name per scheduled unit — the argv's
+    /// input path ([`rustc_args`] names it, never a checkout path).
+    pub primary: BTreeMap<usize, PathBuf>,
+}
+
+/// Hash every scheduled lib unit's source tree into the shared arena and
+/// return the per-unit tables (§1.4 build step 2). The tables' names are
+/// the canonical VFS spellings, not the checkout's absolute paths — the
+/// compile's path surface is checkout-free, which is what makes a compiled
+/// record's bytes a function of content alone.
+///
+/// W35: a unit's tree is the whole source directory the manifest points
+/// at (the lib root's parent, plus the cargo-default `src/` when the
+/// override sits elsewhere), not one file — `mod foo;`, `#[path]`, and
+/// `include_str!` resolve against the ingested table. W36: a unit whose
+/// package is not checkout-local resolves its tree through the registry
+/// half ([`build_script::decide_registry_source`]) against the local cargo
+/// registry cache, recursively (its own registry deps are scheduled units
+/// the lock's edges reach), refusing honestly when the cache lacks the
+/// exact pinned version. A scheduled unit's source is either in the
+/// checkout or a lock-pinned registry tree — anything else refuses, never
+/// guesses.
+///
+/// # Errors
+///
+/// Returns [`DriverError::Io`] for unreadable source trees,
+/// [`DriverError::Ingest`] for a resolution the lock and the cache cannot
+/// answer (naming the package and version), and propagates the arena's
+/// insert failures.
 pub(crate) fn ingest_sources(
     arena: &mut MappedStore,
     root: &Path,
-    graph: &Graph,
+    fixture: &mut Fixture,
     lib_units: &[usize],
-) -> Result<BTreeMap<usize, Vec<(PathBuf, Key)>>, DriverError> {
-    let mut unit_sources: BTreeMap<usize, Vec<(PathBuf, Key)>> = BTreeMap::new();
+) -> Result<IngestedSources, DriverError> {
+    let mut files: BTreeMap<usize, Vec<(PathBuf, Key)>> = BTreeMap::new();
+    let mut primary: BTreeMap<usize, PathBuf> = BTreeMap::new();
     for &index in lib_units {
-        let unit = &graph.units()[index];
-        let source_path = unit_source_path(root, &unit.package);
-        let bytes = fs::read(&source_path)
-            .map_err(|error| io_error(&format!("reading {}", source_path.display()), &error))?;
-        let key = Key::of(&bytes);
-        if !arena.contains(&key)? {
-            arena.insert(key, Tag::Blob.pack(false), &bytes)?;
-        }
-        unit_sources.insert(index, vec![(unit_source_name(&unit.package), key)]);
+        let source = resolve_source_root(root, index, fixture)?;
+        let tree = ingest_tree(arena, &source)?;
+        files.insert(index, tree);
+        primary.insert(index, source.prefix.join(&source.lib_path));
+        // W36: a registry-resolved unit carries its resolved manifest's
+        // facts — the true edition (the graph ingested the cargo 2015
+        // default, no workspace byte names it) and the crate name cargo
+        // compiles under (a package name's dashes normalize to
+        // underscores: `find-msvc-tools` compiles as `find_msvc_tools`).
+        // The read-list's `Flags` group covers the resolved edition (see
+        // `assemble_current`) and the `Link` group the resolved name, so
+        // a record compiled under one shape never serves a build of the
+        // other.
+        let units = fixture.graph.units_mut();
+        units[index].edition = source.edition;
+        units[index].name = source.crate_name;
     }
-    Ok(unit_sources)
+
+    // One crate name links per build: two scheduled units compiling under
+    // the same `--crate-name` would collide in the out dir and in the `-L
+    // dependency` search — refused, never compiled half-guessed. The
+    // check runs on the RESOLVED names, so two versions of one package
+    // (or two dash-normalizing names) collide here.
+    let mut seen_names: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    for &index in lib_units {
+        let unit = &fixture.graph.units()[index];
+        if let Some((prior_package, prior_version)) =
+            seen_names.insert(unit.name.as_str(), (&unit.package, &unit.version))
+        {
+            return Err(DriverError::Ingest(format!(
+                "the scheduled closure compiles two units under the crate name {} — \
+                 {} {} and {} {} collide in the output dir; one crate name links per \
+                 build",
+                unit.name, prior_package, prior_version, unit.package, unit.version
+            )));
+        }
+    }
+    Ok(IngestedSources { files, primary })
+}
+
+/// Where one scheduled unit's source tree lives and what it is called in
+/// the canonical VFS surface.
+struct SourceRoot {
+    /// The disk directory the tree walks from (the package's checkout dir
+    /// or the registry cache's extracted tree).
+    dir: PathBuf,
+    /// The canonical name prefix every file files under (`<package>` for a
+    /// checkout-local tree, `<package>-<version>` for a registry tree —
+    /// the pin is part of the name, so two checkouts of one workspace
+    /// serve identical path surfaces).
+    prefix: PathBuf,
+    /// The lib root's path relative to `dir` (the manifest's `[lib] path`
+    /// override, cargo's `src/lib.rs` default).
+    lib_path: String,
+    /// The crate name the unit compiles under: unchanged for a
+    /// checkout-local unit (the graph's own), the resolved manifest's lib
+    /// name for a registry unit (dash-normalized where cargo normalizes).
+    crate_name: String,
+    /// The edition the resolved manifest declares, when a manifest was
+    /// read at resolution time (W36's registry units; the graph already
+    /// carries the workspace manifests' editions).
+    edition: Edition,
+}
+
+/// Resolve where one scheduled unit's source tree lives: checkout-local
+/// packages from the checkout (the manifest's lib declaration when it
+/// carries one), external packages through the lock's pinned registry row
+/// against the local cargo registry cache (W36), anything else refused.
+fn resolve_source_root(
+    root: &Path,
+    index: usize,
+    fixture: &Fixture,
+) -> Result<SourceRoot, DriverError> {
+    let unit = &fixture.graph.units()[index];
+    let package_dir = root.join(&unit.package);
+    if package_dir.is_dir() {
+        // Checkout-local (the member and vendored path-dep layout): the
+        // lib root comes from the member manifest when the graph carries
+        // one, from the package's own manifest when a vendored path dep
+        // declares it, and from the cargo default for a bare source dir.
+        // The crate name and edition are the graph's own.
+        let lib_path = if let Some(manifest) = fixture.manifest_of.get(&unit.package) {
+            lib_path_of(manifest, &unit.package)?
+        } else {
+            let manifest_path = package_dir.join("Cargo.toml");
+            if manifest_path.is_file() {
+                let bytes = fs::read(&manifest_path).map_err(|error| {
+                    io_error(&format!("reading {}", manifest_path.display()), &error)
+                })?;
+                let manifest = Manifest::parse(&bytes)
+                    .map_err(|error| DriverError::Ingest(error.to_string()))?;
+                lib_path_of(&manifest, &unit.package)?
+            } else {
+                "src/lib.rs".to_owned()
+            }
+        };
+        return Ok(SourceRoot {
+            dir: package_dir,
+            prefix: PathBuf::from(&unit.package),
+            lib_path,
+            crate_name: unit.name.clone(),
+            edition: unit.edition,
+        });
+    }
+    let row = fixture
+        .lock
+        .packages
+        .iter()
+        .find(|row| row.name == unit.package && row.version == unit.version)
+        .ok_or_else(|| {
+            DriverError::Ingest(format!(
+                "the scheduled unit {} {} has no lockfile row — the graph is not the \
+                 lock's resolved graph",
+                unit.package, unit.version
+            ))
+        })?;
+    if !row
+        .source
+        .as_deref()
+        .is_some_and(|source| source.starts_with("registry"))
+    {
+        return Err(DriverError::Ingest(format!(
+            "the scheduled unit {} {} resolves to a {} source the checkout does not \
+             carry — a patched, git-, or path-resolved dep must be vendored into the \
+             checkout (the registry half resolves the lock's registry rows)",
+            unit.package,
+            unit.version,
+            row.source.as_deref().unwrap_or("path")
+        )));
+    }
+    let cache = build_script::registry_cache_sources(&unit.package)?;
+    let pinned = build_script::decide_registry_source(
+        &unit.package,
+        Some(&unit.version),
+        &fixture.lock.packages,
+        &cache,
+    )?;
+    // The cache tree must declare the package the lock pins — a
+    // mis-extracted or renamed tree never compiles under a guessed name.
+    let manifest_path = pinned.dir.join("Cargo.toml");
+    let bytes = fs::read(&manifest_path)
+        .map_err(|error| io_error(&format!("reading {}", manifest_path.display()), &error))?;
+    let manifest =
+        Manifest::parse(&bytes).map_err(|error| DriverError::Ingest(error.to_string()))?;
+    if manifest.package != unit.package || manifest.version != unit.version {
+        return Err(DriverError::Ingest(format!(
+            "the registry cache tree {} declares {} {} but the lock pins {} {} — \
+             refusing rather than compiling a tree the lock never named",
+            pinned.dir.display(),
+            manifest.package,
+            manifest.version,
+            unit.package,
+            unit.version
+        )));
+    }
+    // One crate name per unit — by cargo's rule the crate name is the lib
+    // target's name, and a package name's dashes normalize to underscores
+    // (`find-msvc-tools` compiles as `find_msvc_tools`). A true rename (a
+    // lib name unrelated to the resolved package) refuses: the slice
+    // compiles name-keyed units only, never a guessed binding.
+    let lib_name = lib_name_of(&manifest, &unit.package)?;
+    if lib_name != unit.name && lib_name != unit.name.replace('-', "_") {
+        return Err(DriverError::Ingest(format!(
+            "the registry manifest {} names its lib {} but the lock resolves package {} \
+             under {} — the slice compiles name-keyed units only",
+            manifest_path.display(),
+            lib_name,
+            unit.package,
+            unit.name
+        )));
+    }
+    let lib_path = lib_path_of(&manifest, &unit.package)?;
+    Ok(SourceRoot {
+        dir: pinned.dir.clone(),
+        prefix: PathBuf::from(format!("{}-{}", unit.package, unit.version)),
+        lib_path,
+        crate_name: lib_name,
+        edition: manifest.edition,
+    })
+}
+
+/// A manifest's lib root path: the declared `[lib] path` override, cargo's
+/// `src/lib.rs` default otherwise. The override must stay inside the
+/// package (no `..` escapes) — a module surface that leaves the tree is a
+/// read the ingest never keyed.
+fn lib_path_of(manifest: &Manifest, package: &str) -> Result<String, DriverError> {
+    let spec = manifest
+        .targets
+        .iter()
+        .find(|spec| spec.kind == smelt_cas::TargetKind::Lib)
+        .ok_or_else(|| {
+            DriverError::Ingest(format!(
+                "manifest {package} declares no lib target — the slice schedules lib units"
+            ))
+        })?;
+    let Some(path) = &spec.path else {
+        return Ok("src/lib.rs".to_owned());
+    };
+    let relative = Path::new(path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(DriverError::Ingest(format!(
+            "manifest {package}: [lib] path {path:?} leaves the package tree — the \
+             override must be a relative path inside the package"
+        )));
+    }
+    Ok(path.clone())
+}
+
+/// A manifest's lib target name (the crate name the unit compiles under).
+fn lib_name_of(manifest: &Manifest, package: &str) -> Result<String, DriverError> {
+    let spec = manifest
+        .targets
+        .iter()
+        .find(|spec| spec.kind == smelt_cas::TargetKind::Lib)
+        .ok_or_else(|| {
+            DriverError::Ingest(format!(
+                "manifest {package} declares no lib target — the slice schedules lib units"
+            ))
+        })?;
+    Ok(spec.name.clone())
+}
+
+/// Ingest one source tree into the arena: every regular file under the lib
+/// root's directory (plus the cargo-default `src/` when the override sits
+/// elsewhere), under canonical checkout-relative names. rustc resolves
+/// `mod foo;`, `#[path]`, and `include_str!` against the ingested table —
+/// a read outside the tree is a compile error the VFS reports honestly,
+/// never a disk read.
+fn ingest_tree(
+    arena: &mut MappedStore,
+    source: &SourceRoot,
+) -> Result<Vec<(PathBuf, Key)>, DriverError> {
+    let lib_dir = Path::new(&source.lib_path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let mut dirs = vec![lib_dir.clone()];
+    if lib_dir != Path::new("src") {
+        dirs.push(PathBuf::from("src"));
+    }
+    let mut files = Vec::new();
+    for dir in dirs {
+        let walk_root = source.dir.join(&dir);
+        if !walk_root.is_dir() {
+            continue;
+        }
+        for relative in walk_source_dir(&walk_root, Path::new(""))? {
+            let disk_path = walk_root.join(&relative);
+            let bytes = fs::read(&disk_path)
+                .map_err(|error| io_error(&format!("reading {}", disk_path.display()), &error))?;
+            let key = Key::of(&bytes);
+            if !arena.contains(&key)? {
+                arena.insert(key, Tag::Blob.pack(false), &bytes)?;
+            }
+            files.push((source.prefix.join(&dir).join(&relative), key));
+        }
+    }
+    Ok(files)
+}
+
+/// Every regular file under `dir`, as paths relative to it composed with
+/// `prefix`, in sorted order — a deterministic walk so the ingested
+/// table's shape never depends on the filesystem's enumeration order.
+fn walk_source_dir(dir: &Path, prefix: &Path) -> Result<Vec<PathBuf>, DriverError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|error| io_error(&format!("walking {}", dir.display()), &error))?;
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| io_error(&format!("walking {}", dir.display()), &error))?;
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .map(PathBuf::from)
+            .ok_or_else(|| DriverError::Io(format!("{} has no file name", path.display())))?;
+        let relative = prefix.join(&name);
+        let file_type = entry
+            .file_type()
+            .map_err(|error| io_error(&format!("walking {}", path.display()), &error))?;
+        if file_type.is_dir() {
+            subdirs.push((path, relative));
+        } else if file_type.is_file() {
+            files.push(relative);
+        }
+    }
+    subdirs.sort();
+    for (path, relative) in subdirs {
+        for inner in walk_source_dir(&path, &relative)? {
+            files.push(inner);
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// The outcome and record a reusable unit carries into the new generation:
@@ -1268,23 +1597,41 @@ pub struct WhySummary {
     pub units: Vec<UnitWhy>,
 }
 
+/// The workspace a build ingests: the content-parsed unit graph plus the
+/// lock and member manifests the source resolution reads (§1.4 step 2).
+/// The graph is the scheduling truth; the lock's registry rows and the
+/// manifests' lib declarations are the W35/W36 source-resolution facts.
+pub(crate) struct Fixture {
+    pub graph: Graph,
+    pub lock: Lockfile,
+    pub manifest_of: BTreeMap<String, Manifest>,
+}
+
 /// Read the fixture's lockfile and member manifests, ingest the unit graph
 /// by content — never running cargo (§2.1).
-pub(crate) fn ingest_fixture(root: &Path) -> Result<Graph, DriverError> {
+pub(crate) fn ingest_fixture(root: &Path) -> Result<Fixture, DriverError> {
     let lock_bytes = fs::read(root.join("Cargo.lock"))
         .map_err(|error| io_error("Cargo.lock is missing", &error))?;
     let lock =
         Lockfile::parse(&lock_bytes).map_err(|error| DriverError::Ingest(error.to_string()))?;
     let members = workspace_members(root)?;
     let mut manifests = Vec::new();
+    let mut manifest_of = BTreeMap::new();
     for member in &members {
         let bytes = fs::read(root.join(member).join("Cargo.toml"))
             .map_err(|error| io_error(&format!("{member}/Cargo.toml is missing"), &error))?;
         let manifest =
             Manifest::parse(&bytes).map_err(|error| DriverError::Ingest(error.to_string()))?;
+        manifest_of.insert(manifest.package.clone(), manifest.clone());
         manifests.push(manifest);
     }
-    Graph::ingest(&lock, &manifests).map_err(|error| DriverError::Ingest(error.to_string()))
+    let graph =
+        Graph::ingest(&lock, &manifests).map_err(|error| DriverError::Ingest(error.to_string()))?;
+    Ok(Fixture {
+        graph,
+        lock,
+        manifest_of,
+    })
 }
 
 /// The workspace member list, read from the root manifest by content.
@@ -1309,10 +1656,13 @@ fn workspace_members(root: &Path) -> Result<Vec<String>, DriverError> {
         .collect())
 }
 
-/// The workspace lib units of `profile` in dependency order (a DFS
-/// post-order over the unit graph's edges; §1.4: the unit DAG is
-/// `package × profile × target`, and the ingest produces a lib unit per
-/// profile — the request's profile picks the slice).
+/// The lib units of `profile` in dependency order (a DFS post-order over
+/// the unit graph's edges; §1.4: the unit DAG is `package × profile ×
+/// target`, and the ingest produces a lib unit per profile — the request's
+/// profile picks the slice). W36: the DFS reaches through the lock's edges,
+/// so the closure's external lib units — the registry-resolved crates — are
+/// admitted alongside the workspace members; their source resolution is
+/// [`ingest_sources`]'s registry half.
 pub(crate) fn schedule(graph: &Graph, profile: Profile) -> Vec<usize> {
     let units = graph.units();
     let mut order = Vec::new();
@@ -1335,38 +1685,23 @@ fn visit(units: &[Unit], index: usize, done: &mut [bool], order: &mut Vec<usize>
     order.push(index);
 }
 
-/// A lib unit's default source root (slice 1: the cargo default layout):
-/// the absolute path the coordinator ingests the file from.
-pub(crate) fn unit_source_path(root: &Path, package: &str) -> PathBuf {
-    root.join(package).join("src/lib.rs")
-}
-
-/// The canonical source name the compile sees (§2.3.3): the package's
-/// default source root, spelled relative to the checkout root. The bytes
-/// come from the CAS arena through the VFS, so the name is the stable
-/// address inside the session's path→key table — identical in every
-/// checkout, which is what makes a compiled record's bytes a function of
-/// content alone (the W15 cross-checkout identity; INV-04's edit
-/// invariance across the checkout axis). The compiler's process directory
-/// stays the coordinator's, so a relative name never resolves against the
-/// checkout's own absolute path.
-pub(crate) fn unit_source_name(package: &str) -> PathBuf {
-    Path::new(package).join("src/lib.rs")
-}
-
 /// The rustc argv one unit compiles with (without `argv[0]`): the stock
 /// LLVM fallback path, one rlib and one standalone `.rmeta` per unit
 /// (§2.4.5; the W08 metadata ingest reads the second output into the arena).
-/// The source rides under its canonical name — the compile's inputs are
-/// the arena's records, never the checkout's disk paths.
+/// The edition is the unit's own (W35: the manifest's declaration, cargo's
+/// 2015 default folded into the unit key; a registry-resolved unit carries
+/// the edition its cache-tree manifest declares). The source rides under
+/// its canonical name — the compile's inputs are the arena's records, never
+/// the checkout's disk paths.
 pub(crate) fn rustc_args(
     unit: &Unit,
+    source: &Path,
     deps: &[(String, PathBuf)],
     out_dir: &Path,
     emit: &str,
 ) -> Vec<String> {
     let mut args = vec![
-        "--edition=2021".to_owned(),
+        format!("--edition={}", unit.edition.label()),
         "--crate-name".to_owned(),
         unit.name.clone(),
         "--crate-type".to_owned(),
@@ -1383,7 +1718,7 @@ pub(crate) fn rustc_args(
         format!("dependency={}", out_dir.display()),
         "-Cdebuginfo=0".to_owned(),
         "-Copt-level=0".to_owned(),
-        unit_source_name(&unit.package).display().to_string(),
+        source.display().to_string(),
     ];
     for (name, rlib) in deps {
         args.push("--extern".to_owned());
