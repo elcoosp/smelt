@@ -1,10 +1,15 @@
 # smelt
 
-The single storage primitive and stable seam set for SMELT-CORE, a
-speed-of-light Rust build & run engine. `docs/ARCHITECTURE.md` is the
-canonical blueprint (§1 lifecycle, §2 crate architecture, §3 invariants,
-§4 performance table and M0–M6 roadmap); this crate implements its durable,
-stable seams on stable Rust.
+The five-crate workspace behind SMELT-CORE, a speed-of-light Rust build &
+run engine: `smelt-cas` (the one storage primitive and the sans-IO decision
+cores), `smelt-driver` (the resident compile driver — it drives the pinned
+nightly's `rustc_private` libraries, so `rustc-dev` is a required toolchain
+component, date-pinned in `rust-toolchain.toml`), `smelt-codegen` (the
+`-Zcodegen-backend` plugin dylib), `smelt-image` (the runtime image), and
+`smelt` (the CLI + coordinator) — with `xtask` carrying the corpora, gates,
+and benches. `docs/ARCHITECTURE.md` is the canonical blueprint (§1
+lifecycle, §2 crate architecture, §3 invariants, §4 performance table and
+M0–M6 roadmap, §5 orders and gates).
 
 ## Seams
 
