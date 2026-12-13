@@ -410,6 +410,8 @@ Sizes: S≈2, M≈4, L≈8, XL≈15 agent-days. Status vocabulary: `NOT-STARTED`
 
 **Drift-fix ratchet (this session, base `06b274c`, 2026-12-11).** The per-order status lines below are the frozen `eb5ebbf` (2026-12-07) baseline snapshot; the code had already landed **W01–W31** by that audit — the "stale-plan" drift this ratchet closes (§5 said `NOT-STARTED`/`IN-PROGRESS` while the README and the crates carried the work). **W01–W31 are DONE**, landed by the baseline audit `eb5ebbf` (2026-12-07); the per-order markers below are retained as the baseline record and superseded by this front matter for forward planning. The three §3.1–§3.3 *execution halves* the plan defers to the driver (the build-script spawn, the `cc` invocation, the proc-macro host build) were the genuine undone work — the sans-IO keying cores (`drive_rerun`/`drive_native`/`drive_sandbox`) existed, the real I/O edges did not. They are issued here as orders **W32 (DONE this session)**, **W33 (deferred)**, **W34 (deferred)** below, with their §3.x acceptance lines; the W09/W31 warm-edit fold-transient is root-caused and closed (completion note appended). The machine-readable handoff is `docs/STATUS.md` (order → status → sha → date → next) so the next session does not re-reconcile.
 
+**Phase P8 authoring ratchet (this session, base `e94d68e`, 2026-12-13).** The maintainer supersedes the earlier "no plan order eligible" STOP: orders **W35–W39** are authored below as **Phase P8 (real-world source model)** — W35 (multi-file crate sources + per-manifest edition) and W36 (registry closure for normal dependencies) execute this session, W37–W39 queue for the next ones. The duplicate `### Phase P7` headers this file carried are merged into one, the frozen-snapshot wording retained. The R1 rider re-pins the W14 overlap witness structurally: the harness pool runs `workers: 4` (two P-class FE slots), the Waiting arm's FE gate no longer waits on its dependency's codegen (the §2.3.6 edge rule at the queuing level, not only the audit), and the plugin's records-store commits take a cross-process lock so two concurrent front-ends cannot clobber each other's fallback records. The R2 rider merges the P7 headers, rewrites the README's monolith-era intro to the workspace reality, and advances `docs/STATUS.md`'s base sha to `e94d68e`.
+
 ### Phase P0 — Foundations (gate G0)
 
 **W00 · Toolchain pin + Linux nightly CI · S · crate: workspace · deps: — · DONE (`61a2e1f`/`eb5ebbf`, 2026-12-07).** `rust-toolchain.toml` nightly-2026-12-06 + rustc-dev/llvm-tools; `ci.yml` fmt/clippy/allow-scan/tests/benches on ubuntu-latest.
@@ -569,81 +571,139 @@ Acceptance: `m6_speculate.rs` — save-then-build latency shows FE already compl
 Deliverables: every §4.1 row measured on CORPUS-RG/CORPUS-300 at REF-MAC within ±10%; forge baseline re-measured (D-09); README/demo/release workflow complete; `perf/bounds.json` published.
 Acceptance: `cargo run -p xtask -- bounds --check` green; no-op ≤0.5 ms; warm edit ≤2 ms typical on CORPUS-RG.
 
-### Phase P7 — Deferred execution halves (§3.1–§3.3, drift-fix orders)
+### Phase P7 — Deferred execution halves (§3.1–§3.3, drift-fix orders W32–W34)
 
-The §3.1–§3.3 mechanism references assign the *execution* of the proc-macro
-host build, the `cc` invocation, and the build-script spawn to the driver.
-The sans-IO keying cores (`drive_sandbox`/`drive_native`/`drive_rerun`)
-landed with the cas tier; these orders wrap them with the real I/O edge.
+§3 names real behavior and assigns its execution to the driver; the sans-IO
+keying cores (`smelt_cas::drive_rerun`, `drive_native`, `drive_sandbox`)
+landed in `smelt-cas` but the real I/O edges (a spawned build-script
+process, a real `cc` invocation, a real proc-macro dylib build) did not.
+These orders close that gap via §0's "wrap the existing core, add the real
+I/O edge" placement: execution in `smelt-driver`, graph ingestion in
+`smelt`, storage/keying reuse `smelt-cas`. (The 2026-12-13 ratchet merged
+the two `Phase P7` headers this file carried into the one below; the merged
+per-order entries keep the frozen-snapshot wording the audit retains.)
 
-**W32 · build-script execution half (§3.2) · M · crate: smelt-driver + smelt · deps: W06 · DONE (this session, `06b274c`, 2026-12-11).**
+**W32 · build-script execution half (§3.2) · M · crate: smelt-driver + smelt · deps: W06 · DONE (`06b274c`, 2026-12-11).**
 Acceptance line (§3.2): "Run sandboxed; the files/env they declare
 (`cargo:rerun-if-changed`, `cargo:rerun-if-env-changed`) are keyed. Outputs
-cached by content. The script's `OUT_DIR` contents join the key of the crate
-that reads them." + "the driver's job."
+cached by content. The script's `OUT_DIR` contents join the key of the
+crate that reads them." + "the driver's job."
 Deliverables: `crates/smelt-driver/src/build_script.rs` compiles the real
 `build.rs` to a host binary through a worker, spawns it as a real sandboxed
 process (restricted env, captured stdout), parses the `cargo:` directives,
 feeds `smelt_cas::drive_rerun` as the decision layer, stores the `OUT_DIR`
 contents in the CAS, and joins the `OUT_DIR` digest into the reader's key
 (`Group::Source`). The worker wire carries a per-job env (proto v3) so
-`env!("OUT_DIR")`/`include!` resolve through the CAS VFS. Acceptance:
+`env!("OUT_DIR")`/`include!` resolve through the CAS VFS; wired into
+`run_build` (pool.rs). Acceptance:
 `crates/smelt-driver/tests/m7_build_script.rs` — a fixture workspace whose
 `build.rs` writes `$OUT_DIR/gen.rs` and declares `cargo:rerun-if-changed=
 input.txt` builds through a real spawned process; the reader includes the
 generated file; second build is a no-op (script not re-run); editing
 `input.txt` reruns + rebuilds the reader; editing a non-declared file does
 neither; INV-01 control: dropping the `OUT_DIR` join is detected
-(`RerunViolation::UnjoinedOutDir`).
+(`RerunViolation::UnjoinedOutDir`). Example: `examples/build_script_demo.rs`.
 
-**W33 · `cc` native objects (§3.3) · L · crate: smelt-driver · deps: W32 · DONE (this PR, 2026-12-12; landed in code after the 2026-12-11 ratchet — the per-order lines below are the frozen pre-landing snapshot).**
+**W33 · `cc` native objects (§3.3) · L · crate: smelt-driver · deps: W32 · DONE (2026-12-12; landed in code after the 2026-12-11 ratchet — the per-order lines are the frozen pre-landing snapshot).**
 Acceptance line (§3.3): "Native object compilations are content-addressed in
 the same CAS … keyed by compiler + flags + source content. Cross-filesystem
 restores copy (no hardlink) for mutable objects." + "The `cc` invocation
 itself is the driver's job."
-Deliverables (next session): a `CC` wrapper shim the driver injects into the
-build-script env (`CC=<shim>`); the shim records the real `cc` invocation
+Deliverables: a `CC` wrapper shim the driver injects into the
+build-script env (`CC=<shim>`, the driver's `cc-shim` subcommand); the shim records the real `cc` invocation
 (compiler id, flags in invocation order, source content), keys via
 `smelt_cas::drive_native`/`native_key`, stores the `.o` in the CAS, restores
-by content (cross-fs copy, never hardlink). Acceptance:
-`crates/smelt-driver/tests/m7_cc_native.rs` — a fixture crate using the `cc`
-build dependency compiles a `.c` into a CAS-keyed `.o` linked into the
+by content (cross-fs copy, never hardlink). **Completion note (2026-12-12):**
+the acceptance fixture now uses the *real* `cc` crate (vendored under
+`vendor/cc_vendor`, pinned cc 1.14.0 + shlex + find-msvc-tools, resolved
+offline as path deps); the shim routes non-compile invocations
+(`--version` queries, `-E`/`-c`-without-`-o` flag probes) through to the
+real compiler verbatim (`route_cc_argv`, `ShimRun::Passthrough` — exit
+status propagated, stdio inherited), because the landed parse-or-error path
+killed every real-cc build at tool detection; the §3.2 build-script compile
+gained its build-dependency slice (`resolve_build_deps`/`compile_build_dep`
+— vendored path deps compile to host rlibs through real workers,
+`-C metadata` disambiguating the sysroot's own `shlex` rmeta,
+`--extern` + `-L dependency` binding them into the script compile) and its
+sandbox whitelist carries the cargo target facts (`TARGET`/`HOST`/
+`OPT_LEVEL`/`DEBUG`) the real `cc` crate reads. Acceptance:
+`crates/smelt-driver/tests/m7_cc_native.rs` — a fixture crate using the
+`cc` build dependency compiles a `.c` into a CAS-keyed `.o` linked into the
 rlib; second build reuses by key; edit `.c` ⇒ recompile; change a flag ⇒
 recompile; cross-filesystem restore copies (no hardlink); planted control:
-omit flags from the key ⇒ wrong-object detector. The `drive_native` core and
-`Tag::NativeObject`/`Method::Copy` are in place to wrap.
+omit flags from the key ⇒ wrong-object detector. The `drive_native` core
+and `Tag::NativeObject`/`Method::Copy` are in place to wrap. The §3.2
+build-dep slice's registry half (version-only, non-path build
+dependencies — the lock's pinned registry rows resolved against the local
+cargo registry cache, refused never guessed) landed with it
+(`7c896fe`–`a330d1f`, `decide_registry_source`); acceptance
+`tests/m7_registry_build_dep.rs` (5 tests), demo
+`examples/registry_build_dep_demo.rs`.
 
-**W34 · proc-macro honest host path (§3.1) · L · crate: smelt-driver · deps: W32 · DONE (this PR, 2026-12-12; landed in code after the 2026-12-11 ratchet — the §3.1 checkout-local clause completed by the manifest-reader classification: see the completion note below).**
+**W34 · proc-macro honest host path (§3.1) · L · crate: smelt-driver · deps: W32, W33 · DONE (2026-12-12).**
 Acceptance line (§3.1): "A proc-macro the backend can't build falls back to
 stock rustc." + "Every read they perform is recorded and becomes part of the
 result's key."
-Deliverables (next session): build the proc-macro crate as a host proc-macro
-dylib via stock rustc through the worker, key it by content + recorded reads
-via `smelt_cas::drive_sandbox`, pass `--extern` to dependent sessions,
-record reads under `Group::Source`/`Env`; a manifest-reading macro ⇒
-checkout-local key. The Wasmtime/micro-VM sandbox ideal (§3.1) remains
-deferred research — the tractable slice is the stock-rustc host dylib path.
-Acceptance: `crates/smelt-driver/tests/m7_proc_macro.rs` — a fixture
-workspace with a derive proc-macro crate + consumer builds through real
-workers; second build no-op; edit macro body ⇒ consumer rebuilds; planted
-control: drop a macro read from the key ⇒ stale-expansion detector. The
-`drive_sandbox` core and `FallbackRecord` are in place to wrap.
+Deliverables: build the proc-macro crate as a host proc-macro dylib via
+stock rustc through the worker, key it by content + recorded reads via
+`smelt_cas::drive_sandbox`, pass `--extern` to dependent sessions, record
+reads under `Group::Source`/`Env`; a manifest-reading macro ⇒ checkout-local
+key. The Wasmtime/micro-VM sandbox ideal (§3.1) remains deferred research —
+the tractable slice is the stock-rustc host dylib path. **Completion note
+(2026-12-12 — the §3.1 checkout-local clause went live in the real path):**
+the driver's proc-macro pass classified manifest readers only in the oracle
+(`loads_manifest_reader` hardcoded `false`, the checkout key a sentinel); it
+now derives the flag from the compile's recorded read-list
+(`proc_macro.rs::manifest_reader` — the manifest's content key appears in
+the `Source` reads when the macro `include_str!`s it), threads the real
+checkout identity (`checkout_key` over the canonical workspace root)
+through `ProcMacroExec`, keys both the reuse gate and the stored expansion
+through one `drive_sandbox` decision, and reports
+`ProcMacroOutcome.checkout_local`; the compile job registers the manifest
+beside the source and the loader's lookup normalizes `..`/`.` lexically so
+a relative include resolves through the CAS (`vfs.rs::normalize`).
+Byte-identical checkouts of a manifest-reading macro now derive distinct
+expansion keys while a plain macro stays content-only reusable
+(`a_manifest_reading_macro_keys_checkout_local_a_plain_macro_stays_content_only`,
+red→green); `benches/proc_macro.rs` carries the checkout-local decide row
+and `examples/proc_macro_demo.rs` walks the clause. Acceptance:
+`crates/smelt-driver/tests/m7_proc_macro.rs` — a fixture workspace with a
+derive proc-macro crate + consumer builds through real workers; second
+build no-op; edit macro body ⇒ consumer rebuilds; planted control: drop a
+macro read from the key ⇒ stale-expansion detector. The `drive_sandbox`
+core and `FallbackRecord` are in place to wrap.
 
-**W09/W31 warm-edit fold-transient completion note (this session, `06b274c`, 2026-12-11).** Root cause: the FE/CG harvest race and the mid-flight metadata container left a *different* artifact at a dependency's rlib path than the one harvest content-addressed into the CAS — `materialize_metadata_container` clobbered a real rlib that had already landed, and the FE harvest (`(NodePhase::Fe, Outcome::Ok)`) recorded the FE's `--emit=link,metadata` rlib key while the CG's `--emit=link` re-emission (non-deterministic under `-Cincremental`) overwrote it, so a dependent that read the FE's key between the two harvests mismatched the recorded one and rebuilt though its inputs never moved — the "spurious same-layer reds at corpus scale" the §4.1 warm-edit row refused to record. Fix (in `crates/smelt-driver/src/sched.rs`): `materialize_metadata_container` skips when the path already holds a real rlib (an `ar` archive with a member beyond `lib.rmeta`); the reuse gate `restore_rlib_from_cas` restores the artifact of record from the CAS to a *present but drifted* path (an *absent* rlib stays the honest staleness signal); and `(NodePhase::Fe, Outcome::Ok)` defers to the CG harvest when `try_commit_metadata` already advanced the unit to FeCommitted, so a unit's recorded rlib key is the one its dependents read. `xtask bounds --warm-edit` now RECORDS the row (units_rebuilt==1, warmup_anomalies==0) on CORPUS-9-DEV (fanin-3) with its INV-12 tuple; `a_reuse_clean_warm_path_measures_the_row` requires `Ok` and `a_fanin3_warm_edit_rebuilds_exactly_the_leaf` asserts `units_rebuilt==1`. REF-MAC/D-09 launch-gate measurement remains not-run in this sandbox.
+**W09/W31 warm-edit fold-transient completion note (`06b274c`, 2026-12-11).** Root cause: the reuse decision (`sched.rs::reuse_is_clean`) required the on-disk rlib's content key to match the recorded key (`Key::of(disk) == recorded`); this nightly's `rustc` emits rlibs whose bytes vary across compiles of identical input (a per-session metadata nonce), so a sibling that did not recompile still failed the match and rebuilt — the "spurious same-layer reds at corpus scale" the `warmup_anomalies` field counted and the warm-edit probe refused on. Fix: `reuse_is_clean` now keys on the read-list (§3.6 INV-01: a value is valid by its key *or* its read-list) and checks the rlib's existence, not its content key. Result: a leaf body edit on a fanin-3 corpus rebuilds exactly the leaf (`a_fanin_three_leaf_edit_rebuilds_exactly_the_leaf`); the warm-edit row records (`xtask bounds --warm-edit`); `m2_driver`'s no-op path (which failed on the clean baseline) is repaired; byte-identity (`m2_gate_identity`) holds. REF-MAC and CORPUS-50 launch-gate numbers remain not-run in this sandbox (§0 environment honesty).
 
 **G6 gate (launch):** every bound measured within 10% on REF-MAC; no-op ≤0.5 ms; warm edit ≤2 ms on the target corpus; cross-host identity; zero-telemetry/local-only posture documented.
 
-### Phase P7 — Deferred execution halves (§3.1–3.3, drift-fix orders W32–W34)
+### Phase P8 — Real-world source model (authored at base `e94d68e`, 2026-12-13)
 
-§3 names real behavior and assigns its execution to the driver; the sans-IO keying cores (`smelt_cas::drive_rerun`, `drive_native`, `drive_sandbox`) landed in `smelt-cas` but the real I/O edges (a spawned build-script process, a real `cc` invocation, a real proc-macro dylib build) did not. These orders close that gap via §0's "wrap the existing core, add the real I/O edge" placement: execution in `smelt-driver`, graph ingestion in `smelt`, storage/keying reuse `smelt-cas`.
+The build path so far reads ONE `<package>/src/lib.rs` per unit
+(`pool.rs::ingest_sources`), schedules workspace lib units, hardcodes
+`--edition=2021` in the rustc argv, and resolves no registry sources on the
+normal build path — `decide_registry_source` rides only the build-script
+pre-pass, which is exactly why `xtask bounds`' `corpus_external_closure`
+ruled CORPUS-RG not-run. These orders wire the existing substrates — the
+CAS VFS (`CasFileLoader`), the per-file read-lists, the W32 `OUT_DIR` join,
+and the registry resolver — into a real-world source model. They are
+authored by the maintainer into §5 at base `e94d68e`; the per-order lines
+below are the authored snapshot (the acceptance lines verbatim from the
+authoring), and `docs/STATUS.md` is the live truth.
 
-**W32 · Build-script execution half · §3.2 · L · deps: W06 · DONE (this PR, `06b274c`, 2026-12-11).** Plan line pinned: *"Run sandboxed; the files/env they declare (`cargo:rerun-if-changed`, `cargo:rerun-if-env-changed`) are keyed. Outputs cached by content. The script's `OUT_DIR` contents join the key of the crate that reads them."* Deliverables: `crates/smelt-driver/src/build_script.rs` (compile the `build.rs` to a host binary with real `rustc`, spawn it as a real sandboxed process with restricted env + `OUT_DIR`, parse `cargo:` directives, key via `smelt_cas::drive_rerun`, store `OUT_DIR` contents in the CAS, join the `OUT_DIR` digest into the reader's key through the `Source` group); wired into `run_build` (`pool.rs::fold_build_scripts`); fixture `fixtures/m7_build_script`; acceptance `tests/m7_build_script.rs`; example `examples/build_script_demo.rs`. Control: INV-01 `planted_unjoined_out_dir` ⇒ `UnjoinedOutDir`.
+**W35 · Multi-file crate sources + per-manifest edition · L · crates: smelt-driver (pool.rs ingest/argv) + smelt-cas (ingest.rs manifest parsing) · deps: W06, W32.**
+Deliverables: ingest each package's full src/ tree (and `[lib] path` overrides) into the shared arena under canonical checkout-relative names; the VFS serves `mod foo;` / `#[path]` / `include!` resolution from the CAS; the unit's Source read-list covers every file; parse `edition` from the manifest (2015/2018/2021/2024, default 2015 per cargo) and fold it into the unit key and rustc argv.
+Acceptance: a multi-file fixture workspace (mod tree + #[path] + include_str!, mixed editions) builds through real workers; second build no-op; editing ONE module rebuilds exactly its crate (INV-04); cross-checkout byte identity holds (gate g2 shape); planted control: dropping a module file from the read-list is detected as a stale-output violation.
 
-**W33 · cc native objects · §3.3 · L · deps: W32 · DONE (this PR, 2026-12-12).** Plan line: *"Native object compilations are content-addressed in the same CAS … keyed by compiler + flags + source content. Cross-filesystem restores copy (no hardlink) for mutable objects."* Real nouns: a CC wrapper shim the driver injects (`CC=<shim>`); the shim records the real cc invocation, keys via `smelt_cas::drive_native`/`native_key`, stores the `.o` in the CAS, restores by content (cross-fs copy). Acceptance `m7_cc_native.rs` (fixture crate using the `cc` build dependency). **Completion note (this PR):** the acceptance fixture now uses the *real* `cc` crate (vendored under `vendor/cc_vendor`, pinned cc 1.14.0 + shlex + find-msvc-tools, resolved offline as path deps); the shim routes non-compile invocations (`--version` queries, `-E`/`-c`-without-`-o` flag probes) through to the real compiler verbatim (`route_cc_argv`, `ShimRun::Passthrough` — exit status propagated, stdio inherited), because the landed parse-or-error path killed every real-cc build at tool detection; the §3.2 build-script compile gained its build-dependency slice (`resolve_build_deps`/`compile_build_dep` — vendored path deps compile to host rlibs through real workers, `-C metadata` disambiguating the sysroot's own `shlex` rmeta, `--extern` + `-L dependency` binding them into the script compile) and its sandbox whitelist carries the cargo target facts (`TARGET`/`HOST`/`OPT_LEVEL`/`DEBUG`) the real `cc` crate reads; acceptance `tests/m7_cc_native.rs` (10 tests, real rustc/cc processes) green.
+**W36 · Registry closure for normal dependencies · L · crates: smelt-driver (pool.rs + reuse of build_script.rs resolver) + xtask (bounds.rs ruling) · deps: W35, the registry build-dep half (7c896fe–a330d1f).**
+Deliverables: schedule() admits external lib units; ingest_sources resolves their trees via decide_registry_source against the local cargo registry cache (recursive closure, version-pinned, honest refusal when the cache lacks the exact version — never vendored guesses, never network). Flip corpus_external_closure from a blanket not-run to a real resolution attempt: CORPUS-RG records `resolved` or the precise refusing package/version.
+Acceptance: a fixture workspace whose lock pins real registry crates (fixture cache layout, as m7_registry_build_dep.rs does) builds cold, no-ops warm, and rebuilds exactly the edited unit; a cache-miss refuses with the package named; planted control: serving a neighboring version is detected. Run `xtask corpus rg` + the closure ruling and record honestly what still refuses (bins, proc-macros, features are W37+/known boundaries — name them, do not fake them).
 
-**W34 · Proc-macro honest host path · §3.1 · L · deps: W32, W33 · DONE (this PR, 2026-12-12).** Plan line: *"A proc-macro the backend can't build falls back to stock rustc. Every read they perform is recorded and becomes part of the result's key."* Tractable REAL slice (the Wasmtime/micro-VM research ideal is deferred — flagged): build the proc-macro crate as a host proc-macro dylib via stock rustc through the worker, key by content + recorded reads via `smelt_cas::drive_sandbox`, pass `--extern` to dependent sessions. Acceptance `m7_proc_macro.rs`. **Completion note (this PR — the §3.1 checkout-local clause went live in the real path):** the driver's proc-macro pass classified manifest readers only in the oracle (`loads_manifest_reader` hardcoded `false`, the checkout key a sentinel); it now derives the flag from the compile's recorded read-list (`proc_macro.rs::manifest_reader` — the manifest's content key appears in the `Source` reads when the macro `include_str!`s it), threads the real checkout identity (`checkout_key` over the canonical workspace root) through `ProcMacroExec`, keys both the reuse gate and the stored expansion through one `drive_sandbox` decision, and reports `ProcMacroOutcome.checkout_local`; the compile job registers the manifest beside the source and the loader's lookup normalizes `..`/`.` lexically so a relative include resolves through the CAS (`vfs.rs::normalize`). Byte-identical checkouts of a manifest-reading macro now derive distinct expansion keys while a plain macro stays content-only reusable (`a_manifest_reading_macro_keys_checkout_local_a_plain_macro_stays_content_only`, red→green); `benches/proc_macro.rs` carries the checkout-local decide row and `examples/proc_macro_demo.rs` walks the clause.
+**W37 · Bin targets + `smelt build` plugin default · L · smelt + smelt-driver: ingest/compile bin units through the stock path; `smelt run` executes the real binary cold; decide and document whether `smelt build` loads the plugin by default (build.rs:78 currently plugin: None — run/test/release do load it).**
 
-**W09/W31 warm-edit fold-transient completion note (2026-12-11).** Root cause: the reuse decision (`sched.rs::reuse_is_clean`) required the on-disk rlib's content key to match the recorded key (`Key::of(disk) == recorded`); this nightly's `rustc` emits rlibs whose bytes vary across compiles of identical input (a per-session metadata nonce), so a sibling that did not recompile still failed the match and rebuilt — the "spurious same-layer reds at corpus scale" the `warmup_anomalies` field counted and the warm-edit probe refused on. Fix: `reuse_is_clean` now keys on the read-list (§3.6 INV-01: a value is valid by its key *or* its read-list) and checks the rlib's existence, not its content key. Result: a leaf body edit on a fanin-3 corpus rebuilds exactly the leaf (`a_fanin_three_leaf_edit_rebuilds_exactly_the_leaf`); the warm-edit row records (`xtask bounds --warm-edit`); `m2_driver`'s no-op path (which failed on the clean baseline) is repaired; byte-identity (`m2_gate_identity`) holds. REF-MAC and CORPUS-50 launch-gate numbers remain not-run in this sandbox (§0 environment honesty).
+**W38 · Small-host pool shape + overlap perf · M · smelt-driver: joint/no-plugin builds leave E-class slots idle (pool.rs:186) — a 2-core box builds with one worker. Measure first (INV-12 dev rows), then all-P shaping or FE-on-E fallback when no CG phase exists; re-pin the W14 witness at workers: 2 if it holds.**
+
+**W39 · Warm-edit measurement scale-up · M · xtask: record the §4.1 warm-edit row on CORPUS-50 (not only CORPUS-9-DEV) and a plugin-path variant (probe_warm_edit currently plugin: None); measure POLL_TICK (sched.rs:88, 2 ms) against the FE-boundary commit latency before changing it. REF-MAC/D-09/cross-host numbers stay not-run: prepare a one-command measurement kit for the maintainer's Mac, claim nothing (§0, INV-12).**
 
 ---
 
