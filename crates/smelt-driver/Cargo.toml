@@ -40,5 +40,9 @@ harness = false
 name = "proc_macro"
 harness = false
 
+[[bench]]
+name = "bin_targets"
+harness = false
+
 [lints]
 workspace = true
