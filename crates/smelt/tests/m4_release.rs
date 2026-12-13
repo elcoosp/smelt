@@ -118,8 +118,8 @@ fn the_release_command_exports_a_release_artifact_that_executes() {
         "CORPUS-2 has two lib units: {stdout}"
     );
     assert!(
-        stdout.contains("(release)"),
-        "the release lifecycle compiles the release-profile units: {stdout}"
+        stdout.contains("(lib release)"),
+        "the release lifecycle compiles the release-profile units (W37's kind-aware unit lines): {stdout}"
     );
     assert!(
         stdout.contains("generation"),
@@ -213,8 +213,8 @@ fn the_dev_build_path_answers_as_before() {
     let (stdout, stderr, code) = cli(&["build"], &dir);
     assert_eq!(code, Some(0), "`smelt build` must succeed: {stderr}");
     assert!(
-        stdout.contains("(dev)"),
-        "the dev lifecycle compiles the dev-profile units: {stdout}"
+        stdout.contains("(lib dev)"),
+        "the dev lifecycle compiles the dev-profile units (W37's kind-aware unit lines): {stdout}"
     );
     assert!(
         !stdout.contains("artifact:"),
