@@ -146,6 +146,7 @@ fn a_fanin3_warm_edit_rebuilds_exactly_the_leaf() {
         warmups: 1,
         reps: 2,
         corpus: "CORPUS-9-DEV".to_owned(),
+        plugin: None,
     };
     let reading = probe_warm_edit(&opts).expect("the warm path is reuse-clean");
     assert_eq!(
@@ -181,6 +182,7 @@ fn the_probe_rejects_an_edit_that_rebuilds_past_the_leaf() {
         warmups: 0,
         reps: 1,
         corpus: "CORPUS-9-DEV".to_owned(),
+        plugin: None,
     };
     let error = probe_warm_edit(&opts).expect_err("a root edit is not a warm edit");
     assert!(
@@ -222,6 +224,7 @@ fn a_reuse_clean_warm_path_measures_the_row() {
         warmups: 4,
         reps: 2,
         corpus: "CORPUS-3-CHAIN".to_owned(),
+        plugin: None,
     };
     let reading = probe_warm_edit(&opts).expect("the warm path is reuse-clean");
     assert_eq!(reading.reps, 2, "the requested measured reps");
@@ -390,10 +393,13 @@ fn launch_section_carries_the_measured_warm_edit_row_and_the_corpus_rows() {
         units_rebuilt: 1,
         units_total: 9,
         warmup_anomalies: 0,
+        variant: "stock",
+        evidence: None,
         command: "xtask bounds --warm-edit --corpus CORPUS-9-DEV".to_owned(),
     };
     let corpus = CorpusProbe {
         warm_edit: Some(reading),
+        warm_edit_plugin: None,
         cascade: None,
         corpora: Vec::new(),
         corpus_notes: Vec::new(),
@@ -469,6 +475,7 @@ fn the_report_renders_a_materialized_corpus_status() {
     };
     let corpus = CorpusProbe {
         warm_edit: None,
+        warm_edit_plugin: None,
         cascade: None,
         corpora: vec![status],
         corpus_notes: Vec::new(),
