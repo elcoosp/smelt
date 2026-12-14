@@ -1,0 +1,217 @@
+//! The W46 covered-unit gate's decision bench (§5 Phase P9): the plan's
+//! warm-edit order is the §4.1 breakdown — the FE session's red-green
+//! reuse prices the re-typeck at ~350 µs over a loaded dep-graph, and the
+//! covered-unit stock-session elimination removes the §2.4.5 CG
+//! re-invocation from the covered cycle entirely. This bench rides the
+//! REAL resident session (`BuildSession`, the W45 warm path) over a
+//! covered two-crate fixture and records, per INV-12, the phase walls the
+//! three cycles cost: the cold covered cycle (the FE attempts + the gate's
+//! image link), the warm no-op (the reuse gate's own cost), and the
+//! edited warm cycle (the FE window against the loaded dep-graph — the
+//! §8 decode floor, R4's ~700 µs CStore decode, the honest residual
+//! inside stock rustc).
+//!
+//! Run with `cargo bench -p smelt-driver --bench covered_unit` or
+//! `cargo test --benches`. Development-class numbers gate nothing
+//! (INV-12/R6); the REF-MAC measurement is a separate lane.
+
+// The load-bearing `extern crate` block (see `crates/smelt/src/main.rs`).
+#![feature(rustc_private)]
+
+extern crate rustc_data_structures;
+extern crate rustc_driver as rustc_driver_impl;
+extern crate rustc_interface;
+extern crate rustc_metadata;
+extern crate rustc_span;
+extern crate rustc_target;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use smelt_cas::Phase;
+use smelt_driver::{BuildReport, BuildRequest, BuildSession};
+
+/// The bodies the fixture's `liba` carries: enough that a full re-typeck
+/// is measurably more FE window than the red-green reuse of one edited
+/// body against a loaded dep-graph.
+const LEAF_BODIES: usize = 96;
+
+fn scratch(name: &str) -> PathBuf {
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("smelt-covered-bench-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("the scratch dir creates");
+    dir
+}
+
+fn write_fixture(dir: &Path) {
+    fs::create_dir_all(dir.join("liba/src")).expect("liba creates");
+    fs::create_dir_all(dir.join("libb/src")).expect("libb creates");
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"liba\", \"libb\"]\nresolver = \"2\"\n",
+    )
+    .expect("the workspace manifest writes");
+    fs::write(
+        dir.join("Cargo.lock"),
+        "# gen\nversion = 4\n\n[[package]]\nname = \"liba\"\nversion = \"0.1.0\"\n\n\
+         [[package]]\nname = \"libb\"\nversion = \"0.1.0\"\ndependencies = [\n \"liba\",\n]\n",
+    )
+    .expect("the lock writes");
+    fs::write(
+        dir.join("liba/Cargo.toml"),
+        "[package]\nname = \"liba\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("the liba manifest writes");
+    fs::write(
+        dir.join("libb/Cargo.toml"),
+        "[package]\nname = \"libb\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nliba = { path = \"../liba\" }\n",
+    )
+    .expect("the libb manifest writes");
+    let mut liba = String::new();
+    for index in 0..LEAF_BODIES {
+        liba.push_str(&format!(
+            "pub fn leaf_{index}() -> u32 {{\n    {index}\n}}\n\n"
+        ));
+    }
+    liba.push_str("pub fn anchor() -> i32 {\n    17\n}\n");
+    fs::write(dir.join("liba/src/lib.rs"), liba).expect("the liba source writes");
+    fs::write(
+        dir.join("libb/src/lib.rs"),
+        "pub fn doubled() -> i32 {\n    liba::anchor() * 2\n}\n",
+    )
+    .expect("the libb source writes");
+}
+
+fn request(dir: &Path, plugin: &Path) -> BuildRequest {
+    let driver = std::env::var("CARGO_BIN_EXE_smelt-driver").map_or_else(
+        |_| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| {
+                    exe.parent()
+                        .and_then(|examples| examples.parent().map(Path::to_path_buf))
+                })
+                .map(|parent| parent.join("smelt-driver"))
+                .expect("the driver binary sits beside the benches dir")
+        },
+        PathBuf::from,
+    );
+    BuildRequest {
+        root: dir.to_path_buf(),
+        workers: 2,
+        driver: Some(driver),
+        plugin: Some(plugin.to_path_buf()),
+        flags: vec!["-Cdebug-assertions=no".to_owned()],
+        profile: smelt_cas::Profile::Dev,
+    }
+}
+
+/// The unit's FE window (dispatch → committed metadata).
+fn fe_window_us(report: &BuildReport, unit_name: &str) -> u64 {
+    let run = report
+        .trace
+        .runs
+        .iter()
+        .find(|run| run.phase == Phase::Fe && run.dispatched && run.name == unit_name)
+        .expect("the cycle dispatched the unit's FE attempt");
+    run.commit_us.saturating_sub(run.start_us)
+}
+
+fn plugin_dylib() -> PathBuf {
+    let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("the workspace root sits above the crate")
+        .join("target/debug");
+    let plugin = target.join(format!("{}smelt_codegen.so", std::env::consts::DLL_PREFIX));
+    let root = target.parent().expect("target has a parent");
+    let built =
+        std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+            .args(["build", "-p", "smelt-codegen"])
+            .current_dir(root)
+            .status()
+            .expect("the plugin builds");
+    assert!(built.success(), "the plugin dylib builds");
+    plugin
+}
+
+fn main() {
+    let plugin = plugin_dylib();
+    let dir = scratch("covered");
+    write_fixture(&dir);
+    let commit = option_env!("SMELT_GIT_COMMIT").unwrap_or("local (uncommitted)");
+    let inv12 = format!(
+        "commit {commit} | runner class dev (2-core linux-x86_64 sandbox) | fixture \
+         two-crate, {LEAF_BODIES}+1 bodies | command cargo bench -p smelt-driver --bench \
+         covered_unit | plan target: the §4.1 ~1.75 ms order, the §8 decode floor the \
+         honest residual — dev-class numbers gate nothing (INV-12/R6)"
+    );
+
+    let mut session =
+        BuildSession::begin(&request(&dir, &plugin)).expect("the resident session opens");
+
+    // Cycle 1 — the cold covered cycle: the FE attempts + the gate's
+    // image link; the CG re-invocation is absent for both units.
+    let started = Instant::now();
+    let cold = session
+        .build(&request(&dir, &plugin))
+        .expect("the cold cycle");
+    let cold_wall = started.elapsed();
+    let cg_dispatched = cold
+        .trace
+        .runs
+        .iter()
+        .filter(|run| run.phase == Phase::Cg && run.dispatched)
+        .count();
+    assert_eq!(
+        cg_dispatched, 0,
+        "the covered gate closed the cycle without a stock CG session"
+    );
+    let cold_window = fe_window_us(&cold, "liba");
+    println!(
+        "W46 covered bench — cold covered cycle: wall {cold_wall:?}, liba FE window \
+         {cold_window} µs (the full re-typeck arm), zero stock CG sessions | {inv12}"
+    );
+
+    // Cycle 2 — the warm no-op: the reuse gate's own cost.
+    let started = Instant::now();
+    let warm = session
+        .build(&request(&dir, &plugin))
+        .expect("the warm cycle");
+    let warm_wall = started.elapsed();
+    assert!(
+        warm.already_built || warm.units.iter().all(|unit| !unit.rebuilt),
+        "the covered closure no-ops warm"
+    );
+    println!(
+        "W46 covered bench — warm no-op cycle: wall {warm_wall:?} (the reuse gate's own \
+         cost) | {inv12}"
+    );
+
+    // Cycle 3 — the edited warm cycle: the red-green reuse against the
+    // loaded dep-graph.
+    let path = dir.join("liba/src/lib.rs");
+    let source = fs::read_to_string(&path).expect("the liba source reads");
+    fs::write(&path, source.replace("    17\n}", "    18\n}")).expect("the edit writes");
+    let started = Instant::now();
+    let edited = session
+        .build(&request(&dir, &plugin))
+        .expect("the edited cycle");
+    let edited_wall = started.elapsed();
+    let edited_window = fe_window_us(&edited, "liba");
+    assert!(
+        edited_window < cold_window,
+        "the red-green reuse drops the FE window: {edited_window} µs vs {cold_window} µs"
+    );
+    println!(
+        "W46 covered bench — edited warm cycle: wall {edited_wall:?}, liba FE window \
+         {edited_window} µs vs the cold arm's {cold_window} µs (the red-green reuse) | \
+         {inv12}"
+    );
+
+    session.shutdown().expect("the session shuts down");
+    let _ = fs::remove_dir_all(&dir);
+}
