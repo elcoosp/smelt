@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ],
         vec![("liba::anchor".to_owned(), leaf)],
     );
-    record_selection_at(&mut store, "liba", &record)?;
+    record_selection_at(&mut store, "liba", &record, false)?;
     println!("recorded `liba` under {}", selection_key("liba"));
 
     // A rebuild the leaf's body edited: the compile key diff binds the
