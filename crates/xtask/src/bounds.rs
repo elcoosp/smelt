@@ -42,10 +42,13 @@ use std::time::Instant;
 use smelt_cas::{
     BLAZE_TOLERANCE_PCT, BoundsReport, Certificate, FileStore, Key, Measurement, MemoryStore,
     Metric, Profile, RunnerClass, Store, Tag, Watcher, bounds_fixture, crate_identity_key,
-    crate_ingot_index_key, drive_bounds, drive_launch_gate, no_op, planted_over_budget,
+    crate_ingot_index_key, crate_ingot_write_count_key, drive_bounds, drive_launch_gate,
+    metadata_serve_count_key, no_op, planted_over_budget, plugin_fallback_count_key,
     plugin_fallback_key, selection_key,
 };
-use smelt_driver::{BuildReport, BuildRequest, PollLatencyRow, poll_latency_row, run_build};
+use smelt_driver::{
+    BuildReport, BuildRequest, BuildSession, PollLatencyRow, poll_latency_row, run_build,
+};
 
 /// The runner class this sandbox produces (§4.3: "Sandbox-class runners
 /// may produce *development* numbers"; launch gates require `REF-MAC`).
@@ -905,6 +908,63 @@ fn push_row_breakdown_json(reading: &CorpusReading) -> String {
             text.push_str("null");
         }
     }
+    // The per-cycle rows (§5 W45's S1) + the path and coverage clauses:
+    // every measured cycle's isolated wall and phase breakdown, whether
+    // the cycles rode the resident warm path, and the Forge covered/
+    // refused split the plugin's own records show.
+    let _ = write!(text, ", \"resident\": {}", reading.resident);
+    match &reading.forge_coverage {
+        Some(clause) => {
+            let _ = write!(text, ", \"forge_coverage\": \"{}\"", escape(clause));
+        }
+        None => {
+            text.push_str(", \"forge_coverage\": null");
+        }
+    }
+    let _ = write!(text, ", \"cycles\": [");
+    for (index, row) in reading.cycles.iter().enumerate() {
+        let comma = if index + 1 == reading.cycles.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = write!(
+            text,
+            "{{\"cycle\": {}, \"measured\": {}, \"wall_us\": {}, \"units_rebuilt\": {}, \
+             \"phases\": [",
+            row.cycle, row.measured, row.wall_us, row.units_rebuilt,
+        );
+        for (pindex, phase) in row.phases.iter().enumerate() {
+            let pcomma = if pindex + 1 == row.phases.len() {
+                ""
+            } else {
+                ","
+            };
+            let _ = write!(
+                text,
+                "{{\"phase\": \"{}\", \"us\": {}, \"bytes\": {}, \"count\": {}}}{pcomma}",
+                escape(phase.phase),
+                phase.us,
+                phase.bytes,
+                phase.count,
+            );
+        }
+        text.push_str("], \"plugin\": ");
+        match &row.plugin {
+            Some(evidence) => {
+                let _ = write!(
+                    text,
+                    "{{\"ingots_added\": {}, \"fallback_added\": {}, \"metadata_serves\": {}}}",
+                    evidence.ingots_added, evidence.fallback_added, evidence.metadata_serves
+                );
+            }
+            None => {
+                text.push_str("null");
+            }
+        }
+        let _ = write!(text, "}}{comma}");
+    }
+    text.push(']');
     text
 }
 
@@ -1104,6 +1164,21 @@ pub struct CorpusReading {
     /// with the boundary counts — the evidence the `POLL_TICK` decision
     /// rides. `None` when no metadata committed mid-flight.
     pub poll: Option<PollLatencyRow>,
+    /// The per-cycle isolated rows (§5 W45's S1): every cycle's own wall,
+    /// granularity, phase breakdown, and plugin evidence delta — the
+    /// per-cycle warm-edit wall the whole-probe wall must never stand in
+    /// for. Empty on readings recorded before the per-cycle
+    /// instrumentation (or on the cascade row, whose cycles are the whole
+    /// DAG by design).
+    pub cycles: Vec<CycleRow>,
+    /// Whether the cycles rode the resident warm path (§5 W45's S2) —
+    /// `true` is the AFTER (the open store + live pool reused), `false`
+    /// the honest BEFORE (the per-cycle re-open measured).
+    pub resident: bool,
+    /// The Forge coverage clause (§5 W45's S3): the covered/refused split
+    /// the plugin's own records show for the edited unit across the
+    /// probe, with the fraction named. `None` on the stock variant.
+    pub forge_coverage: Option<String>,
 }
 
 /// One §4.3 corpus the run recorded: a materialized corpus's identity and
@@ -1223,6 +1298,76 @@ pub struct WarmEditOpts {
     /// no dylib beside it, so the pool's auto-located attempt never
     /// relabels a stock row.
     pub plugin: Option<std::path::PathBuf>,
+    /// The warm path the cycles ride (§5 W45): `true` opens ONE resident
+    /// [`smelt_driver::BuildSession`] and drives every cycle through it —
+    /// the open store and the live worker pool are reused, no per-cycle
+    /// re-open/re-materialize; `false` re-runs the whole
+    /// [`smelt_driver::run_build`] edge every cycle — the honest BEFORE
+    /// path the W45 plan line instrumented (the 0.83 s structural store
+    /// open + the per-cycle pool re-spawn live here). The AFTER row rides
+    /// `true`; the BEFORE row rides `false`; both record their mode in the
+    /// row's INV-12 command.
+    pub resident: bool,
+    /// The extra session flags the cycles compile with (§2.4.3's covered
+    /// arm: `-Cdebug-assertions=no` lowers unchecked word arithmetic into
+    /// the D-04 v1 subset — the m2 acceptance's own precedent). The row's
+    /// INV-12 command names them; empty compiles the default dev flags
+    /// (whose checked MIR ops honestly refuse — the refused arm's shape).
+    pub flags: Vec<String>,
+}
+
+/// One measured warm cycle's isolated wall and phase breakdown (§5 W45's
+/// S1: "the per-cycle warm-edit wall in isolation, with the phase
+/// breakdown: store open / incremental reopen / dep-metadata decode / FE
+/// plugin attempt / Forge emit / CG / publish"). The row carries what one
+/// cycle's build report measured: the coordinator's own phase rows (the
+/// store edges, the pool spawns, the publish commits — a warm cycle on
+/// the resident path shows `store_open` and `worker_spawn` ABSENT, the
+/// honest ≈0), the worker-side rows the sessions reported
+/// (`vfs_materialize`, `session_wall` — the incremental reopen and the
+/// rustc session the residual is attributed to), and the plugin-path
+/// evidence counts for the edited unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CycleRow {
+    /// The cycle's absolute index over `warmups + reps` (the warmups ride
+    /// here too — a row whose `measured` is false was discarded).
+    pub cycle: usize,
+    /// Whether the cycle's wall entered the p50/p99 (past the warmups).
+    pub measured: bool,
+    /// The cycle's whole wall — edit landed to committed report — in
+    /// microseconds.
+    pub wall_us: u64,
+    /// The units the cycle rebuilt (INV-04's granularity at unit level).
+    pub units_rebuilt: usize,
+    /// The cycle's phase breakdown (the build report's own rows — the
+    /// coordinator's phases plus the worker-side `vfs_materialize` and
+    /// `session_wall` rows).
+    pub phases: Vec<smelt_cas::stats::PhaseRow>,
+    /// The plugin-path evidence delta this cycle (the plugin's records in
+    /// the corpus's own store): the Forge emit / stock fallback split the
+    /// plan's S3 pins. `None` on the stock variant.
+    pub plugin: Option<PluginCycleEvidence>,
+}
+
+/// The plugin-path evidence delta one measured cycle carried (§5 W45's
+/// S3): what the cycle ADDED to the plugin's own records for the edited
+/// unit — Forge ingots emitted (the covered body's `-O0` emit), the
+/// fallback record (the per-crate stock re-invocation where the v1
+/// subset refuses, honestly named), and the dep-metadata serves the CAS
+/// bridge journaled (the decode traffic the §8 floor accounts for).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct PluginCycleEvidence {
+    /// Ingot keys the cycle added to the edited unit's ingot index (a
+    /// covered body re-emits the same content keys — a steady warm cycle
+    /// adds 0 here and the coverage fraction carries the emit evidence).
+    pub ingots_added: u64,
+    /// Whether the cycle added a fallback record for the edited unit —
+    /// the honest per-crate stock re-invocation (never relabeled).
+    pub fallback_added: bool,
+    /// Metadata serves the bridge journaled across the closure this
+    /// cycle (the count delta) — the dep-metadata decode traffic per
+    /// cycle.
+    pub metadata_serves: u64,
 }
 
 /// The ruling one materialized corpus's registry closure records (§5 W36).
@@ -1579,13 +1724,31 @@ pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError
         workers: opts.workers,
         driver: Some(driver.clone()),
         plugin: plugin_path.clone(),
-        flags: Vec::new(),
+        flags: opts.flags.clone(),
         profile: Profile::Dev,
+    };
+    // The warm path (§5 W45's S2): `resident` opens ONE `BuildSession` and
+    // drives every cycle through it — the open store and the live worker
+    // pool are reused (no per-cycle re-open/re-materialize); the one-shot
+    // path re-runs the whole `run_build` edge per cycle — the honest
+    // BEFORE the plan line instrumented. The row records which path rode.
+    let mut resident = if opts.resident {
+        Some(
+            BuildSession::begin(&request(&opts.root))
+                .map_err(|error| BoundsError::Io(format!("warm-edit resident session: {error}")))?,
+        )
+    } else {
+        None
     };
     // The cold build primes the per-root stores; a fresh corpus rebuilds
     // every unit — the premise every warm cycle stands on.
-    let cold = run_build(&request(&opts.root))
-        .map_err(|error| BoundsError::Io(format!("warm-edit cold build: {error}")))?;
+    let cold = match resident.as_mut() {
+        Some(session) => session
+            .build(&request(&opts.root))
+            .map_err(|error| BoundsError::Io(format!("warm-edit cold build: {error}")))?,
+        None => run_build(&request(&opts.root))
+            .map_err(|error| BoundsError::Io(format!("warm-edit cold build: {error}")))?,
+    };
     if cold.already_built {
         return Err(BoundsError::Io(
             "warm-edit cold build: the corpus answered already-built".to_owned(),
@@ -1598,41 +1761,40 @@ pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError
             cold.units.len()
         )));
     }
-    let mut walls_us = Vec::with_capacity(opts.reps);
-    let mut units_rebuilt = 0_usize;
-    let mut warmup_anomalies = 0_usize;
-    // The breakdown carrier (§5 W43): the LAST measured cycle's phase
-    // rows and poll row — a steady warm cycle's wall decomposition.
-    let mut last_phases: Vec<smelt_cas::stats::PhaseRow> = Vec::new();
-    let mut last_poll: Option<PollLatencyRow> = None;
-    for cycle in 0..(opts.warmups + opts.reps) {
-        edit_member_body(&opts.root, &opts.leaf, cycle)?;
-        let started = Instant::now();
-        let report = run_build(&request(&opts.root))
-            .map_err(|error| BoundsError::Io(format!("warm-edit cycle {cycle}: {error}")))?;
-        let wall = started.elapsed();
-        let measured = cycle >= opts.warmups;
-        if measured {
-            last_phases.clone_from(&report.phases);
-            last_poll = poll_latency_row(&report.trace);
+    // The plugin-path per-cycle evidence (§5 W45's S3): the cumulative
+    // counts right after the cold build — every measured cycle's row
+    // carries its DELTA against the previous snapshot, so a covered body
+    // (Forge emit, no re-invocation) and a refused one (the fallback
+    // counter ticks) are read off the plugin's own records, never guessed.
+    let mut evidence_before = match plugin_path.as_ref() {
+        Some(_) => {
+            let counts = plugin_cycle_snapshot(&opts.root, &opts.leaf)?;
+            // The evidence read's own store edges are the PROBE's, not the
+            // build cycle's: drain the thread-local counters here so the
+            // next cycle's phase rows measure the cycle alone.
+            let _ = smelt_cas::stats::snapshot();
+            Some(counts)
         }
-        match assert_rebuilt_exactly(&report, &opts.leaf) {
-            Ok(rebuilt) => units_rebuilt = rebuilt,
-            // The §4.3 warmup rule: a warmup cycle's first-session noise
-            // (a spurious same-layer red) is counted and discarded, never
-            // measured. A measured cycle's breach is a refusal — the row
-            // never records a granularity violation as a number.
-            Err(error) if !measured => {
-                warmup_anomalies += 1;
-                let _ = error;
-            }
-            Err(error) => return Err(error),
-        }
-        if measured {
-            walls_us.push(u64::try_from(wall.as_micros()).unwrap_or(u64::MAX).max(1));
-        }
+        None => None,
+    };
+    let mut driver = CycleDriver {
+        session: resident.as_mut(),
+    };
+    let WarmCycleRun {
+        walls_us: mut walls,
+        units_rebuilt,
+        warmup_anomalies,
+        last_phases,
+        last_poll,
+        cycles,
+    } = run_warm_cycles(opts, &mut driver, &request, &mut evidence_before)?;
+    if let Some(session) = resident.as_mut() {
+        session
+            .shutdown()
+            .map_err(|error| BoundsError::Io(format!("warm-edit session shutdown: {error}")))?;
     }
-    walls_us.sort_unstable();
+    walls.sort_unstable();
+    let walls_us = walls;
     let p50 = walls_us
         .get(walls_us.len() / 2)
         .copied()
@@ -1642,6 +1804,11 @@ pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError
     // own records must be in the corpus's records store before the row
     // records — a plugin:None row relabeled "plugin" is forbidden.
     let (variant, evidence) = warm_edit_variant(&opts.root, &opts.leaf, plugin_path.as_ref())?;
+    // The Forge coverage clause (§5 W45's S3): the covered/refused split
+    // the per-cycle evidence deltas show — a covered body emits (the
+    // ingot-write counter ticks, the fallback counter does not), a
+    // refused body honestly re-invokes stock (the fallback counter ticks).
+    let forge_coverage = forge_coverage_clause(&cycles);
     Ok(CorpusReading {
         corpus: opts.corpus.clone(),
         p50_us: p50,
@@ -1653,20 +1820,290 @@ pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError
         warmup_anomalies,
         variant,
         evidence,
-        command: match plugin_path.as_ref() {
-            Some(dylib) => format!(
-                "xtask bounds --warm-edit --plugin --corpus {} --workers {} --plugin-dylib {}",
-                opts.corpus,
-                opts.workers,
-                dylib.display()
-            ),
-            None => format!(
-                "xtask bounds --warm-edit --corpus {} --workers {}",
-                opts.corpus, opts.workers
-            ),
-        },
+        command: warm_edit_command(opts, plugin_path.as_ref()),
         phases: last_phases,
         poll: last_poll,
+        cycles,
+        resident: opts.resident,
+        forge_coverage,
+    })
+}
+
+/// The cumulative plugin evidence one snapshot reads (§5 W45's S3): the
+/// plugin's own per-crate counters for the edited unit — fallbacks
+/// recorded, ingot sets emitted — plus the metadata serves the CAS
+/// bridge journaled across the whole closure (one serve counter per
+/// dependency rlib path, summed). Deltas between snapshots ARE the
+/// per-cycle evidence; the records themselves are latest-wins and cannot
+/// count.
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when the plugin's records store is
+/// missing or unreadable — a plugin snapshot never fabricates zeros.
+fn plugin_cycle_snapshot(root: &Path, crate_name: &str) -> Result<PluginCounts, BoundsError> {
+    let store_path = root.join("target").join("smelt").join("fallbacks.cas");
+    let store = FileStore::open(&store_path).map_err(|error| {
+        BoundsError::Io(format!(
+            "the per-cycle plugin evidence refuses: no records store at {} ({error})",
+            store_path.display()
+        ))
+    })?;
+    let count = |key: &Key| -> Result<u64, BoundsError> {
+        match store.get(key).map_err(|error| {
+            BoundsError::Io(format!(
+                "the per-cycle plugin evidence refuses: {} ({error})",
+                store_path.display()
+            ))
+        })? {
+            Some((_, bytes)) => {
+                let raw: [u8; 8] = bytes.as_slice().try_into().map_err(|_| {
+                    BoundsError::Io(format!(
+                        "the per-cycle plugin evidence refuses: a count record at {} is not \
+                         8 bytes",
+                        store_path.display()
+                    ))
+                })?;
+                Ok(u64::from_le_bytes(raw))
+            }
+            None => Ok(0),
+        }
+    };
+    let fallback_added = count(&plugin_fallback_count_key(crate_name))?;
+    let ingots_added = count(&crate_ingot_write_count_key(crate_name))?;
+    // The closure's serve counters: one per dependency rlib path under the
+    // driver's out dir. The corpus's members are read off the workspace
+    // manifest; a member's rlib rides cargo's dash→underscore crate-name
+    // rule (W36's normalization, one crate name links per build).
+    let mut metadata_serves = 0_u64;
+    let out_dir = root.join("target").join("smelt").join("out");
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).map_err(|error| {
+        BoundsError::Io(format!("{}: {error}", root.join("Cargo.toml").display()))
+    })?;
+    for member in crate::corpus::workspace_members(&manifest) {
+        let rlib = out_dir.join(format!("lib{}.rlib", member.replace('-', "_")));
+        metadata_serves += count(&metadata_serve_count_key(&rlib))?;
+    }
+    Ok(PluginCounts {
+        ingot_writes: ingots_added,
+        fallbacks: fallback_added,
+        serves: metadata_serves,
+    })
+}
+
+/// The cumulative counts one plugin-evidence snapshot reads (§5 W45's
+/// S3): the plugin's running per-crate counters for the edited unit plus
+/// the closure-wide serve counter sum. A measured cycle's row carries
+/// the DELTA between consecutive snapshots.
+struct PluginCounts {
+    /// The ingot-set emit count (cumulative).
+    ingot_writes: u64,
+    /// The fallback record count (cumulative).
+    fallbacks: u64,
+    /// The metadata serve count summed over the closure's rlib paths
+    /// (cumulative).
+    serves: u64,
+}
+
+/// The session flags' INV-12 suffix: ` --flags a,b` when the cycles
+/// compiled with extra flags, empty on the default dev flags.
+#[must_use]
+fn flags_suffix(flags: &[String]) -> String {
+    if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" --flags {}", flags.join(","))
+    }
+}
+
+/// The reading's INV-12 command (§5 W39's S1 + §5 W45's S2): the variant,
+/// the warm path, the corpus label, and the dylib/flags the run named —
+/// the exact command the recorded row belongs to. Extracted from
+/// [`probe_warm_edit`] so the probe stays under the `too_many_lines`
+/// threshold (the allow-scan gate forbids inline allows).
+#[must_use]
+fn warm_edit_command(opts: &WarmEditOpts, plugin: Option<&PathBuf>) -> String {
+    let mode = if opts.resident {
+        " --warm-resident"
+    } else {
+        ""
+    };
+    let dylib = plugin.map_or(String::new(), |dylib| {
+        format!(" --plugin-dylib {}", dylib.display())
+    });
+    format!(
+        "xtask bounds --warm-edit{} --corpus {} --workers {}{}{}",
+        if opts.plugin.is_some() { " --plugin" } else { "" },
+        opts.corpus,
+        opts.workers,
+        mode,
+        dylib,
+    ) + &flags_suffix(&opts.flags)
+}
+
+/// The Forge coverage clause (§5 W45's S3): the covered/refused split the
+/// per-cycle evidence deltas show over the measured cycles. A covered
+/// cycle EMITTED (the plugin's ingot-write counter ticked); a refused
+/// cycle emitted nothing and honestly rode stock alone. Every
+/// plugin-attempted cycle also re-invokes stock for the artifact of
+/// record (§2.4.5: the stock rlib remains the artifact until W16 links
+/// ingots) — the fallback counter ticks on both arms, so the emit
+/// counter, never the fallback counter, is the covered/refused
+/// discriminator. Cycles with no plugin evidence carry no clause.
+#[must_use]
+fn forge_coverage_clause(cycles: &[CycleRow]) -> Option<String> {
+    let (mut covered, mut refused) = (0_u64, 0_u64);
+    for row in cycles {
+        if let Some(evidence) = &row.plugin {
+            if evidence.ingots_added > 0 {
+                covered += 1;
+            } else if evidence.fallback_added {
+                refused += 1;
+            }
+        }
+    }
+    let attempts = covered + refused;
+    if attempts == 0 {
+        return None;
+    }
+    let pct = covered * 100 / attempts;
+    Some(format!(
+        "{covered}/{attempts} warm cycles rode Forge emit ({pct} % coverage); {refused} \
+         refused the v1 subset and rode stock alone; every plugin-attempted cycle re-invoked \
+         stock for the artifact of record (§2.4.5, until W16 links ingots)"
+    ))
+}
+
+/// How the warm cycles run one build (§5 W45's S2): through the resident
+/// [`BuildSession`] (the open store + live pool reused) or through the
+/// one-shot [`run_build`] edge per cycle (the honest BEFORE). Extracted
+/// from [`probe_warm_edit`] so the probe stays under the `too_many_lines`
+/// threshold (the allow-scan gate forbids inline allows).
+struct CycleDriver<'a> {
+    session: Option<&'a mut BuildSession>,
+}
+
+impl CycleDriver<'_> {
+    /// Run one build cycle the way the probe's warm path names.
+    ///
+    /// # Errors
+    ///
+    /// The driver cycle's own error, rendered with the cycle context by
+    /// the caller.
+    fn run(&mut self, request: &BuildRequest) -> Result<BuildReport, smelt_driver::DriverError> {
+        match &mut self.session {
+            Some(session) => session.build(request),
+            None => run_build(request),
+        }
+    }
+}
+
+/// The warm cycles' collected measurements (§5 W45's S1): the measured
+/// walls, the granularity reading, the warmup anomalies, the last
+/// measured cycle's breakdown, and the per-cycle rows.
+struct WarmCycleRun {
+    /// The measured walls, unsorted, in microseconds.
+    walls_us: Vec<u64>,
+    /// The last measured cycle's rebuilt unit count (INV-04's reading).
+    units_rebuilt: usize,
+    /// Warmup cycles that breached the granularity (counted, discarded).
+    warmup_anomalies: usize,
+    /// The LAST measured cycle's phase rows (the W43 breakdown carrier).
+    last_phases: Vec<smelt_cas::stats::PhaseRow>,
+    /// The LAST measured cycle's FE-boundary poll row.
+    last_poll: Option<PollLatencyRow>,
+    /// Every measured cycle's isolated row (the W45 per-cycle rows).
+    cycles: Vec<CycleRow>,
+}
+
+/// Run the §4.3 cycle protocol — `warmups` discarded cycles, then `reps`
+/// measured ones — over the probe's cycle driver, collecting the
+/// per-cycle rows with their plugin evidence deltas. Extracted from
+/// [`probe_warm_edit`] so the probe stays under the `too_many_lines`
+/// threshold (the allow-scan gate forbids inline allows).
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when a build fails or a measured cycle's
+/// rebuild granularity breaches INV-04, with the units named.
+fn run_warm_cycles(
+    opts: &WarmEditOpts,
+    driver: &mut CycleDriver<'_>,
+    request: &dyn Fn(&Path) -> BuildRequest,
+    evidence_before: &mut Option<PluginCounts>,
+) -> Result<WarmCycleRun, BoundsError> {
+    let plugin_path = opts.plugin.as_ref();
+    let mut walls_us = Vec::with_capacity(opts.reps);
+    let mut units_rebuilt = 0_usize;
+    let mut warmup_anomalies = 0_usize;
+    // The breakdown carrier (§5 W43): the LAST measured cycle's phase
+    // rows and poll row — a steady warm cycle's wall decomposition.
+    let mut last_phases: Vec<smelt_cas::stats::PhaseRow> = Vec::new();
+    let mut last_poll: Option<PollLatencyRow> = None;
+    // The per-cycle rows (§5 W45's S1): every measured cycle's isolated
+    // wall, granularity, phase breakdown, and plugin evidence delta.
+    let mut cycles: Vec<CycleRow> = Vec::with_capacity(opts.reps);
+    for cycle in 0..(opts.warmups + opts.reps) {
+        edit_member_body(&opts.root, &opts.leaf, cycle)?;
+        let started = Instant::now();
+        let report = driver
+            .run(&request(&opts.root))
+            .map_err(|error| BoundsError::Io(format!("warm-edit cycle {cycle}: {error}")))?;
+        let wall = started.elapsed();
+        let measured = cycle >= opts.warmups;
+        if measured {
+            last_phases.clone_from(&report.phases);
+            last_poll = poll_latency_row(&report.trace);
+        }
+        let cycle_rebuilt = match assert_rebuilt_exactly(&report, &opts.leaf) {
+            Ok(rebuilt) => rebuilt,
+            // The §4.3 warmup rule: a warmup cycle's first-session noise
+            // (a spurious same-layer red) is counted and discarded, never
+            // measured. A measured cycle's breach is a refusal — the row
+            // never records a granularity violation as a number.
+            Err(error) if !measured => {
+                warmup_anomalies += 1;
+                let _ = error;
+                0
+            }
+            Err(error) => return Err(error),
+        };
+        if measured {
+            walls_us.push(u64::try_from(wall.as_micros()).unwrap_or(u64::MAX).max(1));
+            let plugin = match (plugin_path, evidence_before.as_mut()) {
+                (Some(_), Some(before)) => {
+                    let after = plugin_cycle_snapshot(&opts.root, &opts.leaf)?;
+                    // Drain the probe's own store edges (the evidence
+                    // read) — the next cycle's row measures the cycle.
+                    let _ = smelt_cas::stats::snapshot();
+                    let delta = PluginCycleEvidence {
+                        ingots_added: after.ingot_writes.saturating_sub(before.ingot_writes),
+                        fallback_added: after.fallbacks > before.fallbacks,
+                        metadata_serves: after.serves.saturating_sub(before.serves),
+                    };
+                    *before = after;
+                    Some(delta)
+                }
+                _ => None,
+            };
+            units_rebuilt = cycle_rebuilt;
+            cycles.push(CycleRow {
+                cycle,
+                measured,
+                wall_us: u64::try_from(wall.as_micros()).unwrap_or(u64::MAX).max(1),
+                units_rebuilt: cycle_rebuilt,
+                phases: report.phases,
+                plugin,
+            });
+        }
+    }
+    Ok(WarmCycleRun {
+        walls_us,
+        units_rebuilt,
+        warmup_anomalies,
+        last_phases,
+        last_poll,
+        cycles,
     })
 }
 
@@ -1796,6 +2233,9 @@ pub fn probe_cascade(opts: &CascadeOpts) -> Result<CorpusReading, BoundsError> {
         ),
         phases: Vec::new(),
         poll: None,
+        cycles: Vec::new(),
+        resident: false,
+        forge_coverage: None,
     })
 }
 
