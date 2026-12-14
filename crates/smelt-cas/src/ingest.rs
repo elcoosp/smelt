@@ -650,7 +650,7 @@ impl Manifest {
             None => Edition::E2015,
         };
 
-        let mut targets = parse_targets(&package, &root)?;
+        let targets = parse_targets(&package, &root)?;
         let mut dependencies = Vec::new();
         for (section, kind) in [
             ("dependencies", DepKind::Normal),
