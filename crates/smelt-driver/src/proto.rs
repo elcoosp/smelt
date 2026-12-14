@@ -29,8 +29,10 @@ use smelt_cas::{Key, ReadList};
 /// added the per-job plugin path and the `fallback` reply (§2.4.5, W11).
 /// v3 adds the per-job environment map (§3.2 W32: a reader crate whose
 /// `build.rs` wrote `$OUT_DIR/gen.rs` compiles with `OUT_DIR` set to the
-/// canonical VFS path the generated file is served from).
-pub const PROTO_VERSION: u32 = 3;
+/// canonical VFS path the generated file is served from). v4 adds the
+/// `ok` reply's per-session phase timings (§5 W45: the per-cycle warm
+/// breakdown's worker-side rows — `vfs_materialize`, `session_wall`).
+pub const PROTO_VERSION: u32 = 4;
 
 /// One compile job the coordinator hands a worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +85,15 @@ pub struct Report {
     pub outputs: Vec<PathBuf>,
     /// The source reads the session's VFS recorded, encoded.
     pub reads: ReadList,
+    /// The session's own phase timings (§5 W45's per-cycle breakdown):
+    /// `("vfs_materialize", µs)` — the session's RAM arena materialized
+    /// out of the shared mapping (the mapping open + the table serve) —
+    /// and `("session_wall", µs)` — the `compiler_entrypoint` call the
+    /// session drove. The coordinator aggregates them into the build
+    /// report's phase rows, and the probe's per-cycle row renders them.
+    /// The names are the INV-12 breakdown row's keys; a session that
+    /// recorded nothing rides an empty list.
+    pub timings: Vec<(String, u64)>,
 }
 
 /// One request from coordinator to worker.
@@ -244,6 +255,14 @@ pub fn write_outcome(pipe: &mut impl Write, outcome: &Outcome) -> std::io::Resul
             let reads = report.reads.encode();
             write_string_len(pipe, reads.len())?;
             pipe.write_all(&reads)?;
+            // v4: the session's phase timings, framed like every other
+            // count: a decimal length line, then one length-framed name
+            // and a decimal µs line per entry.
+            pipe.write_all(format!("{}\n", report.timings.len()).as_bytes())?;
+            for (name, us) in &report.timings {
+                write_string(pipe, name)?;
+                pipe.write_all(format!("{us}\n").as_bytes())?;
+            }
             Ok(())
         }
     }
@@ -267,7 +286,20 @@ pub fn read_outcome(pipe: &mut impl BufRead) -> std::io::Result<Outcome> {
             pipe.read_exact(&mut reads)?;
             let reads = ReadList::decode(&reads)
                 .map_err(|error| bad(&format!("worker read-list failed to decode: {error}")))?;
-            Ok(Outcome::Ok(Report { outputs, reads }))
+            // v4: the session's phase timings (zero or more entries).
+            let count = read_count(pipe)?;
+            let mut timings = Vec::with_capacity(count);
+            for _ in 0..count {
+                let name = read_string(pipe)?;
+                let us = read_count(pipe)?;
+                let us = u64::try_from(us).map_err(|_| bad("the session timing overflows u64"))?;
+                timings.push((name, us));
+            }
+            Ok(Outcome::Ok(Report {
+                outputs,
+                reads,
+                timings,
+            }))
         }
         other => Err(bad(&format!("unknown outcome `{other}`"))),
     }
@@ -425,12 +457,23 @@ mod tests {
         let outcome = Outcome::Ok(Report {
             outputs: vec![PathBuf::from("out/liblibb.rlib")],
             reads: reads.clone(),
+            timings: vec![
+                ("vfs_materialize".to_owned(), 12),
+                ("session_wall".to_owned(), 34),
+            ],
         });
         let round = roundtrip_outcome(&outcome);
         match round {
             Outcome::Ok(report) => {
                 assert_eq!(report.outputs, vec![PathBuf::from("out/liblibb.rlib")]);
                 assert_eq!(report.reads.key(), reads.key());
+                assert_eq!(
+                    report.timings,
+                    vec![
+                        ("vfs_materialize".to_owned(), 12),
+                        ("session_wall".to_owned(), 34)
+                    ]
+                );
             }
             Outcome::Fallback(_) | Outcome::Err(_) => {
                 panic!("the ok outcome lost its body")
