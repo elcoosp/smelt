@@ -1,12 +1,12 @@
 # SMELT-CORE status handoff
 
 Machine-readable reconciliation handoff so the next session does not re-audit
-W00–W46. Base commit: `117e036bb41650ac802f013179f703552680550e`
-(2026-12-14; advanced from `ea737b5a968172945ad02c8d7cb0fcaa9c5c7c76` by this
-delivery's front-matter ratchet — main already carried the W40/W41 delivery
-(merged main @ `117e036`, the squashed `feat: smelt-feature-resolution`
-commit on top of the W45 base `ea737b5`), so the base is merged main @
-`117e036`). The §5 per-order markers in `docs/ARCHITECTURE.md` carry the
+W00–W46. Base commit: `956fadfc1f8fd144595303cf7bfd11c7c4346377`
+(2026-12-14; advanced from `117e036bb41650ac802f013179f703552680550e` by this
+delivery's front-matter ratchet — main already carried the W42 delivery
+(merged main @ `956fadf`, the registry proc-macro host path and its
+acceptance on top of the W40/W41 base `117e036`), so the base is merged main
+@ `956fadf`). The §5 per-order markers in `docs/ARCHITECTURE.md` carry the
 2026-12-13 Phase P8 authored snapshot (W35–W39, acceptance lines verbatim
 from the authoring) plus the Phase P9 authored snapshot (W40–W42); this
 table is the live truth. "stale-plan-done" =
@@ -55,9 +55,55 @@ NOT-STARTED/IN-PROGRESS (the drift the §5 front-matter ratchet closes).
 | **W40** | **DONE (this session)** | this PR | 2026-12-14 | feature resolution beyond first-order folding (§5 Phase P9): ingest parses the FULL feature model — `[features]` values, `optional = true`, `dep:`/`x/y`/`x?/y` spellings (`FeatureDep`, `crates/smelt-cas/src/ingest.rs`), `required-features` on targets — and the resolver (`resolve_features`) unifies features across the closure as a fixpoint over every manifest's requests + each package's own `[features]` expansion (defaults, implicit optional-dep features, weak-dep conditionals), refusing unknown feature references the way cargo errors. The resolved set folds into the unit key AND the rustc argv (`--cfg feature="…"`, two-token, `rustc_args`) AND the record's `Flags` read (the sched fold). Optional deps gate edges only when activated; disabled-optional edges vanish (the flip's reach). The closure's registry manifests join the ingest when the cache carries them (best-effort, never a neighbor guess); registry-sourced packages are never workspace roots (the build-dep closure's crates stay out of the graph slice). Acceptance: a fixture closure with optional/default features builds cold through real workers (the compile-or-fail gated fns PROVE the cfg reached the argv), no-ops warm, and a feature flip rebuilds exactly its reach (INV-04) — `crates/smelt-driver/tests/m9_feature_resolution.rs` (4, planted control: a record whose Flags coverage dropped the feature axis is detected as a stale-output violation and rebuilt) + ingest-level `crates/smelt-cas/tests/feature_resolution.rs` (7: the closure fixpoint, weak-dep both worlds, dep:-vs-implicit, the flip's key reach, disabled-optional edges, required-features skip, unknown-refusal); bench `crates/smelt-cas/benches/feature_resolution.rs` (the 24-link `dep:`-chain closure, 303 µs/ingest avg, every leaf activated), example `crates/smelt-cas/examples/feature_demo.rs`. The rg ruling's W40 boundary flips toward resolved (W42 still refuses the rg BUILD at the registry proc-macro boundary) |
 | **W41** | **DONE (this session)** | this PR | 2026-12-14 | multi-version registry closure (§5 Phase P9): the one-name-per-build refusal is LIFTED — the graph's edges bind a dependency by its resolved (package, version) (never the first unit answering to the name), each member's declared `path` names the tree its resolved version builds from (`DepSpec.path` + the fixture's `path_of` map; two members naming one (package, version) at different paths refuse), and a crate-name-collided lib unit's artifacts disambiguate with a stable per-unit suffix — `-C metadata=<8-hex of package+version+features>` (rustc's StableCrateId cannot collide, the W38 probe bug's shape) + `-C extra-filename=<suffix>` (the emitted `lib<name>-<suffix>.rlib`/`.rmeta` match the record's paths); non-collided units keep byte-identical argv. `resolve_lock`'s ambiguity refusal names every resolved version. Acceptance: a fixture pinning two versions of one crate builds cold (both suffixed rlibs land, the compile-or-fail fns prove each consumer bound its OWN version), no-ops warm, editing ONE version rebuilds exactly its own consumer — `crates/smelt-driver/tests/m9_multiversion.rs` (3); the neighbor-version planted control refuses naming the versions (the repinned-lock test); the build-dep walk's one-name refusal (build_script.rs) stays its own seam (named residual, W33's precedent) |
 | **W42** | **DONE (this session)** | this PR | 2026-12-14 | registry proc-macro crates through the W34 host path (the W34/W36 seams composed, no new engine): `proc_macro::discover` extends to REGISTRY-sourced closure members — the pinned cache tree's `[lib] proc-macro = true` manifest is the recognition input (`registry_cache_sources` + `decide_registry_source`, the W36/W44 resolution, never a neighbor guess; the cache-tree manifest the lock never pins refuses; the W36 name-keyed lib-name precedent holds), the crate's source + manifest join the arena under the W36 registry prefix (`<package>-<version>/…`), and the compiled host dylib passes to consumers as `--extern` (the fixture's consumer INVOKES the macro — the compile-or-fail proof). Keying is (package, version) end to end: the prior ledger slot, the version-suffixed host dylib path (`lib<crate>-<version>.so`), the plans map, the consumer fold (each dep edge binds its OWN resolved version — the W41 edge rule), and the report row carries the resolved version. The per-manifest edition rides the macro compile's argv (`--edition=<the resolved manifest>` — the W35 rule; the fixture macro is edition 2018). Acceptance: `crates/smelt/tests/m9_registry_proc_macro.rs` (5 — the cold build through the REAL `smelt` binary with a fixture `CARGO_HOME` env-isolated child + hand-written lock (the engine parses the lock by content, cargo never runs), the warm no-op with a byte-identical dylib restore, the cache-tree macro-body edit rebuilding exactly the consumer (the dylib bytes move), the §3.1 checkout-local clause (a manifest-reading registry macro: two byte-identical checkouts derive distinct expansion keys — the ledger's manifest read is asserted before the keys; a plain macro stays content-only, driven in-process where the shared compile CWD keeps the dylib bytes identical across roots — a `smelt build` child embeds the root's DWARF `comp_dir`, a rustc artifact the keying never names), the planted control: a read dropped from the recorded ledger fires `SandboxViolation::MissedRead`); example `crates/smelt-driver/examples/registry_proc_macro_demo.rs` (the cold/warm/edit/checkout-local walk); the discovery + slice exclusion extracted (`pool.rs::proc_macro_slice`, no allow). The rg ruling's W42 boundary flips toward resolved for the fixture closure; the rg BUILD's residual AT THIS BOUNDARY is named, not faked: a macro crate with its OWN registry dependencies (serde_derive's syn/quote/proc-macro2 shape) joins those `--extern`s through a further seam (the W34 compile job carries the macro's source + manifest only), and multi-file macro trees likewise ride that seam. Next eligible: **W46** |
-| **W46** | AUTHORED (queued — **next eligible**) | §5 Phase P9 | 2026-12-14 | covered-unit stock-session elimination + warm FE red-green reuse (the W45 measured residual: the two §2.4.5 stock rustc sessions ~1.4–1.6 s + the §8 decode floor) — the queue is now **W46** (W40/W41/W42 DONE above); next eligible: **W46** |
+| **W46** | **DONE (this session)** | this PR | 2026-12-14 | covered-unit stock-session elimination + FE warm red-green reuse (§5 Phase P9) — **NOUN A · the linked ingots are the artifact of record (the W16-gate wiring):** the build path consumes the linked ingot when the D-04 coverage telemetry vouches a FULL-coverage emit: the backend writes the covered-emit record (`Tag::CoveredEmit`, `crates/smelt-codegen/src/handle.rs`, `crates/smelt-cas/src/ingot.rs::covered_emit_key`) — the content key of the identity derivation the emit's `Tag::IngotIndex` belongs to — beside every full emit, and the driver's gate (`covered_vouch` + `resolve_covered_pending`, `crates/smelt-driver/src/sched.rs`) links the emitted ingots through the REAL W16 seam (`smelt_image::link_crate_ingots` over the cycle's shared dev image, crates in schedule order so a cross-crate call's relocation patches the dependency's published GOT entry) and exports the binding table as the unit's artifact of record (`Tag::IngotLink`, byte-identical across checkouts, the reuse gate's vouched primary output). A fully covered closure's build issues ZERO stock CG sessions; partial coverage keeps the measured stock fallback; a covered unit whose downstream is stock-bound (a bin, an uncovered lib — across generations too: the reuse resolution's inherited covered closes flip back the same way) keeps its own re-invocation (the demand propagation, reverse-topo); a link failure (an extern-C native the emitted set cannot bind — the m7 cc-native fixture's own shape) degrades the unit to stock honestly (R5's shape), never a half-linked record. **NOUN B · the FE warm session red-green reuses the incremental dep-graph:** the §2.4.5 attempt aborted before rustc's end-of-session save, so the graph died every session; the backend now saves at the codegen boundary (after the queries, before any diagnostic — the save refuses a session that carries errors) AND publishes the session directory (the `-working`→`-final` rename `find_source_directory` requires — `finalize_incremental_session`, `crates/smelt-codegen/src/backend.rs`), so a warm FE attempt re-opens the graph its predecessor saved and re-typecks only the edited body's queries. **INV-12 rows (this host, 2 vCPU, dev class, the 193-body two-crate covered fixture, the coordinator-observed FE window = dispatch→committed metadata):** the cold full-re-typeck arm **143 916 µs** → the warm red-green arm **72 088 µs (−50.0 %)**; the planted lost-graph regression arm (the plugin store deleted + a fresh edit) returns to **137 097 µs** — the detector (warm < lost) fires. The bench (`crates/smelt-driver/benches/covered_unit.rs`) recorded the same shape at 96 bodies: cold window 62 462 µs → warm 56 097 µs, the warm NO-OP cycle at **2.89 ms** whole-cycle. The §8 decode floor (R4, ~700 µs class) stays the named honest residual inside stock rustc. Acceptance: `crates/smelt-driver/tests/m9_covered_unit_artifact.rs` (6 — zero-CG + artifact, the consumer decode + the m3 execution proof through the artifact, the partial-coverage stock control, the stale-index control, the cross-checkout byte identity, the warm no-op) + `crates/smelt-driver/tests/m9_fe_red_green_reuse.rs` (3 — the save publishes, the red-green drop + INV-04, the lost-graph detector); bench `crates/smelt-driver/benches/covered_unit.rs`; example `crates/smelt-driver/examples/covered_unit_artifact_demo.rs`. The queue is **W47** (authored in §5's P9 ratchet from the W42 residual: the registry proc-macro's own registry deps + multi-file macro trees); next eligible: **W47** |
 
-## This session's contribution (base `117e036bb41650ac802f013179f703552680550e`, 2026-12-14)
+## This session's contribution (base `956fadfc1f8fd144595303cf7bfd11c7c4346377`, 2026-12-14)
+
+- **W46 · Covered-unit stock-session elimination + FE warm red-green
+  reuse (§5 Phase P9) — DONE, tests first.** Both nouns rode failing
+  tests quoting the plan lines (the W46 order + §2.4.5's own "the stock
+  rlib remains the artifact of record until W16 links ingots" clause this
+  order supersedes for covered units), red against main's shape (the
+  stock CG dispatched for every covered unit; no dep-graph survived any
+  attempt), then green:
+  - **NOUN A (the W16-gate wiring).** The gate vouches the FULL-coverage
+    emit (covered-emit record ↔ live identity record content key ↔ the
+    ingot index — a stale index never passes), computes the stock demand
+    over the graph (reverse-topo; bins and uncovered libs demand their
+    deps' rlibs transitively), parks the covered units at the FeCommitted
+    gate, and at the FE wave's end closes the demand-free ones on the
+    REAL image link (the cycle's shared dev image, schedule order) while
+    the demanded ones queue the measured stock re-invocation. The
+    exported binding table (`lib<name>.ingot-link`) is the record's
+    primary output — restore/reuse vouch it by content, the warm cycle
+    no-ops on it, and two checkouts derive byte-identical files. Two
+    real bugs the TDD caught: the mid-flight metadata commit advanced the
+    stage before the outcome set the coverage flag (a covered unit's CG
+    queued while `covered` was still None — the park now waits for the
+    attempt's outcome), and a reused covered unit carried no covered
+    flag (the later generation's stock-bound consumer stalled — the
+    reuse resolution now carries the flag and flips the inherited close
+    the same way). The link-failure degradation (R5) keeps the m7
+    cc-native fixtures green: a body whose calls reach an extern-C native
+    cannot bind in the image, the unit takes the stock path, and the
+    demand cascade flips its covered deps with it.
+  - **NOUN B (the FE red-green reuse).** The attempt's dep-graph and
+    query cache now survive: `tcx.finish()` at the codegen boundary (the
+    pinned nightly's own end-of-session save; the save refuses an
+    erroneous session, so it runs before any diagnostic) plus the
+    `-working`→`-final` publish rename the abort skipped. The warm
+    edited cycle's FE window (the coordinator-observed dispatch→commit
+    window; the Fallback outcome carries no worker timings, so the wire's
+    `session_wall` row cannot stand in) measured −50.0 % against the
+    cold arm, and the planted lost-graph control returns the wall to the
+    full-re-typeck scale — the detector has teeth.
+- **Gates (this session, base `956fadf`).** fmt green; clippy pedantic
+  zero; allow-scan empty; the FULL workspace suite run to completion (RC
+  0, every leg incl. the CORPUS-50 legs) + the bench leg to completion;
+  ship validate exit 0 (the delivery's union-exact manifest below in
+  `.github/`).
+
+## Prior session's contribution (base `117e036bb41650ac802f013179f703552680550e`, 2026-12-14)
 
 - **Obligation 0 · the W40/W41 handoff completed FIRST (the prior
   delivery's gates were unconfirmed).** The tree (main @ `117e036`, the
