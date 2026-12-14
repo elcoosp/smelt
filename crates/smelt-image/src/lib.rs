@@ -104,7 +104,10 @@ pub mod release;
 pub mod reload;
 pub mod unwind;
 
-pub use link::{CrateLink, IngotBinding, LinkError, dev_image, dev_image_for, link_crate_ingots};
+pub use link::{
+    CrateLink, IngotBinding, LinkError, decode_crate_link, dev_image, dev_image_for,
+    encode_crate_link, host_isa, link_crate_ingots,
+};
 pub use release::{ReleaseLink, link_release};
 pub use reload::{CrateReload, LinkedKeys, reload_crate_ingots};
 pub use smelt_cas::Isa;
