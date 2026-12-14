@@ -176,7 +176,11 @@ fn a_fixture_pinning_two_versions_of_one_crate_builds_and_noops_warm() {
         .unwrap()
         .filter_map(|entry| {
             let name = entry.unwrap().file_name().to_string_lossy().to_string();
-            (name.starts_with("libdup") && name.ends_with(".rlib")).then_some(name)
+            (name.starts_with("libdup")
+                && std::path::Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib")))
+            .then_some(name)
         })
         .collect();
     assert_eq!(
