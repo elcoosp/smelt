@@ -1,13 +1,12 @@
 # SMELT-CORE status handoff
 
 Machine-readable reconciliation handoff so the next session does not re-audit
-W00–W45. Base commit: `aaf83ee0b75f8307a6792346b6c7850e8a7f7057`
-(2026-12-14; advanced from `ae831253bf1c609411289beca68860af62444ebd` by this
-delivery's front-matter ratchet — main already carried the four newest-first
-fixes the W43-correctness delivery shipped (the harness selection key,
-`sess.is_test_crate()`, the append-persist commit path, the newest
-duplicate-claim resolution), so the base is merged main @ `aaf83ee`, which
-carries the W43/W44 work and the W43-correctness fixes). The §5 per-order markers in `docs/ARCHITECTURE.md` carry the
+W00–W45. Base commit: `ea737b5a968172945ad02c8d7cb0fcaa9c5c7c76`
+(2026-12-14; advanced from `aaf83ee0b75f8307a6792346b6c7850e8a7f7057` by this
+delivery's front-matter ratchet — main already carried the W45 delivery's 31
+commits (the resident `BuildSession` store+pool, the per-cycle `CycleRow`
+rows, `m9_plugin_warm_speed`, and the four restored vendored-cc target files),
+so the base is merged main @ `ea737b5`). The §5 per-order markers in `docs/ARCHITECTURE.md` carry the
 2026-12-13 Phase P8 authored snapshot (W35–W39, acceptance lines verbatim
 from the authoring) plus the Phase P9 authored snapshot (W40–W42); this
 table is the live truth. "stale-plan-done" =
@@ -53,11 +52,61 @@ NOT-STARTED/IN-PROGRESS (the drift the §5 front-matter ratchet closes).
 | **W43-correctness** | **DONE (this session)** | this PR | 2026-12-14 | the two red legs the W43 delivery shipped are GREEN, and the newest-first regression is root-caused and fixed WITHOUT surrendering the −92.1 % win: (1) every `FileStore::commit` did a whole-file `committed_tip` re-read + a join-gated `merge_tip` + a **truncating whole-file persist** of the writer's own arena — a concurrent writer's committed delta whose KEYS the stale writer already carried (the restated-key shape, join count zero) was erased by the persist, and the reader served a stale record (m5_selection's diff audit: `+[] -[]`, deterministic); (2) `committed_chain`'s slot-claim resolution matched the FIRST walked segment with the claimed (len, CRC32C) — concurrent workers re-commit byte-identical segments (the unchanged guard's snapshot misses the predecessor's commit), and the first-match resolution truncated the chain at the OLDER duplicate, blinding every later commit (the m5 flow's exact shape, proven by the recorded-chain dump: both lib records present, build 2's binding `4ddb111c…` excluded by the truncation); (3) the harness `--test` sessions' selection records rode the LIB record's key — the next warm run's changed-set read diffed harness-vs-lib bindings and reran the whole suite ("changed code identities: 13", "0 stored"); (4) `persist_commit` truncated the file to the writer's view — the merge classes committed over a stale arena and a torn head reset the whole store. FIXES: the commit path rides the watermark-bounded `adopt_concurrent` (the concurrent tail joins the arena as BYTES); the claim resolves to the NEWEST matching segment; `merge_tip` stages every tip record the staged set lacks (the rare merge classes); the harness records write under `harness_selection_key` (the lib record stays the changed set's current side); `persist_commit` APPENDS the delta and writes the slots in place (a partial write costs the tail — the walk rolls back, never a store reset), and the merge classes rebuild from the file's actual bytes. Planted controls: `a_stale_writer_s_commit_never_erases_a_concurrent_restated_record` (file) and `a_duplicate_segment_never_blinds_records_committed_after_the_original` (engine) fire; the tear lever and the per-record CRC keep their teeth; the W14 witness and all-P shaping unchanged. m5_selection, m8_bin_targets (7/7), m5_test_cli green under the workspace run |
 | **W45** | **DONE (this session)** | this PR | 2026-12-14 | plugin-path warm-edit at speed-of-light (§5 Phase P9): the per-cycle wall ISOLATED (the row carries one row per measured cycle — never the 278 s whole-probe wall standing in) and the dominant cost fixed with the REAL driver change the plan mandates — the resident warm path ([`BuildSession`], `crates/smelt-driver/src/pool.rs`): the open store + live worker pool reused across warm edits, no per-cycle re-open/re-materialize. **INV-12 rows (this host, 2 vCPU, dev class, CORPUS-50 `--warm-crates 50 --warm-loc 10000`, warmups 1 + reps 5, INV-04 clean 1 unit rebuilt every cycle):** the plugin BEFORE (one-shot `run_build` per cycle) p50 **2 630 916 µs** / p99 2 950 318 µs — the per-cycle breakdown proves the root cause (`store_open` 565–1 026 ms per cycle: the structural open the plan names at 0.83 s; `session_walls` ~1.3–1.46 s: the FE plugin attempt + the CG stock re-invocation) — the AFTER (resident) p50 **2 020 796 µs** / p99 2 145 819 µs (**−23.2 %**, Δ 610 120 µs): every AFTER cycle's `store_open` phase ABSENT (≈0 — the open store reused, the 0.83 s open eliminated from the warm cycle) and the residual honestly at the two stock rustc sessions the §2.4.5 two-phase design rides (`session_walls` 1.41–1.58 s of the 2.02 s wall) + the fallback-driven worker respawn (~12 ms); the STOCK row measured the same elimination: BEFORE p50 1 291 082 µs → AFTER **524 919 µs** (**−59.3 %**, Δ 766 163 µs; −77.6 % under the W43 AFTER² 2.34 s row — the stock wall now sits at the rustc-session scale alone). Forge coverage measured through the plugin's own running counters (the per-cycle emit/fallback evidence): on the plan's covered-arm shape (`-Cdebug-assertions=no`, the m2 acceptance's own precedent) the edited leaf emits per cycle (ingot-write counter ticks; 2/2 covered); on the corpus's default-dev-flags shape the checked MIR ops refuse and the row records it honestly (0/5 covered, the fallback counter ticks — never relabeled); every plugin-attempted cycle re-invokes stock for the artifact of record (§2.4.5, until W16 links ingots). The dep-metadata decode floor (§8 R4) stays named: the CAS bridge journaled 3–6 serves per cycle (one memcpy each); the CStore decode inside the sessions is inherent to stock rustc and is accounted, not faked away. Acceptance: `crates/xtask/tests/m9_plugin_warm_speed.rs` (4 — the per-cycle isolation through the REAL binary, the resident reuse (open phase ≈0 per cycle), the Forge covered/refused split both arms, the §4.3 warmup pin), bench `crates/xtask/benches/plugin_warm_speed.rs`, example `crates/xtask/examples/plugin_warm_speed_demo.rs`; the planted control pins a per-cycle re-open regression (the BEFORE rows carry the `store_open` rows the resident rows must never show). The queue is now **W40 → W41 → W42**; next eligible: **W40** |
 | **W44** | **DONE (this session)** | this PR | 2026-12-14 | registry closure materialization: `xtask corpus rg` materializes the pinned ripgrep revision (4649aa97, 213 files, tree key recorded) AND populates the EXACT locked closure through the real cargo fetch edge (`cargo fetch --locked`; aho-corasick 1.1.3 landed in the cache beside 1.1.5 — never a neighbor guess, the receipt carries the fetch outcome); the closure ruling **flipped refuse → resolved** (all 51 registry packages resolve; the next boundaries named: proc-macro crates [serde_derive] = W42, feature resolution = W40); the fixture pinning the exact fetched versions builds cold + no-ops warm and the neighbor-version control refuses naming both (m9_registry_materialization, 2/2) |
-| **W40** | AUTHORED (queued — **next eligible**) | §5 Phase P9 | 2026-12-13 | feature resolution — the named boundary the W44 ruling names precisely; the queue is now W40 → W41 → W42 (W45 DONE above) |
-| **W41** | AUTHORED (queued) | §5 Phase P9 | 2026-12-13 | multi-version registry closure (the W33 build-dep precedent) |
-| **W42** | AUTHORED (queued) | §5 Phase P9 | 2026-12-13 | registry proc-macro crates through the W34 host path |
+| **W40** | **DONE (this session)** | this PR | 2026-12-14 | feature resolution beyond first-order folding (§5 Phase P9): ingest parses the FULL feature model — `[features]` values, `optional = true`, `dep:`/`x/y`/`x?/y` spellings (`FeatureDep`, `crates/smelt-cas/src/ingest.rs`), `required-features` on targets — and the resolver (`resolve_features`) unifies features across the closure as a fixpoint over every manifest's requests + each package's own `[features]` expansion (defaults, implicit optional-dep features, weak-dep conditionals), refusing unknown feature references the way cargo errors. The resolved set folds into the unit key AND the rustc argv (`--cfg feature="…"`, two-token, `rustc_args`) AND the record's `Flags` read (the sched fold). Optional deps gate edges only when activated; disabled-optional edges vanish (the flip's reach). The closure's registry manifests join the ingest when the cache carries them (best-effort, never a neighbor guess); registry-sourced packages are never workspace roots (the build-dep closure's crates stay out of the graph slice). Acceptance: a fixture closure with optional/default features builds cold through real workers (the compile-or-fail gated fns PROVE the cfg reached the argv), no-ops warm, and a feature flip rebuilds exactly its reach (INV-04) — `crates/smelt-driver/tests/m9_feature_resolution.rs` (4, planted control: a record whose Flags coverage dropped the feature axis is detected as a stale-output violation and rebuilt) + ingest-level `crates/smelt-cas/tests/feature_resolution.rs` (7: the closure fixpoint, weak-dep both worlds, dep:-vs-implicit, the flip's key reach, disabled-optional edges, required-features skip, unknown-refusal); bench `crates/smelt-cas/benches/feature_resolution.rs` (the 24-link `dep:`-chain closure, 303 µs/ingest avg, every leaf activated), example `crates/smelt-cas/examples/feature_demo.rs`. The rg ruling's W40 boundary flips toward resolved (W42 still refuses the rg BUILD at the registry proc-macro boundary) |
+| **W41** | **DONE (this session)** | this PR | 2026-12-14 | multi-version registry closure (§5 Phase P9): the one-name-per-build refusal is LIFTED — the graph's edges bind a dependency by its resolved (package, version) (never the first unit answering to the name), each member's declared `path` names the tree its resolved version builds from (`DepSpec.path` + the fixture's `path_of` map; two members naming one (package, version) at different paths refuse), and a crate-name-collided lib unit's artifacts disambiguate with a stable per-unit suffix — `-C metadata=<8-hex of package+version+features>` (rustc's StableCrateId cannot collide, the W38 probe bug's shape) + `-C extra-filename=<suffix>` (the emitted `lib<name>-<suffix>.rlib`/`.rmeta` match the record's paths); non-collided units keep byte-identical argv. `resolve_lock`'s ambiguity refusal names every resolved version. Acceptance: a fixture pinning two versions of one crate builds cold (both suffixed rlibs land, the compile-or-fail fns prove each consumer bound its OWN version), no-ops warm, editing ONE version rebuilds exactly its own consumer — `crates/smelt-driver/tests/m9_multiversion.rs` (3); the neighbor-version planted control refuses naming the versions (the repinned-lock test); the build-dep walk's one-name refusal (build_script.rs) stays its own seam (named residual, W33's precedent) |
+| **W42** | AUTHORED (queued — **next eligible**) | §5 Phase P9 | 2026-12-13 | registry proc-macro crates through the W34 host path — the LAST boundary still refusing the rg BUILD (serde_derive) |
+| **W46** | AUTHORED (queued, AFTER W42) | §5 Phase P9 | 2026-12-14 | covered-unit stock-session elimination + warm FE red-green reuse (the W45 measured residual: the two §2.4.5 stock rustc sessions ~1.4–1.6 s + the §8 decode floor) — the queue is **W40 → W41 → W42 → W46** (W40/W41 DONE above); next eligible: **W42** |
 
-## This session's contribution (base `aaf83ee0b75f8307a6792346b6c7850e8a7f7057`, 2026-12-14)
+## This session's contribution (base `ea737b5a968172945ad02c8d7cb0fcaa9c5c7c76`, 2026-12-14)
+
+- **W40 · Feature resolution (§5 Phase P9) — DONE, tests first.** The
+  failing tests quoted the plan line and exercised the REAL interface
+  (7 ingest-level + 4 real-binary), red against the first-order fold, then
+  green: the full feature model parses (`FeatureDep`, `optional`,
+  `required-features`), the resolver unifies across the closure as a
+  fixpoint (requests seed from every manifest; each package's enabled set
+  expands through its own `[features]` — plain names, `dep:` suppression,
+  `x/y` activation, the weak `x?/y` conditionals — until convergence, with
+  unknown references refusing the way cargo errors), the resolved set folds
+  into the unit key, the rustc argv (`--cfg feature="…"`, cargo's two-token
+  spawn shape), and the record's `Flags` read; optional deps gate edges only
+  when activated; `required-features` skip targets. The fixture flip proves
+  the reach (INV-04): app + core rebuilt, the untouched sibling warm; the
+  planted control (a record whose Flags coverage dropped the feature axis —
+  the shape a unit key that forgets features leaves behind) is detected as
+  a stale-output violation and rebuilt.
+- **W41 · Multi-version registry closure (§5 Phase P9) — DONE.** Edges bind
+  by (package, version); the declared `path` names each version's tree; the
+  collision map suffixes collided lib units (`-C metadata` + `-C
+  extra-filename`); the one-name-per-build lib refusal is lifted (the exe
+  refusal stays); `resolve_lock` names every resolved version in its
+  ambiguity refusal. The two-version fixture builds cold, no-ops warm, and
+  the one-version edit rebuilds exactly its own consumer; the repinned
+  neighbor lock refuses naming the versions.
+- **Two pre-existing-shaped red legs the W40 registry-manifest join
+  surfaced — both root-caused and fixed.** (1) Registry manifests joining
+  the ingest made registry-sourced packages workspace ROOTS, so a
+  build-dependency closure's crates (find-msvc-tools) entered the graph
+  slice and the FE plugin attempt fatally refused std-SIMD monomorphizations
+  (`sse` target feature) that the build-dep path never exercised — fixed:
+  workspace roots are the checkout's packages (cargo's member rule: a
+  registry-sourced row is never a root; registry units join the schedule
+  only through consumer edges). (2) A manifest's optional dependency the
+  lock never resolved (the vendored cc's `jobserver` under the fixture's
+  defaults) refused the whole build — fixed: cargo locks an optional dep
+  only when some feature set enables it, so an unresolvable optional dep is
+  out of this closure (skipped, never a guessed node). m7_registry_build_dep
+  5/5 and m8_registry_closure 3/3 green after; the plugin-coverage boundary
+  the find-msvc-tools crash exposed (a plugin-attempted unit's hard
+  `sse` fatal vs the graceful mini-ABI fallback) is recorded as a W45/D-04
+  observation, not this row's work.
+- **Gates (this session, base `ea737b5`).** fmt --all --check green;
+  clippy `-D warnings -W clippy::pedantic` zero warnings (the new helpers
+  extracted, no allow); allow-scan empty (theINV-01 core-dump debris
+  removed, gitignored); the FULL workspace suite and the bench leg run to
+  completion below.
+
+## Prior session's contribution (base `aaf83ee0b75f8307a6792346b6c7850e8a7f7057`, 2026-12-14)
 
 - **W45 · Plugin-path warm-edit at speed-of-light (§5 Phase P9) — DONE,
   measurement first.**

@@ -487,6 +487,10 @@ struct SliceUnit {
     graph_index: usize,
     package: String,
     name: String,
+    /// W41: the artifact suffix for a crate-name-collided lib unit
+    /// (`-<8 hex>`); empty for every unit whose name is unique in the
+    /// slice — its artifacts stay unsuffixed.
+    disambiguator: String,
     unit_key: Key,
     profile: Profile,
     /// The unit's target kind (W37): a lib rides the full two-phase FE/CG
@@ -524,12 +528,14 @@ impl SliceUnit {
     /// The artifact path the record keeps: the out dir's canonical name —
     /// `lib<name>.rlib` for a lib, the extension-free executable named
     /// after the crate name for a bin (rustc's `--crate-type=bin
-    /// --emit=link` output).
+    /// --emit=link` output). W41: a crate-name-collided lib unit's
+    /// artifacts carry the per-unit suffix, so two versions of one package
+    /// write distinct files.
     fn rlib_path(&self, out_dir: &Path) -> PathBuf {
         if self.kind == TargetKind::Bin {
             out_dir.join(&self.name)
         } else {
-            out_dir.join(format!("lib{}.rlib", self.name))
+            out_dir.join(format!("lib{}{}.rlib", self.name, self.disambiguator))
         }
     }
 
@@ -907,6 +913,11 @@ fn build_slice(pass: &BuildPass<'_>) -> Vec<SliceUnit> {
                 graph_index: index,
                 package: unit.package.clone(),
                 name: unit.name.clone(),
+                disambiguator: pass
+                    .unit_disambiguators
+                    .get(&index)
+                    .cloned()
+                    .unwrap_or_default(),
                 unit_key: unit.key,
                 profile: unit.profile,
                 kind: unit.kind,
@@ -1125,6 +1136,20 @@ fn assemble_current(pass: &BuildPass<'_>, slice: &[SliceUnit], position: usize) 
         joined_args.extend_from_slice(arg.as_bytes());
         joined_args.push(b'\n');
     }
+    // W40: the resolved feature set rides the `Flags` group in the exact
+    // spelling `rustc_args` gives the argv — `--cfg feature="…"` per
+    // enabled feature — so a record whose feature coverage dropped (the
+    // shape a unit key that forgets features would leave behind) is a
+    // stale-output violation the read-list diff detects even when the unit
+    // key survived.
+    let unit_features = &pass.graph.units()[unit.graph_index].features;
+    for feature in unit_features {
+        // The same two-token spelling `rustc_args` gives the argv, hashed
+        // together — the coverage and the compile cannot drift apart.
+        let cfg = format!("--cfg\nfeature=\"{feature}\"");
+        joined_args.extend_from_slice(cfg.as_bytes());
+        joined_args.push(b'\n');
+    }
     // The compile's `--edition` rides the Flags group (W35): the edition is
     // a compiler flag the record must cover, and for a registry-resolved
     // unit (W36) it is a build-time resolution — the cache-tree manifest's
@@ -1303,14 +1328,43 @@ impl SliceUnit {
 /// per joint unit closes it by construction; the plugin build keeps its
 /// two-phase split (the attempt falls back, the CG re-invocation is the
 /// artifact of record).
+/// The W41 disambiguation flags: a collided unit's compile carries
+/// `-C metadata` (rustc derives the crate's StableCrateId from it — two
+/// same-named crates must not collide inside a session's metadata, the
+/// exact shape the W38 mid-flight-probe bug pinned at width ≥ 2) and
+/// `-C extra-filename` (the emitted `lib<name>-<suffix>.rlib`/`.rmeta`
+/// filenames match [`SliceUnit::rlib_path`]). An empty suffix carries no
+/// flags — every non-collided unit's argv is byte-identical to the
+/// pre-W41 shape.
+fn disambiguation_args(suffix: &str) -> Vec<String> {
+    if suffix.is_empty() {
+        return Vec::new();
+    }
+    let hash = suffix.trim_start_matches('-');
+    vec![
+        "-C".to_owned(),
+        format!("metadata={hash}"),
+        "-C".to_owned(),
+        format!("extra-filename={suffix}"),
+    ]
+}
+
 fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
     let unit = &pass.graph.units()[pass.slice_units[position]];
     let sources = &pass.unit_sources[&pass.slice_units[position]];
     let primary = &pass.unit_primary[&pass.slice_units[position]];
-    let rlib = pass.out_dir.join(format!("lib{}.rlib", unit.name));
+    let disambiguator = pass
+        .unit_disambiguators
+        .get(&pass.slice_units[position])
+        .cloned()
+        .unwrap_or_default();
+    let rlib = pass
+        .out_dir
+        .join(format!("lib{}{disambiguator}.rlib", unit.name));
     let rmeta = rmeta_of(&rlib);
     let dep_pairs = dep_pairs_of(pass, position);
     let mut args = rustc_args(unit, primary, &dep_pairs, pass.out_dir, "link,metadata");
+    args.extend(disambiguation_args(&disambiguator));
     args.extend(pass.request.flags.iter().cloned());
     Pending {
         position,
@@ -1345,15 +1399,23 @@ fn cg_job(pass: &BuildPass<'_>, position: usize) -> Pending {
     let unit = &pass.graph.units()[graph_index];
     let sources = &pass.unit_sources[&graph_index];
     let primary = &pass.unit_primary[&graph_index];
+    let disambiguator = pass
+        .unit_disambiguators
+        .get(&graph_index)
+        .cloned()
+        .unwrap_or_default();
     let (artifact, outputs) = if unit.kind == TargetKind::Bin {
         let exe = pass.out_dir.join(&unit.name);
         (exe.clone(), vec![exe])
     } else {
-        let rlib = pass.out_dir.join(format!("lib{}.rlib", unit.name));
+        let rlib = pass
+            .out_dir
+            .join(format!("lib{}{disambiguator}.rlib", unit.name));
         (rlib.clone(), vec![rlib])
     };
     let dep_pairs = dep_pairs_of(pass, position);
     let mut args = rustc_args(unit, primary, &dep_pairs, pass.out_dir, "link");
+    args.extend(disambiguation_args(&disambiguator));
     args.extend(pass.request.flags.iter().cloned());
     Pending {
         position,
@@ -1398,7 +1460,17 @@ fn dep_pairs_of(pass: &BuildPass<'_>, position: usize) -> Vec<(String, PathBuf)>
         .filter_map(|dep| position_of.get(dep).map(|&pos| (dep, pos)))
         .map(|(dep, _pos)| {
             let dep_unit = &pass.graph.units()[*dep];
-            let rlib = pass.out_dir.join(format!("lib{}.rlib", dep_unit.name));
+            // W41: the dep's own suffix — a collided dependency's rlib
+            // carries it, and the `--extern` binding must name the exact
+            // file (the `-L` search would alias the two versions).
+            let suffix = pass
+                .unit_disambiguators
+                .get(dep)
+                .cloned()
+                .unwrap_or_default();
+            let rlib = pass
+                .out_dir
+                .join(format!("lib{}{suffix}.rlib", dep_unit.name));
             (dep_unit.name.clone(), rlib)
         })
         .collect();

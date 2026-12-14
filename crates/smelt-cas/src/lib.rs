@@ -169,8 +169,8 @@ pub use incremental::{
 };
 pub use index::lookup;
 pub use ingest::{
-    DepKind, DepSpec, Edition, Graph, LockDependency, LockPackage, Lockfile, Manifest, Profile,
-    TargetKind, TargetSpec, UNIT_KEY_LABEL, Unit,
+    DepKind, DepSpec, Edition, FeatureDep, Graph, LockDependency, LockPackage, Lockfile, Manifest,
+    Profile, TargetKind, TargetSpec, UNIT_KEY_LABEL, Unit,
 };
 pub use ingot::{
     CrateIngotIndex, INGOT_INDEX_LABEL, Ingot, IngotBuilder, IngotHeader, Reloc, RelocKind,

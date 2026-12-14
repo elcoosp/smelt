@@ -24,7 +24,7 @@
 //! node split, the per-slot deques, the jobserver cap, and the trace
 //! audit; release linking (§2.5.6) stays the row's later slice.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{BufReader, Write};
@@ -36,8 +36,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use smelt_cas::{
-    Class, Edition, Error, FileStore, Graph, Key, Lockfile, Manifest, MappedStore, Phase, Profile,
-    ReadList, Store, Tag, TargetKind, Unit, explain,
+    Class, Edition, Error, FileStore, Graph, Key, LockPackage, Lockfile, Manifest, MappedStore,
+    Phase, Profile, ReadList, Store, Tag, TargetKind, Unit, explain,
 };
 
 use crate::build_script::{self, BuildScriptOutcome};
@@ -913,6 +913,50 @@ impl BuildSession {
             &mut stages,
         )?;
 
+        // W41: the crate-name collision map — two scheduled lib units under
+        // one crate name (semver-incompatible duplicates of one package, or
+        // two dash-normalizing names) disambiguate their artifacts with a
+        // stable per-unit suffix over (package, version, features). Every
+        // non-collided unit stays unsuffixed, so no existing record moves.
+        let mut name_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for &index in build_slice
+            .iter()
+            .filter(|&&index| fixture.graph.units()[index].kind == TargetKind::Lib)
+        {
+            let unit = &fixture.graph.units()[index];
+            *name_counts.entry(unit.name.as_str()).or_default() += 1;
+        }
+        let mut unit_disambiguators: BTreeMap<usize, String> = BTreeMap::new();
+        for &index in build_slice.iter().filter(|&&index| {
+            fixture.graph.units()[index].kind == TargetKind::Lib
+                && name_counts
+                    .get(fixture.graph.units()[index].name.as_str())
+                    .copied()
+                    .unwrap_or_default()
+                    > 1
+        }) {
+            let unit = &fixture.graph.units()[index];
+            let features = unit
+                .features
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\u{1f}");
+            let hash = smelt_cas::Key::domain(
+                "smelt unit metadata 1",
+                &[
+                    unit.package.as_bytes(),
+                    unit.version.as_bytes(),
+                    features.as_bytes(),
+                ],
+            );
+            let hex = hash.as_bytes()[..4]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            unit_disambiguators.insert(index, format!("-{hex}"));
+        }
+
         let pass = BuildPass {
             request,
             graph: &fixture.graph,
@@ -925,6 +969,7 @@ impl BuildSession {
             out_dir: &dirs.out_dir,
             prior_by_unit: prior_by_unit_of(prior.as_ref()),
             plugin: request.plugin.clone().or_else(|| plugin_beside(&driver)),
+            unit_disambiguators: &unit_disambiguators,
         };
         let drive_started = Instant::now();
         let answer = drive_units(&pass, &mut *records, &mut *arena, &mut *pool)?;
@@ -1448,6 +1493,11 @@ pub(crate) struct BuildPass<'a> {
     /// The `-Zcodegen-backend` dylib each stale unit attempts (§2.4.1);
     /// `None` after a recorded fallback fired the stock re-invocation.
     pub plugin: Option<PathBuf>,
+    /// W41: the artifact suffix per collided lib unit (`-<8 hex>`), keyed
+    /// by graph index — two scheduled lib units under one crate name
+    /// disambiguate their `-C metadata` and their output filenames with
+    /// it; every other unit's map entry is absent (unsuffixed artifacts).
+    pub unit_disambiguators: &'a BTreeMap<usize, String>,
 }
 
 /// What one build pass produced: the per-unit outcomes in the schedule's
@@ -1562,32 +1612,14 @@ pub(crate) fn ingest_sources(
         units[index].name = source.crate_name;
     }
 
-    // One crate name links per build: two scheduled LIB units compiling
-    // under the same `--crate-name` collide in the out dir's rlib names
-    // and in the `-L dependency` search — refused, never compiled
-    // half-guessed. The check runs on the RESOLVED names, so two versions
-    // of one package (or two dash-normalizing names) collide here. A
-    // package's own lib+bin pair shares its crate name by cargo's design
-    // and never collides: the artifacts are `lib<name>.rlib` and
-    // `<name>` — different files. Two bin units under one crate name DO
-    // collide (the same executable path) and refuse.
-    let mut seen_names: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
-    for &index in slice
-        .iter()
-        .filter(|&&index| fixture.graph.units()[index].kind == TargetKind::Lib)
-    {
-        let unit = &fixture.graph.units()[index];
-        if let Some((prior_package, prior_version)) =
-            seen_names.insert(unit.name.as_str(), (&unit.package, &unit.version))
-        {
-            return Err(DriverError::Ingest(format!(
-                "the scheduled closure compiles two units under the crate name {} — \
-                 {} {} and {} {} collide in the output dir; one crate name links per \
-                 build",
-                unit.name, prior_package, prior_version, unit.package, unit.version
-            )));
-        }
-    }
+    // W41: two scheduled LIB units under one crate name no longer refuse —
+    // semver-incompatible duplicates of one package are a real closure
+    // shape, and each unit's artifacts disambiguate by a stable per-unit
+    // suffix (`-C metadata` + `-C extra-filename`, the W33 build-dep
+    // precedent), so the `-L dependency` search never aliases them: every
+    // consumer binds its dependency through an exact `--extern` path. Two
+    // bin units under one crate name DO still collide (one executable
+    // path) and refuse.
     let mut seen_exes: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
     for &index in slice
         .iter()
@@ -1693,6 +1725,15 @@ fn resolve_source_root(
     fixture: &Fixture,
 ) -> Result<SourceRoot, DriverError> {
     let unit = &fixture.graph.units()[index];
+    // W41: the declared-path map binds (package, version) to its checkout
+    // tree first — the closure may carry two versions of one package, and
+    // `root/<name>` cannot name both.
+    if let Some(dir) = fixture
+        .path_of
+        .get(&(unit.package.clone(), unit.version.clone()))
+    {
+        return checkout_source_root(unit, dir.clone(), fixture);
+    }
     let package_dir = root.join(&unit.package);
     if package_dir.is_dir() {
         return checkout_source_root(unit, package_dir, fixture);
@@ -2180,6 +2221,11 @@ pub(crate) struct Fixture {
     pub graph: Graph,
     pub lock: Lockfile,
     pub manifest_of: BTreeMap<String, Manifest>,
+    /// W41: the checkout directory each (package, version) resolves to
+    /// through a member's declared `path` — a closure carrying two versions
+    /// of one package resolves each unit's tree through the declaring
+    /// member's path, never a guessed `root/<name>`.
+    pub path_of: BTreeMap<(String, String), PathBuf>,
 }
 
 /// Read the fixture's lockfile and member manifests, ingest the unit graph
@@ -2196,6 +2242,7 @@ pub(crate) fn ingest_fixture(root: &Path) -> Result<Fixture, DriverError> {
     let members = workspace_members(root)?;
     let mut manifests = Vec::new();
     let mut manifest_of = BTreeMap::new();
+    let mut member_dir_of = BTreeMap::new();
     for member in &members {
         let bytes = fs::read(root.join(member).join("Cargo.toml"))
             .map_err(|error| io_error(&format!("{member}/Cargo.toml is missing"), &error))?;
@@ -2203,7 +2250,101 @@ pub(crate) fn ingest_fixture(root: &Path) -> Result<Fixture, DriverError> {
             Manifest::parse(&bytes).map_err(|error| DriverError::Ingest(error.to_string()))?;
         let manifest = with_discovered_bins(root, member, manifest);
         manifest_of.insert(manifest.package.clone(), manifest.clone());
+        member_dir_of.insert(manifest.package.clone(), member.clone());
         manifests.push(manifest);
+    }
+    // W40: the closure's registry manifests join the ingest when the local
+    // cargo registry cache carries them — their `[features]` sections and
+    // dependency declarations are the facts the closure-wide feature
+    // unification must see (a registry package's requests toward its own
+    // deps are invisible to the workspace bytes alone). Best-effort: a
+    // cache cargo never warmed skips silently, and the resolution rides
+    // requests-plus-defaults for those packages — the compile-time
+    // resolution still refuses a missing pinned tree honestly (W36's
+    // machinery); this pass never guesses a neighbor version.
+    for package in &lock.packages {
+        if manifest_of.contains_key(&package.name) {
+            continue;
+        }
+        if !package
+            .source
+            .as_deref()
+            .is_some_and(|source| source.starts_with("registry"))
+        {
+            continue;
+        }
+        let Ok(cache) = build_script::registry_cache_sources(&package.name) else {
+            continue;
+        };
+        let Some(tree) = cache.iter().find(|tree| tree.version == package.version) else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(tree.dir.join("Cargo.toml")) else {
+            continue;
+        };
+        let Ok(manifest) = Manifest::parse(&bytes) else {
+            continue;
+        };
+        if manifest.package == package.name && manifest.version == package.version {
+            manifests.push(manifest);
+        }
+    }
+    // W41: the declared-path map. Every member's dependency declaration
+    // that spells a `path` resolves to its exact lock row (the version
+    // requirement pins when the closure carries two versions of the name);
+    // two members naming one (package, version) with different directories
+    // refuse — the tree would be ambiguous. A declaration the lock does not
+    // resolve (an optional dep the closure never enabled) contributes
+    // nothing.
+    let mut path_of: BTreeMap<(String, String), PathBuf> = BTreeMap::new();
+    for manifest in &manifests {
+        for dep in &manifest.dependencies {
+            let Some(path) = &dep.path else {
+                continue;
+            };
+            let rows: Vec<&LockPackage> = lock
+                .packages
+                .iter()
+                .filter(|row| row.name == dep.name)
+                .collect();
+            let row = match rows.as_slice() {
+                [only] => Some(*only),
+                many => many.iter().copied().find(|row| {
+                    dep.version_request
+                        .as_deref()
+                        .is_some_and(|request| row.version == request)
+                }),
+            };
+            let Some(row) = row else {
+                continue;
+            };
+            // The declared `path` is relative to the DECLARING member's
+            // directory (cargo's rule), not the workspace root. The tree
+            // canonicalizes so the source walk sees a real directory even
+            // through `..` spellings.
+            let member_dir = member_dir_of
+                .get(&manifest.package)
+                .map(|member| root.join(member))
+                .unwrap_or_else(|| root.to_path_buf());
+            let dir = member_dir.join(path);
+            let dir = fs::canonicalize(&dir).unwrap_or(dir);
+            match path_of.entry((dep.name.clone(), row.version.clone())) {
+                std::collections::btree_map::Entry::Occupied(occupied) => {
+                    if occupied.get() != &dir {
+                        return Err(DriverError::Ingest(format!(
+                            "the members declare {} {} at two paths ({} and {}) — the                              resolved tree would be ambiguous",
+                            dep.name,
+                            row.version,
+                            occupied.get().display(),
+                            dir.display()
+                        )));
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(vacant) => {
+                    vacant.insert(dir);
+                }
+            }
+        }
     }
     let graph =
         Graph::ingest(&lock, &manifests).map_err(|error| DriverError::Ingest(error.to_string()))?;
@@ -2211,6 +2352,7 @@ pub(crate) fn ingest_fixture(root: &Path) -> Result<Fixture, DriverError> {
         graph,
         lock,
         manifest_of,
+        path_of,
     })
 }
 
@@ -2239,6 +2381,7 @@ fn with_discovered_bins(root: &Path, member: &str, mut manifest: Manifest) -> Ma
             name: manifest.package.clone(),
             path: None,
             proc_macro: false,
+            required_features: BTreeSet::new(),
         });
     }
     let bin_specs = |path: &str, name: &str| smelt_cas::TargetSpec {
@@ -2246,6 +2389,7 @@ fn with_discovered_bins(root: &Path, member: &str, mut manifest: Manifest) -> Ma
         name: name.to_owned(),
         path: Some(path.to_owned()),
         proc_macro: false,
+        required_features: BTreeSet::new(),
     };
     // The declared bins' resolved roots (a path-less [[bin]] defaults to
     // `src/bin/<name>.rs`) and names — the dedup sets.
@@ -2378,9 +2522,12 @@ fn visit(units: &[Unit], index: usize, done: &mut [bool], order: &mut Vec<usize>
 /// executable after the crate name). The edition is the unit's own (W35:
 /// the manifest's declaration, cargo's 2015 default folded into the unit
 /// key; a registry-resolved unit carries the edition its cache-tree
-/// manifest declares). The source rides under its canonical name — the
-/// compile's inputs are the arena's records, never the checkout's disk
-/// paths.
+/// manifest declares). W40: the resolved feature set rides the argv too —
+/// `--cfg feature="…"` per enabled feature, sorted (the unit's set is a
+/// `BTreeSet`), so the compile sees the cfgs cargo would pass and the unit
+/// key's feature fold matches the compile it names. The source rides under
+/// its canonical name — the compile's inputs are the arena's records,
+/// never the checkout's disk paths.
 pub(crate) fn rustc_args(
     unit: &Unit,
     source: &Path,
@@ -2410,8 +2557,19 @@ pub(crate) fn rustc_args(
         format!("dependency={}", out_dir.display()),
         "-Cdebuginfo=0".to_owned(),
         "-Copt-level=0".to_owned(),
-        source.display().to_string(),
     ];
+    // W40: the resolved feature set rides the argv — `--cfg feature="…"`
+    // per enabled feature, sorted (the unit's set is a `BTreeSet`) — so
+    // the compile sees the cfgs cargo would pass and the unit key's
+    // feature fold matches the compile it names.
+    for feature in &unit.features {
+        // Separate argv entries, exactly as cargo spawns them — the worker
+        // drives rustc's own getopts, which reads the flag and its value
+        // as two tokens.
+        args.push("--cfg".to_owned());
+        args.push(format!("feature=\"{feature}\""));
+    }
+    args.push(source.display().to_string());
     for (name, rlib) in deps {
         args.push("--extern".to_owned());
         args.push(format!("{name}={}", rlib.display()));

@@ -31,14 +31,24 @@
 //!   [`TargetKind::Test`] and [`TargetKind::Bench`] units. A package with no
 //!   manifest in the workspace (a transitive registry crate) treats every
 //!   resolved dependency as normal.
-//! * **Feature folding is first-order**: a package's effective feature set is
-//!   the union of the features every workspace manifest requests for it,
-//!   plus `"default"` when any requester leaves default features on. A
-//!   member with no requesters builds with its defaults (cargo's workspace
-//!   default). Feature requests of the `name/feature` form fold onto
-//!   `name`; the features external packages request of each other are not
-//!   recorded in `Cargo.lock`, so they are out of reach without running
-//!   cargo — the documented boundary of the "by CONTENT" rule.
+//! * **Feature resolution is a closure-wide fixpoint** (W40): a package's
+//!   enabled set is the union of the features every requester requests,
+//!   plus `"default"` when any requester leaves default features on — or
+//!   when nothing requested it (the workspace's own default-feature
+//!   resolution) — expanded through each package's own `[features]` list
+//!   until nothing changes: a plain name enables a declared feature (or
+//!   names an optional dependency's implicit feature), `dep:x` activates
+//!   the optional dependency with the implicit feature suppressed, `x/y`
+//!   activates an optional `x` and requests `y` of it, and `x?/y` requests
+//!   `y` of `x` only when `x` is enabled elsewhere (the weak-dep spelling).
+//!   An optional dependency the resolution never activated gates no
+//!   dependency edge, and a target whose `required-features` are not
+//!   enabled is not a unit at all. A package the workspace carries no
+//!   manifest of rides its requests and defaults alone — its own
+//!   `[features]` section is a manifest byte the graph's inputs do not
+//!   carry (the driver reads the resolved registry trees for that half).
+//!   The resolved set folds into the unit key; the driver spells it into
+//!   the rustc argv (`--cfg feature="…"`) and the record's `Flags` read.
 //! * **One lib per package**: a manifest's `[lib]` target (any name) replaces
 //!   the default-named lib unit the lockfile implies; cargo builds exactly
 //!   one lib per package. The `[lib]` `path` override rides the target spec
@@ -262,8 +272,10 @@ pub struct Lockfile {
 }
 
 /// One target a manifest declares: its cargo kind, its name, the source
-/// path it overrides (W35), and the proc-macro flag (W36's boundary
-/// classification reads it).
+/// path it overrides (W35), the proc-macro flag (W36's boundary
+/// classification reads it), and the `required-features` gate (W40 — a
+/// target whose requirements the resolved feature set does not enable is
+/// not a unit).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetSpec {
     /// The target's cargo kind.
@@ -279,6 +291,66 @@ pub struct TargetSpec {
     /// proc-macro = true`). A crate whose lib carries the flag refuses the
     /// normal lib path honestly — the §3.1 host-dylib pass is its route.
     pub proc_macro: bool,
+    /// The target's `required-features`: every one must be in the
+    /// package's resolved feature set for the target to be a unit (cargo
+    /// skips the target otherwise, it never errors).
+    pub required_features: BTreeSet<String>,
+}
+
+/// One entry of a `[features]` value list — the spellings cargo's feature
+/// syntax names. The plain form enables a declared feature (or, when the
+/// name matches an optional dependency, its implicit feature); the `dep:`
+/// form activates the optional dependency without exposing the implicit
+/// feature; the `x/y` form activates an optional `x` and requests `y` of
+/// it; the `x?/y` form requests `y` of `x` only when `x` is enabled
+/// elsewhere (cargo's weak-dep spelling).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FeatureDep {
+    /// A plain feature name.
+    Feature(String),
+    /// `dep:x`: the optional dependency `x` activates; the implicit
+    /// feature `x` is suppressed.
+    OptionalDep(String),
+    /// `x/y`: the feature `y` of the dependency `x`; an optional `x`
+    /// activates.
+    DepFeature {
+        /// The dependency the feature request lands on.
+        dep: String,
+        /// The feature of that dependency the request asks for.
+        feature: String,
+    },
+    /// `x?/y`: the feature `y` of `x`, only when `x` is already enabled.
+    WeakFeature {
+        /// The dependency whose feature is weakly requested.
+        dep: String,
+        /// The weakly requested feature.
+        feature: String,
+    },
+}
+
+impl FeatureDep {
+    /// Parses one `[features]` entry (or one dependency declaration's
+    /// `features` entry — cargo allows the same spellings there) into its
+    /// semantic shape.
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        if let Some(dep) = raw.strip_prefix("dep:") {
+            return Self::OptionalDep(dep.to_string());
+        }
+        if let Some((dep, feature)) = raw.split_once('/') {
+            return match dep.strip_suffix('?') {
+                Some(weak) => Self::WeakFeature {
+                    dep: weak.to_string(),
+                    feature: feature.to_string(),
+                },
+                None => Self::DepFeature {
+                    dep: dep.to_string(),
+                    feature: feature.to_string(),
+                },
+            };
+        }
+        Self::Feature(raw.to_string())
+    }
 }
 
 /// One dependency declaration a manifest makes, with the feature request it
@@ -287,6 +359,10 @@ pub struct TargetSpec {
 pub struct DepSpec {
     /// The dependency's real package name (after a `package = "…"` rename).
     pub name: String,
+    /// The name the manifest's dependency table spells (the key, before a
+    /// `package = "…"` rename) — an optional dependency's implicit feature
+    /// is named after it, exactly as cargo names it.
+    pub declared_name: String,
     /// The version requirement, when the declaration records one.
     pub version_request: Option<String>,
     /// Features the declaration requests (plain and `name/feature` forms).
@@ -294,6 +370,15 @@ pub struct DepSpec {
     /// Whether the declaration leaves default features enabled. Cargo's
     /// default is `true`.
     pub default_features: bool,
+    /// Whether the declaration is `optional = true` — the dependency gates
+    /// a unit's edge only when the feature resolution activates it (W40).
+    pub optional: bool,
+    /// The declared `path` override (W41): a checkout-local dependency's
+    /// directory, spelled as the manifest writes it. A closure that carries
+    /// two versions of one package resolves each unit's source through the
+    /// declaring member's path — the lock names the versions, the
+    /// declarations name the trees.
+    pub path: Option<String>,
     /// Which section declared this dependency.
     pub kind: DepKind,
 }
@@ -316,6 +401,10 @@ pub struct Manifest {
     pub dependencies: Vec<DepSpec>,
     /// The feature names the `[features]` section declares (its keys).
     pub declared_features: BTreeSet<String>,
+    /// The `[features]` section's values (W40): every declared feature's
+    /// own dependency list, parsed into the [`FeatureDep`] shapes the
+    /// resolver expands.
+    pub feature_deps: BTreeMap<String, Vec<FeatureDep>>,
 }
 
 /// One build unit: the `package × profile × target` triple with its folded
@@ -373,12 +462,15 @@ fn table_string(table: &toml::Table, field: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn parse_dependency_value(name: &str, value: &toml::Value, kind: DepKind) -> DepSpec {
+fn parse_dependency_value(key: &str, value: &toml::Value, kind: DepKind) -> DepSpec {
     let mut spec = DepSpec {
-        name: name.to_string(),
+        name: key.to_string(),
+        declared_name: key.to_string(),
         version_request: None,
         features: BTreeSet::new(),
         default_features: true,
+        optional: false,
+        path: None,
         kind,
     };
     match value {
@@ -399,33 +491,55 @@ fn parse_dependency_value(name: &str, value: &toml::Value, kind: DepKind) -> Dep
             if let Some(defaults) = decl.get("default-features").and_then(toml::Value::as_bool) {
                 spec.default_features = defaults;
             }
+            spec.optional = decl
+                .get("optional")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false);
+            spec.path = table_string(decl, "path");
         }
         _ => {}
     }
     spec
 }
 
-fn parse_features_of(
-    name: &str,
-    features: &BTreeSet<String>,
+/// Folds one dependency declaration's `features` list into the resolver's
+/// request map. Cargo allows the same spellings in a declaration as in a
+/// `[features]` list: a plain name requests a feature of the package the
+/// declaration names; `dep:x` activates the declaring package's own
+/// optional dependency `x`; `x/y` requests `y` of `x`; `x?/y` rides the
+/// same weak rule — the resolver fires it only when `x` is enabled
+/// elsewhere.
+fn fold_declaration_features(
+    owner: &str,
+    dep: &DepSpec,
     requests: &mut BTreeMap<String, FeatureRequests>,
+    activations: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
-    for feature in features {
-        if let Some((other, feature)) = feature.split_once('/') {
-            // `name/feature` cross-package syntax: the feature folds onto
-            // `name`; `dep:` markers and intra-package aliases are declared
-            // in `[features]`, not requested by dependents.
-            requests
-                .entry(other.to_string())
-                .or_default()
-                .features
-                .insert(feature.to_string());
-        } else {
-            requests
-                .entry(name.to_string())
-                .or_default()
-                .features
-                .insert(feature.clone());
+    for feature in &dep.features {
+        match FeatureDep::parse(feature) {
+            FeatureDep::Feature(name) => {
+                requests
+                    .entry(dep.name.clone())
+                    .or_default()
+                    .features
+                    .insert(name);
+            }
+            FeatureDep::OptionalDep(own) => {
+                activations
+                    .entry(owner.to_string())
+                    .or_default()
+                    .insert(own);
+            }
+            FeatureDep::DepFeature {
+                dep: other,
+                feature,
+            }
+            | FeatureDep::WeakFeature {
+                dep: other,
+                feature,
+            } => {
+                requests.entry(other).or_default().features.insert(feature);
+            }
         }
     }
 }
@@ -536,51 +650,7 @@ impl Manifest {
             None => Edition::E2015,
         };
 
-        let mut targets = Vec::new();
-        if let Some(lib) = root.get("lib").and_then(toml::Value::as_table) {
-            let (name, path) = target_decl(lib, "lib", &package)?;
-            targets.push(TargetSpec {
-                kind: TargetKind::Lib,
-                proc_macro: lib
-                    .get("proc-macro")
-                    .and_then(toml::Value::as_bool)
-                    .unwrap_or(false),
-                name,
-                path,
-            });
-        }
-        for (field, kind) in [
-            ("bin", TargetKind::Bin),
-            ("test", TargetKind::Test),
-            ("bench", TargetKind::Bench),
-        ] {
-            if let Some(entries) = root.get(field).and_then(toml::Value::as_array) {
-                for entry in entries {
-                    let Some(table) = entry.as_table() else {
-                        return Err(Error::Ingest(format!(
-                            "manifest {package} declares a non-table [[{field}]] entry"
-                        )));
-                    };
-                    let (name, path) = target_decl(table, field, &package)?;
-                    targets.push(TargetSpec {
-                        kind,
-                        proc_macro: false,
-                        name,
-                        path,
-                    });
-                }
-            }
-        }
-        if targets.is_empty() {
-            // No target section at all: cargo's implicit default lib.
-            targets.push(TargetSpec {
-                kind: TargetKind::Lib,
-                proc_macro: false,
-                name: package.clone(),
-                path: None,
-            });
-        }
-
+        let mut targets = parse_targets(&package, &root)?;
         let mut dependencies = Vec::new();
         for (section, kind) in [
             ("dependencies", DepKind::Normal),
@@ -594,9 +664,26 @@ impl Manifest {
         }
 
         let mut declared_features = BTreeSet::new();
+        let mut feature_deps = BTreeMap::new();
         if let Some(features) = root.get("features").and_then(toml::Value::as_table) {
-            for name in features.keys() {
+            for (name, value) in features {
                 declared_features.insert(name.clone());
+                let Some(entries) = value.as_array() else {
+                    return Err(Error::Ingest(format!(
+                        "manifest [package] {package}: feature {name} is not an array"
+                    )));
+                };
+                let mut list = Vec::new();
+                for entry in entries {
+                    let Some(raw) = entry.as_str() else {
+                        return Err(Error::Ingest(format!(
+                            "manifest [package] {package}: feature {name} carries a \
+                             non-string entry"
+                        )));
+                    };
+                    list.push(FeatureDep::parse(raw));
+                }
+                feature_deps.insert(name.clone(), list);
             }
         }
 
@@ -607,8 +694,84 @@ impl Manifest {
             targets,
             dependencies,
             declared_features,
+            feature_deps,
         })
     }
+}
+
+/// A target's `required-features` list, or empty when the target omits it.
+fn required_features_of(table: &toml::Table) -> BTreeSet<String> {
+    table
+        .get("required-features")
+        .and_then(toml::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The targets one manifest declares: the `[lib]` (its `proc-macro` flag
+/// and `required-features` ride the spec), every `[[bin]]`/`[[test]]`/
+/// `[[bench]]` entry, and cargo's implicit default lib when no target
+/// section exists at all.
+///
+/// # Errors
+///
+/// Returns [`Error::Ingest`] when a `[[section]]` entry is not a table or
+/// a target's path has no file stem to derive a name from.
+fn parse_targets(package: &str, root: &toml::Table) -> Result<Vec<TargetSpec>, Error> {
+    let mut targets = Vec::new();
+    if let Some(lib) = root.get("lib").and_then(toml::Value::as_table) {
+        let (name, path) = target_decl(lib, "lib", package)?;
+        targets.push(TargetSpec {
+            kind: TargetKind::Lib,
+            proc_macro: lib
+                .get("proc-macro")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false),
+            name,
+            path,
+            required_features: required_features_of(lib),
+        });
+    }
+    for (field, kind) in [
+        ("bin", TargetKind::Bin),
+        ("test", TargetKind::Test),
+        ("bench", TargetKind::Bench),
+    ] {
+        if let Some(entries) = root.get(field).and_then(toml::Value::as_array) {
+            for entry in entries {
+                let Some(table) = entry.as_table() else {
+                    return Err(Error::Ingest(format!(
+                        "manifest {package} declares a non-table [[{field}]] entry"
+                    )));
+                };
+                let (name, path) = target_decl(table, field, package)?;
+                targets.push(TargetSpec {
+                    kind,
+                    proc_macro: false,
+                    name,
+                    path,
+                    required_features: required_features_of(table),
+                });
+            }
+        }
+    }
+    if targets.is_empty() {
+        // No target section at all: cargo's implicit default lib.
+        targets.push(TargetSpec {
+            kind: TargetKind::Lib,
+            proc_macro: false,
+            name: package.to_owned(),
+            path: None,
+            required_features: BTreeSet::new(),
+        });
+    }
+    Ok(targets)
 }
 
 /// A target's name and declared `path` override, by cargo's naming rules:
@@ -657,11 +820,28 @@ fn features_part(features: &BTreeSet<String>) -> String {
 }
 
 /// Manifest facts the ingestion collects before any unit exists: the feature
-/// requests every workspace manifest makes, the `[lib]` names that replace
-/// default-named lib units, the declared editions, and the manifests indexed
-/// by package name.
+/// requests every manifest makes, the feature model each manifest declares
+/// (its `[features]` values and optional dependencies), the `[lib]` names
+/// that replace default-named lib units, the declared editions, and the
+/// manifests indexed by package name.
 struct Workspace<'a> {
     requests: BTreeMap<String, FeatureRequests>,
+    /// The optional dependencies the declarations' own `dep:x` spellings
+    /// activate — the resolver's activated-set seed.
+    activations: BTreeMap<String, BTreeSet<String>>,
+    /// The dependencies each manifest declares `optional = true`, keyed by
+    /// the declaring package and named after the declared key (an optional
+    /// dependency's implicit feature is named after it).
+    optional_of: BTreeMap<String, BTreeSet<String>>,
+    /// The implicit feature names: optional dependencies whose implicit
+    /// feature survives — `dep:x` used anywhere in the manifest's
+    /// `[features]` suppresses `x`'s implicit feature (cargo's rule).
+    implicit_of: BTreeMap<String, BTreeSet<String>>,
+    /// Each manifest's own `[features]` values, keyed by package then
+    /// feature name.
+    feature_deps_of: BTreeMap<String, BTreeMap<String, Vec<FeatureDep>>>,
+    /// The feature names each manifest declares (its `[features]` keys).
+    declared_of: BTreeMap<String, BTreeSet<String>>,
     lib_names: BTreeMap<String, String>,
     editions: BTreeMap<String, Edition>,
     manifest_of: BTreeMap<&'a str, &'a Manifest>,
@@ -677,6 +857,12 @@ impl<'a> Workspace<'a> {
     /// Returns [`Error::Ingest`] when two manifests declare one package.
     fn collect(manifests: &'a [Manifest]) -> Result<Self, Error> {
         let mut requests: BTreeMap<String, FeatureRequests> = BTreeMap::new();
+        let mut activations: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut optional_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut implicit_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut feature_deps_of: BTreeMap<String, BTreeMap<String, Vec<FeatureDep>>> =
+            BTreeMap::new();
+        let mut declared_of: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut lib_names: BTreeMap<String, String> = BTreeMap::new();
         let mut editions: BTreeMap<String, Edition> = BTreeMap::new();
         let mut manifest_of: BTreeMap<&str, &Manifest> = BTreeMap::new();
@@ -696,35 +882,45 @@ impl<'a> Workspace<'a> {
                     lib_names.insert(manifest.package.clone(), spec.name.clone());
                 }
             }
+            declared_of.insert(manifest.package.clone(), manifest.declared_features.clone());
+            feature_deps_of.insert(manifest.package.clone(), manifest.feature_deps.clone());
+            let mut optional = BTreeSet::new();
             for dep in &manifest.dependencies {
                 let entry = requests.entry(dep.name.clone()).or_default();
                 entry.requested = true;
                 entry.default_on |= dep.default_features;
-                parse_features_of(&dep.name, &dep.features, &mut requests);
+                if dep.optional {
+                    optional.insert(dep.declared_name.clone());
+                }
+                fold_declaration_features(&manifest.package, dep, &mut requests, &mut activations);
             }
+            // `dep:x` used anywhere in `[features]` suppresses the implicit
+            // feature of the optional dependency `x`.
+            let mut suppressed = BTreeSet::new();
+            for list in manifest.feature_deps.values() {
+                for dep in list {
+                    if let FeatureDep::OptionalDep(name) = dep {
+                        suppressed.insert(name.clone());
+                    }
+                }
+            }
+            let implicit: BTreeSet<String> = optional.difference(&suppressed).cloned().collect();
+            implicit_of.insert(manifest.package.clone(), implicit);
+            optional_of.insert(manifest.package.clone(), optional);
         }
         Ok(Self {
             requests,
+            // The declaration-side `dep:x` spellings seed the resolver's
+            // activated set.
+            activations,
+            optional_of,
+            implicit_of,
+            feature_deps_of,
+            declared_of,
             lib_names,
             editions,
             manifest_of,
         })
-    }
-
-    /// A package's effective feature set: every request, plus `default` when
-    /// any requester left defaults on — or when nothing requested it (the
-    /// workspace's own default-feature resolution).
-    fn features_of(&self, name: &str) -> BTreeSet<String> {
-        match self.requests.get(name) {
-            Some(entry) if entry.requested => {
-                let mut features = entry.features.clone();
-                if entry.default_on {
-                    features.insert("default".to_string());
-                }
-                features
-            }
-            _ => BTreeSet::from(["default".to_string()]),
-        }
     }
 
     /// The lib unit name `package` builds under: the manifest's `[lib]`
@@ -748,6 +944,251 @@ impl<'a> Workspace<'a> {
             .copied()
             .unwrap_or(Edition::E2015)
     }
+}
+
+/// The feature resolution's result: each package's enabled feature set (the
+/// unit key's fold and the argv's `--cfg feature="…"` spellings) and the
+/// optional dependencies the resolution activated (the edge gate).
+struct ResolvedFeatures {
+    enabled: BTreeMap<String, BTreeSet<String>>,
+    activated: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// The W40 feature resolver: the enabled feature set per package, resolved
+/// as a fixpoint over the whole closure. Requests seed from every
+/// manifest's dependency declarations; a package's enabled set is its
+/// requests plus `default` (when any requester leaves defaults on, or when
+/// nothing requested it); each enabled feature expands through the
+/// package's own `[features]` list — plain names, `dep:x`, `x/y`, and the
+/// weak `x?/y` — until nothing changes anywhere.
+///
+/// # Errors
+///
+/// Returns [`Error::Ingest`] when a feature reference a manifest-carrying
+/// package cannot answer (a name that is neither a declared feature nor an
+/// optional dependency's implicit feature, or a `dep:` naming a dependency
+/// that is not optional) — cargo errors on both, and the resolver refuses
+/// the same missing-input way. Requests toward manifest-less packages
+/// cannot be validated (their `[features]` sections are not inputs here)
+/// and pass through.
+fn resolve_features(lock: &Lockfile, workspace: &Workspace<'_>) -> Result<ResolvedFeatures, Error> {
+    let requests = &workspace.requests;
+    let mut enabled: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut activated: BTreeMap<String, BTreeSet<String>> = workspace.activations.clone();
+    let mut pending: BTreeSet<String> = BTreeSet::new();
+    for package in &lock.packages {
+        let seeded = match requests.get(&package.name) {
+            Some(entry) => {
+                let mut features = entry.features.clone();
+                if entry.default_on {
+                    features.insert("default".to_string());
+                }
+                features
+            }
+            None => BTreeSet::from(["default".to_string()]),
+        };
+        enabled.insert(package.name.clone(), seeded);
+        pending.insert(package.name.clone());
+    }
+
+    let mut rounds = 0_usize;
+    while let Some(package) = pending.pop_first() {
+        rounds += 1;
+        if rounds > FEATURE_RESOLVE_ROUND_CAP {
+            return Err(Error::Ingest(
+                "feature resolution did not converge — the closure's [features] graph \
+                 exceeds the expansion cap"
+                    .to_string(),
+            ));
+        }
+        let Some(model) = workspace.feature_deps_of.get(&package) else {
+            continue;
+        };
+        let mut changed = false;
+        // Snapshot: features the expansion adds re-queue the package, so
+        // chains (`full` → `a` → `b`) settle over rounds.
+        let snapshot: Vec<String> = enabled[&package].iter().cloned().collect();
+        for feature in snapshot {
+            let Some(list) = model.get(&feature) else {
+                continue;
+            };
+            for dep in list {
+                changed |= expand_feature(
+                    workspace,
+                    &package,
+                    &feature,
+                    dep,
+                    &mut enabled,
+                    &mut activated,
+                    &mut pending,
+                )?;
+            }
+        }
+        if changed {
+            pending.insert(package);
+        }
+    }
+    Ok(ResolvedFeatures { enabled, activated })
+}
+
+/// Expands one `[features]` entry of `package`'s enabled feature through
+/// the resolver's fixpoint state, returning whether anything grew.
+///
+/// # Errors
+///
+/// Returns [`Error::Ingest`] when the entry references something the
+/// package's manifest cannot answer — a `dep:` naming a dependency that is
+/// not optional, or a feature name that is neither declared nor an
+/// optional dependency's implicit feature.
+fn expand_feature(
+    workspace: &Workspace<'_>,
+    package: &str,
+    feature: &str,
+    dep: &FeatureDep,
+    enabled: &mut BTreeMap<String, BTreeSet<String>>,
+    activated: &mut BTreeMap<String, BTreeSet<String>>,
+    pending: &mut BTreeSet<String>,
+) -> Result<bool, Error> {
+    let mut changed = false;
+    match dep {
+        FeatureDep::Feature(name) => {
+            ensure_known(workspace, package, name)?;
+            // Naming an optional dependency as a feature is its
+            // implicit-feature activation: the dependency gates its edge.
+            if workspace
+                .optional_of
+                .get(package)
+                .is_some_and(|optional| optional.contains(name))
+            {
+                changed |= activated
+                    .entry(package.to_owned())
+                    .or_default()
+                    .insert(name.clone());
+            }
+            changed |= enabled
+                .get_mut(package)
+                .expect("the package was seeded")
+                .insert(name.clone());
+        }
+        FeatureDep::OptionalDep(own) => {
+            if !workspace
+                .optional_of
+                .get(package)
+                .is_some_and(|optional| optional.contains(own))
+            {
+                return Err(Error::Ingest(format!(
+                    "package {package}: feature {feature} spells dep:{own}, \
+                     which is not an optional dependency of {package}"
+                )));
+            }
+            changed |= activated
+                .entry(package.to_owned())
+                .or_default()
+                .insert(own.clone());
+        }
+        FeatureDep::DepFeature {
+            dep: other,
+            feature: wanted,
+        } => {
+            // `x/y` activates an optional `x` (with its implicit feature
+            // when one exists) and requests `y` of it.
+            if workspace
+                .optional_of
+                .get(package)
+                .is_some_and(|optional| optional.contains(other))
+            {
+                changed |= activated
+                    .entry(package.to_owned())
+                    .or_default()
+                    .insert(other.clone());
+                if workspace
+                    .implicit_of
+                    .get(package)
+                    .is_some_and(|implicit| implicit.contains(other))
+                {
+                    changed |= enabled
+                        .get_mut(package)
+                        .expect("the package was seeded")
+                        .insert(other.clone());
+                }
+            }
+            changed |= request(workspace, other, wanted, enabled, pending)?;
+        }
+        FeatureDep::WeakFeature {
+            dep: other,
+            feature: wanted,
+        } => {
+            // The weak request fires only when `x` is enabled — by its
+            // implicit feature or by a `dep:` activation.
+            let on = enabled.get(package).is_some_and(|set| set.contains(other))
+                || activated
+                    .get(package)
+                    .is_some_and(|set| set.contains(other));
+            if on {
+                changed |= request(workspace, other, wanted, enabled, pending)?;
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// The expansion cap that keeps a malformed `[features]` cycle from
+/// spinning the fixpoint forever (monotone growth converges far below it).
+const FEATURE_RESOLVE_ROUND_CAP: usize = 4096;
+
+/// Refuses a feature reference a manifest-carrying package cannot answer:
+/// a name that is neither one of its declared features nor an optional
+/// dependency's implicit feature. Cargo errors on the same reference.
+///
+/// # Errors
+///
+/// Returns [`Error::Ingest`] naming the package and the unknown feature.
+fn ensure_known(workspace: &Workspace<'_>, package: &str, name: &str) -> Result<(), Error> {
+    let declared = workspace
+        .declared_of
+        .get(package)
+        .is_some_and(|set| set.contains(name));
+    let implicit = workspace
+        .implicit_of
+        .get(package)
+        .is_some_and(|set| set.contains(name));
+    if declared || implicit {
+        return Ok(());
+    }
+    Err(Error::Ingest(format!(
+        "package {package}: the feature reference {name:?} matches no declared feature \
+         and no optional dependency's implicit feature"
+    )))
+}
+
+/// Lands a cross-package feature request on `package` and re-queues it: the
+/// target's enabled set grows by the request, and — when the target carries
+/// a manifest — an unknown feature name is refused, the same missing-input
+/// way a direct reference is. A request toward a manifest-less package
+/// cannot be validated and passes through.
+///
+/// # Errors
+///
+/// Returns [`Error::Ingest`] through [`ensure_known`] for a target the
+/// manifests carry.
+fn request(
+    workspace: &Workspace<'_>,
+    package: &str,
+    feature: &str,
+    enabled: &mut BTreeMap<String, BTreeSet<String>>,
+    pending: &mut BTreeSet<String>,
+) -> Result<bool, Error> {
+    if workspace.declared_of.contains_key(package) || workspace.implicit_of.contains_key(package) {
+        ensure_known(workspace, package, feature)?;
+    }
+    let grown = enabled
+        .get_mut(package)
+        .expect("every lock package's set is seeded")
+        .insert(feature.to_string());
+    if grown {
+        pending.insert(package.to_string());
+    }
+    Ok(grown)
 }
 
 /// Resolves a dependency name (and optional exact pin) to the lock package
@@ -778,8 +1219,15 @@ fn resolve_lock(lock: &Lockfile, dep: &LockDependency) -> Result<usize, Error> {
                     .is_some_and(|v| lock.packages[*i].version == v)
             });
             pinned.ok_or_else(|| {
+                // W41: the refusal names every resolved version — the
+                // neighbor-version planted control's teeth read it.
+                let versions = many
+                    .iter()
+                    .map(|index| lock.packages[*index].version.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 Error::Ingest(format!(
-                    "lockfile resolves {} more than once and no pin selects one",
+                    "lockfile resolves {} more than once ({versions}) and no pin selects one",
                     dep.name
                 ))
             })
@@ -790,14 +1238,22 @@ fn resolve_lock(lock: &Lockfile, dep: &LockDependency) -> Result<usize, Error> {
 /// Every resolved package gets a lib unit per profile; manifest targets add
 /// bin/test/bench units, and every declared dependency is validated against
 /// the lockfile — an unresolved name is an error, never a guessed node.
+/// W40: the features come from the resolver's fixpoint, and a target whose
+/// `required-features` the resolved set does not enable is not a unit
+/// (cargo skips the target, it never errors).
 fn build_units(
     lock: &Lockfile,
     manifests: &[Manifest],
     workspace: &Workspace<'_>,
+    resolved: &ResolvedFeatures,
 ) -> Result<Vec<Unit>, Error> {
     let mut units: Vec<Unit> = Vec::new();
     for package in &lock.packages {
-        let features = workspace.features_of(&package.name);
+        let features = resolved
+            .enabled
+            .get(&package.name)
+            .cloned()
+            .unwrap_or_else(|| BTreeSet::from(["default".to_string()]));
         let lib_name = workspace.lib_name_of(&package.name);
         let edition = workspace.edition_of(&package.name);
         for profile in [Profile::Dev, Profile::Release] {
@@ -826,19 +1282,56 @@ fn build_units(
         )?;
         // Every declared dependency must resolve too: the lockfile is the
         // resolved graph, so a manifest dependency it does not name is an
-        // inconsistent workspace — an error, never a guessed node.
+        // inconsistent workspace — an error, never a guessed node. A
+        // registry package's dev-dependencies are cargo's own boundary —
+        // cargo never resolves them for a library build, and the lock does
+        // not carry them — so their validation rides the member rule.
+        let member = !lock
+            .packages
+            .iter()
+            .find(|row| row.name == manifest.package)
+            .and_then(|row| row.source.as_deref())
+            .is_some_and(|source| source.starts_with("registry"));
         for dep in &manifest.dependencies {
+            if dep.kind == DepKind::Dev && !member {
+                continue;
+            }
+            // An optional dependency the lock never resolved is cargo's own
+            // boundary, not an inconsistent workspace: cargo locks an
+            // optional dep only when some feature set enables it, so a
+            // manifest that declares one the closure does not carry (the
+            // vendored cc's jobserver under the fixture's defaults) is out
+            // of this closure — skipped, never a guessed node. An optional
+            // dep the lock DOES carry validates like any other; its edge
+            // still gates on the activation.
+            if dep.optional && !lock.packages.iter().any(|row| row.name == dep.name) {
+                continue;
+            }
+            // W41: the declaration's own version requirement pins the row
+            // when the closure carries two versions of the name.
             resolve_lock(
                 lock,
                 &LockDependency {
                     name: dep.name.clone(),
-                    version: None,
+                    version: dep.version_request.clone(),
                 },
             )?;
         }
+        let enabled = resolved
+            .enabled
+            .get(&manifest.package)
+            .cloned()
+            .unwrap_or_default();
         for spec in &manifest.targets {
             if spec.kind == TargetKind::Lib {
                 // The manifest's lib replaced the lock's lib unit above.
+                continue;
+            }
+            if !spec
+                .required_features
+                .iter()
+                .all(|feature| enabled.contains(feature))
+            {
                 continue;
             }
             for profile in [Profile::Dev, Profile::Release] {
@@ -849,7 +1342,7 @@ fn build_units(
                     kind: spec.kind,
                     name: spec.name.clone(),
                     edition: manifest.edition,
-                    features: workspace.features_of(&manifest.package),
+                    features: enabled.clone(),
                     key: Key::from_bytes([0; 32]),
                     deps: Vec::new(),
                 });
@@ -859,14 +1352,53 @@ fn build_units(
     Ok(units)
 }
 
+/// The gate names one unit's edges read: the manifest's declared normal
+/// dependencies (a registry-sourced package's dev-dependencies never gate —
+/// cargo never resolves them for a library build), or every lock dependency
+/// when no manifest is carried.
+fn gate_names_of<'m>(
+    manifest: Option<&'m Manifest>,
+    member: bool,
+    package: &'m LockPackage,
+) -> (Vec<&'m str>, Vec<&'m str>) {
+    match manifest {
+        Some(manifest) => {
+            let mut normal = Vec::new();
+            let mut dev = Vec::new();
+            for dep in &manifest.dependencies {
+                if dep.kind == DepKind::Dev {
+                    if member {
+                        dev.push(dep.name.as_str());
+                    }
+                } else {
+                    normal.push(dep.name.as_str());
+                }
+            }
+            (normal, dev)
+        }
+        None => (
+            package
+                .dependencies
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect(),
+            Vec::new(),
+        ),
+    }
+}
+
 /// Dependency edges from the lockfile's resolved graph: a manifest's normal
 /// dependencies gate all its units; dev-dependencies gate only test and
 /// bench units; a package with no manifest treats every resolved dependency
-/// as normal. Computed read-only, then assigned, so the index lookups never
-/// alias a mutable unit.
+/// as normal. W40: an optional dependency gates only when the feature
+/// resolution activated it, and a registry package's dev-dependencies never
+/// gate (cargo never resolves them for a library build). Computed
+/// read-only, then assigned, so the index lookups never alias a mutable
+/// unit.
 fn build_edges(
     lock: &Lockfile,
     workspace: &Workspace<'_>,
+    resolved: &ResolvedFeatures,
     units: &[Unit],
 ) -> Result<Vec<Vec<usize>>, Error> {
     let mut all_deps: Vec<Vec<usize>> = Vec::with_capacity(units.len());
@@ -878,38 +1410,35 @@ fn build_edges(
             .ok_or_else(|| Error::Ingest(format!("unit {} has no lockfile entry", unit.package)))?;
         let package = &lock.packages[lock_index];
         let manifest = workspace.manifest_of.get(package.name.as_str()).copied();
-        let (normal, dev): (Vec<&str>, Vec<&str>) = match manifest {
-            Some(manifest) => {
-                let mut normal = Vec::new();
-                let mut dev = Vec::new();
-                for dep in &manifest.dependencies {
-                    if dep.kind == DepKind::Dev {
-                        dev.push(dep.name.as_str());
-                    } else {
-                        normal.push(dep.name.as_str());
-                    }
-                }
-                (normal, dev)
-            }
-            None => (
-                package
-                    .dependencies
-                    .iter()
-                    .map(|d| d.name.as_str())
-                    .collect(),
-                Vec::new(),
-            ),
-        };
-        let resolved = package
+        let member = !package
+            .source
+            .as_deref()
+            .is_some_and(|source| source.starts_with("registry"));
+        let (normal, dev) = gate_names_of(manifest, member, package);
+        let resolved_deps = package
             .dependencies
             .iter()
             .map(|dep| resolve_lock(lock, dep))
             .collect::<Result<Vec<_>, _>>()?;
         let mut dep_indices = Vec::new();
-        for lock_index in resolved {
-            let dep = &lock.packages[lock_index];
+        for dep_index in resolved_deps {
+            let dep = &lock.packages[dep_index];
             let requested_normal = normal.contains(&dep.name.as_str()) || manifest.is_none();
             let requested_dev = dev.contains(&dep.name.as_str());
+            // W40: an optional dependency the resolution never activated
+            // gates no edge — the unit neither compiles it nor binds it.
+            if let Some(manifest) = manifest
+                && let Some(spec) = manifest
+                    .dependencies
+                    .iter()
+                    .find(|spec| spec.name == dep.name && spec.optional)
+                && !resolved
+                    .activated
+                    .get(unit.package.as_str())
+                    .is_some_and(|set| set.contains(&spec.declared_name))
+            {
+                continue;
+            }
             let gates = match unit.kind {
                 TargetKind::Lib | TargetKind::Bin => requested_normal,
                 TargetKind::Test | TargetKind::Bench => requested_normal || requested_dev,
@@ -918,10 +1447,14 @@ fn build_edges(
                 continue;
             }
             let dep_lib_name = workspace.lib_name_of(&dep.name);
+            // W41: a closure can carry two versions of one package — the
+            // edge binds the resolved row's version, never the first unit
+            // that answers to the name.
             let index = units
                 .iter()
                 .position(|u| {
                     u.package == dep.name
+                        && u.version == dep.version
                         && u.profile == unit.profile
                         && u.kind == TargetKind::Lib
                         && u.name == dep_lib_name
@@ -944,6 +1477,7 @@ fn build_edges(
             let lib_name = workspace.lib_name_of(&unit.package);
             let own_lib = units.iter().position(|candidate| {
                 candidate.package == unit.package
+                    && candidate.version == unit.version
                     && candidate.profile == unit.profile
                     && candidate.kind == TargetKind::Lib
                     && candidate.name == lib_name
@@ -971,26 +1505,40 @@ impl Graph {
     /// pinned to a version, or when the dependency graph is cyclic.
     pub fn ingest(lock: &Lockfile, manifests: &[Manifest]) -> Result<Self, Error> {
         let workspace = Workspace::collect(manifests)?;
-        let mut units = build_units(lock, manifests, &workspace)?;
+        let resolved = resolve_features(lock, &workspace)?;
+        let mut units = build_units(lock, manifests, &workspace, &resolved)?;
 
         // Deterministic order: package, profile, kind, target name.
         units.sort_by(|a, b| {
             (&a.package, a.profile, a.kind, &a.name).cmp(&(&b.package, b.profile, b.kind, &b.name))
         });
-        let edges = build_edges(lock, &workspace, &units)?;
+        let edges = build_edges(lock, &workspace, &resolved, &units)?;
         for (unit, deps) in units.iter_mut().zip(edges) {
             unit.deps = deps;
         }
 
-        // Workspace member unit indices, after sorting.
+        // Workspace member unit indices, after sorting. W40: a manifest the
+        // join carries for a REGISTRY-sourced package (the closure's own
+        // `[features]` facts) is not a workspace root — cargo's members are
+        // the checkout's packages, and a registry package's units join the
+        // schedule only through the dependency edges its consumers gate, so
+        // a build-dependency closure's crates are never scheduling roots of
+        // their own.
         let workspace_units: Vec<usize> = units
             .iter()
             .enumerate()
             .filter(|(_, unit)| {
-                workspace
+                let carried = workspace
                     .manifest_of
                     .get(unit.package.as_str())
-                    .is_some_and(|manifest| manifest.version == unit.version)
+                    .is_some_and(|manifest| manifest.version == unit.version);
+                carried
+                    && !lock
+                        .packages
+                        .iter()
+                        .find(|row| row.name == unit.package)
+                        .and_then(|row| row.source.as_deref())
+                        .is_some_and(|source| source.starts_with("registry"))
             })
             .map(|(i, _)| i)
             .collect();

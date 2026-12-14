@@ -28,6 +28,10 @@ name = "store"
 harness = false
 
 [[bench]]
+name = "feature_resolution"
+harness = false
+
+[[bench]]
 name = "du"
 harness = false
 

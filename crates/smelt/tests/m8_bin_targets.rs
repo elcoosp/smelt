@@ -29,6 +29,7 @@ extern crate rustc_metadata;
 extern crate rustc_span;
 extern crate rustc_target;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -738,6 +739,7 @@ fn implicit_spec(kind: TargetKind, name: &str, path: Option<String>) -> smelt_ca
         name: name.to_owned(),
         path,
         proc_macro: false,
+        required_features: BTreeSet::new(),
     }
 }
 

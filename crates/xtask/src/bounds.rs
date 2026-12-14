@@ -1933,7 +1933,11 @@ fn warm_edit_command(opts: &WarmEditOpts, plugin: Option<&PathBuf>) -> String {
     });
     format!(
         "xtask bounds --warm-edit{} --corpus {} --workers {}{}{}",
-        if opts.plugin.is_some() { " --plugin" } else { "" },
+        if opts.plugin.is_some() {
+            " --plugin"
+        } else {
+            ""
+        },
         opts.corpus,
         opts.workers,
         mode,
