@@ -172,6 +172,9 @@ fn launch_section_carries_the_measured_cascade_row() {
         command: "xtask bounds --cascade --corpus CORPUS-9-DEV".to_owned(),
         phases: Vec::new(),
         poll: None,
+        cycles: Vec::new(),
+        resident: false,
+        forge_coverage: None,
     };
     let corpus = CorpusProbe {
         cascade: Some(reading),
