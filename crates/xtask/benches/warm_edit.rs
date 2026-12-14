@@ -167,6 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         warmups: 1,
         reps: 1,
         corpus: format!("CORPUS-{CRATES}-BENCH"),
+        plugin: None,
     };
     let reading = probe_warm_edit(black_box(&opts))
         .expect("the resolved warm path records the row (§5 completion note, `06b274c`)");
