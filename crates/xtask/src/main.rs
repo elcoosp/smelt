@@ -33,7 +33,10 @@ use xtask::bounds::{
     cas_bench_names, check_rows, ensure_driver, launch_section_with_corpus, probe_cascade,
     probe_no_op, probe_warm_edit, rg_status, run_benches, write_report,
 };
-use xtask::corpus::{CorpusSpec, Package, generate, materialize, rg_source, tree_key, write};
+use xtask::corpus::{
+    CorpusSpec, Package, fetch_registry_closure, generate, materialize, record_registry_fetch,
+    rg_source, tree_key, write,
+};
 use xtask::gate::{
     G3_STAGES, G4_STAGES, STAGES, StageAudit, audit_g3_stages, audit_g4_stages, audit_stages,
     gate_verdict, render_stages, run_stages,
@@ -279,6 +282,21 @@ fn corpus_rg_command(args: &[&str]) -> Result<(), Failure> {
         materialized.files
     );
     println!("tree key: {}", materialized.tree_key);
+    // The W44 closure half (§5 Phase P9): the EXACT locked versions ride
+    // the real cargo fetch edge into the local registry cache — the same
+    // cache the driver's resolution (`decide_registry_source`) and the
+    // bounds closure ruling read. A refused fetch (an offline runner, an
+    // unreachable index) is an honest not-run recorded in the receipt and
+    // reported here; the ruling then names the precise cache boundary —
+    // never a neighbor guess, never a fabricated cache entry.
+    let fetch = match fetch_registry_closure(&out) {
+        Ok(()) => "fetched".to_owned(),
+        Err(error) => format!("refused: {error}"),
+    };
+    if let Err(error) = record_registry_fetch(&out, &fetch) {
+        println!("corpus rg: the receipt carries no fetch field: {error}");
+    }
+    println!("corpus rg: registry closure {fetch}");
     println!("receipt: {}", out.join("smelt-corpus.json").display());
     Ok(())
 }
