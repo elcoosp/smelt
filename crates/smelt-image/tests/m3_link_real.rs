@@ -257,7 +257,7 @@ fn ten_thousand_synthetic_ingots_link_and_execute() {
 
     // The recorded numbers (INV-12 tuple printed; §0 development-class).
     // The loader path's store edge re-verifies the committed segment per
-    // probe (`engine.get` → `tip` → `find_segment` + `segment::parse`),
+    // probe (`engine.get` → `tip` → `segment::parse_structure` + the slot claim),
     // so its cost is the store's verify-per-read honesty, not the image's:
     // both numbers print, neither gates here — the REF-class gate is G3.
     println!(
