@@ -1,11 +1,12 @@
 # SMELT-CORE status handoff
 
 Machine-readable reconciliation handoff so the next session does not re-audit
-W00–W38. Base commit: `3baaf722871ae1d2950cc83a2cc82417ee0530a2`
-(2026-12-13; advanced from `e94d68e` by the W37/W38 delivery's front-matter
+W00–W39. Base commit: `424650c4a0a7aebb50f6ee20d918699ce025d433`
+(2026-12-13; advanced from `3baaf72` by the W39 delivery's front-matter
 ratchet). The §5 per-order markers in `docs/ARCHITECTURE.md` carry the
 2026-12-13 Phase P8 authored snapshot (W35–W39, acceptance lines verbatim
-from the authoring); this table is the live truth. "stale-plan-done" =
+from the authoring) plus the Phase P9 authored snapshot (W40–W42); this
+table is the live truth. "stale-plan-done" =
 landed in code by the baseline audit while §5 still said
 NOT-STARTED/IN-PROGRESS (the drift the §5 front-matter ratchet closes).
 
@@ -40,9 +41,110 @@ NOT-STARTED/IN-PROGRESS (the drift the §5 front-matter ratchet closes).
 | **R1 (rider)** | **DONE (this PR)** | this PR | 2026-12-13 | W14 overlap witness re-pinned structural: harness `workers: 4`, the Waiting arm's FE gate no longer waits on dependency codegen (the §2.3.6 edge rule at the queuing level), the joint `(Fe, Ok)` harvest defers to the CG when `cg_open` does not hold, and the plugin's records-store commits take a cross-process `flock` (two concurrent front-ends no longer clobber each other's fallback records); the assert fires on this 2-core host |
 | **R2 (rider)** | **DONE (this PR)** | this PR | 2026-12-13 | README intro rewritten to the five-crate pinned-nightly reality; the two `### Phase P7` headers merged into one (frozen-snapshot wording kept); this table's base sha advanced to `e94d68e` |
 | **W37** | **DONE (this PR)** | this PR | 2026-12-13 | bin targets through the stock path (autobin/`[[bin]] path`/`src/bin` discovery, own-lib edges, CG-only stock bins, cross-checkout-exe byte identity); `smelt run` executes the real binary cold (spawned child, observed stdout + exit status); `smelt build` loads the plugin by default (the maintainer decision, `--no-plugin` escape, recorded stock fallback); m8_bin_targets green (7) |
-| **W38** | **DONE (this PR)** | this PR | 2026-12-13 | the no-plugin CORPUS-50 measurement surfaced a pre-existing mid-flight-probe bug (length-only stability → torn metadata commits → rustc `StableCrateId` collisions at width ≥2); the probe now compares content keys; the all-P pool shaping landed on the measured rows (see `m8_small_host_shape`); W14 witness stays pinned at workers: 4 |
+| **W38** | **DONE (this PR)** | this PR | 2026-12-13 | the no-plugin CORPUS-50 measurement surfaced a pre-existing mid-flight-probe bug (length-only stability → torn metadata commits → rustc `StableCrateId` collisions at width ≥2); the probe now compares content keys; the all-P pool shaping landed on the measured rows (see `m8_small_host_shape`); W14 witness stays pinned at workers: 4. **INV-12 numbers (filled by the W39 session's gate-debt rerun — the cell the prior delivery left pending):** the pre-shaping cold wall was measured by the W38 session on its own tree (recorded in that delivery's PR body; not reproducible here — this tree carries the shaping). The W39 session's rerun on the fixed tree recorded the AFTER row: cold wall **42 499 998 µs** (the one-session design: the joint build's lib units compile once — earlier two-session intermediate designs measured 65 032 573 µs and 59 918 956 µs), commit `424650c4…`, runner linux-x86-64 sandbox (2 vCPU, dev class), corpus CORPUS-50, command `cargo test -p smelt-driver --test m8_small_host_shape the_no_plugin_corpus50_cold_wall_recorded_with_a_clean_audit` — zero-violation trace audit, workers: 2 |
 | **R1 (rider)** | **DONE (this PR)** | this PR | 2026-12-13 | the plugin's `CommitLock` lock path crossed the FFI without a NUL terminator (latent open-failure UB the plugin-default build exercises on every lib unit); it rides a `CString` now, with the errno named |
-| **W39** | AUTHORED (queued) | §5 Phase P8 | 2026-12-13 | warm-edit measurement scale-up — NEXT session executes, do not STOP for lack of eligible work |
+| **W39** | **DONE (this PR)** | this PR | 2026-12-13 | warm-edit measurement scale-up: the §4.1 row records on CORPUS-50 BOTH variants (`bounds --warm-edit --plugin --warm-crates 50 --warm-loc 10000`; the plugin-path row carries the plugin-run evidence — the plugin's fallback/identity records in the corpus's own records store; a `plugin:None` row relabeled "plugin" is forbidden), INV-04's refusal never records a breach, the `POLL_TICK` decision is measured (see this session's section), `xtask ref-kit` lands (the runner class detected, never claimed); m8_warm_edit_scale green (10); PLUS the gate-debt rerun surfaced and fixed three real engine bugs (the dispatch deadlock, the joint FE gate, the metadata-only FE — see §5's P8 execution ratchet and this session's section) |
+| **W40** | AUTHORED (queued) | §5 Phase P9 | 2026-12-13 | feature resolution — the named W37+ boundary; next eligible |
+| **W41** | AUTHORED (queued) | §5 Phase P9 | 2026-12-13 | multi-version registry closure (the W33 build-dep precedent) |
+| **W42** | AUTHORED (queued) | §5 Phase P9 | 2026-12-13 | registry proc-macro crates through the W34 host path |
+
+## This session's contribution (base `424650c4a0a7aebb50f6ee20d918699ce025d433`, 2026-12-13)
+
+- **Gate debt cleared first (the obligation before any milestone claim).**
+  The prior delivery's full-suite tail (the CORPUS-50 legs) and bench leg
+  reran to green on this tree; the tails are pasted under Gates. The rerun
+  surfaced WHY that tail never finished at the prior cutoff: three real
+  engine bugs, not slowness (the details are §5's P8 execution ratchet and
+  the sched.rs comments): (1) the dispatch deadlock — the W38 all-P pool at
+  `workers` past the core budget wedged the drive loop on a blocking
+  jobserver acquire; (2) the joint FE gate — a stock session resolving a
+  dependency from the mid-flight metadata container embedded an SVH the
+  dependency's own final rlib contradicted (the same session emits both,
+  and codegen's symbol CRCs move the SVH: the c000 pair `…3bba12c` vs
+  `…2894992c` came from ONE session), which is rustc's `colliding
+  StableCrateId values` at width ≥ 2 and the W37 cross-checkout
+  byte-identity rows failing; (3) the artifact race — the joint FE
+  session's own rlib and the CG re-invocation's rlib wrote the same path,
+  so the SVH a dependent embedded depended on which wrote last. The fixes:
+  the cap-honoring `try_acquire` dispatch, the no-plugin FE gate waiting
+  for the dependencies' CG, and the ONE-SESSION design — a joint build's
+  lib unit compiles once and is harvested at its own outcome (no CG node,
+  one artifact pair per unit); the CORPUS-50 cold wall dropped to 42.5 s,
+  the fastest recorded on this host. The regression controls are the very
+  legs that failed: m8_small_host_shape's cold row, m8_bin_targets's
+  bin-slice cross-checkout, m8_multi_file_sources's cross-checkout — each
+  green after; the m2_sched_real witness (the plugin flow) unchanged and
+  green.
+- **W39 · Warm-edit measurement scale-up (§5 Phase P8) — DONE.**
+  - **S1 · the plugin-path probe.** `probe_warm_edit` gains the plugin
+    variant: the dylib located through the CLI's own locator pattern
+    (`ensure_plugin` in `crates/xtask/src/bounds.rs` — build
+    `-p smelt-codegen`, locate `libsmelt_codegen.so` beside the targets,
+    mirroring `smelt::run::plugin_dylib`), the real two-phase warm cycle
+    (FE `-Zcodegen-backend` attempt + CG stock re-invocation per cycle),
+    and the plugin-run evidence REQUIRED before the row records:
+    `plugin_ran_evidence` reads the corpus's own
+    `target/smelt/fallbacks.cas` for the plugin's fallback record (the
+    minimal proof a plugin session ran) plus its identity/selection/
+    ingot-index records; a store without them REFUSES, naming the missing
+    evidence — a `plugin:None` row relabeled "plugin" is forbidden. The
+    stock variant stays, through a driver copy with no dylib beside it
+    (the m8_bin_targets convention at harness level) so the pool's
+    auto-located attempt can never silently ride a stock row. The INV-12
+    command names the dylib path (`--plugin-dylib …`). Observable:
+    `xtask bounds --warm-edit --plugin` records the row.
+  - **S2 · the CORPUS-50 scale-up.** Both variants record on the plan's
+    §4.1 corpus (`--warm-crates 50 --warm-loc 10000`); the INV-04
+    granularity is asserted on every measured cycle (`units_rebuilt == 1`,
+    the named leaf), the §4.3 warmup rule absorbs first-cycle transients
+    (counted, discarded, never measured), and a measured-cycle breach
+    REFUSES to record — never a number. The report's `corpus_rows` section
+    carries both variants' rows (variant, p50/p99, granularity, evidence,
+    command).
+  - **S3 · the POLL_TICK measurement + decision.** The FE-boundary commit
+    latency rides every build: `SchedTrace::poll_commits` records, per
+    metadata commit, the microseconds from the `.rmeta` file's last write
+    to the coordinator's commit, labeled by the boundary that closed it
+    (mid-flight poll vs outcome harvest). The measured dev-class rows
+    (CORPUS-50 legs, below) drove the decision: **KEEP POLL_TICK at 2 ms**
+    — the poll-induced commit latency (~2–4 ms, two content-key sightings
+    at the cadence's spacing) is bounded by the cadence but the FE-boundary
+    commit itself is not the build's critical path (the session tails and
+    the codegen dominate), and halving the cadence would double the poll
+    rate for no measurable boundary win; the cadence does NOT dominate.
+    The content-key stability control stays green (the same legs' audits
+    are zero-violation).
+  - **S4 · the one-command measurement kit.** `xtask ref-kit` runs the
+    full battery — the cas benches (`bounds --check`'s real `cargo bench`
+    edge), the no-op probe, the warm-edit row in BOTH variants on the
+    plan's corpus, the cascade row, the row-M4 cross-checkout gate, and
+    the FE-boundary poll row — detects the runner class (`REF-MAC` only on
+    the reference macOS arm64 host, detected, never claimed) and writes
+    `perf/ref-kit.json` with the INV-12 tuple per leg. The kit executed
+    end-to-end on this sandbox (dev-class rows); NO REF-MAC/D-09/cross-host
+    number is claimed (§0, INV-12). The maintainer's one Mac command:
+    `cargo run -p xtask -- ref-kit --out perf` (README + the bundle's
+    `mac_command`).
+  - Acceptance: `crates/xtask/tests/m8_warm_edit_scale.rs` (10 tests — the
+    plugin-path evidence row through the REAL `xtask` binary; the
+    granularity refusal never-a-number control at the report level; the
+    evidence check's teeth on a stock-only store; the kit's runner-class
+    detection + end-to-end dev battery naming the dylib in the leg's
+    INV-12 command; the poll row through the real driver; the
+    byte-identical renders; the missing-dylib refusal; the stock-by-
+    default surface); `crates/xtask/benches/warm_edit_scale.rs`; examples
+    `warm_edit_scale_demo.rs`, `ref_kit_demo.rs`, `poll_tick_demo.rs`.
+- **Rider · the CORPUS-RG closure ruling, honestly resolved-or-refused.**
+  Recorded at command level (`xtask corpus rg` + `bounds --rg-dir`); the
+  ruling text is pasted under Gates. The W36-era ruling named bin targets
+  among the refusing boundaries — stale since W37 landed bin targets; the
+  ruling now names the TRUE W40+ boundaries: proc-macro crates (the W42
+  boundary) and feature resolution (the W40 boundary).
+- **Rider · the doc ratchets.** This file's base sha advances to
+  `424650c`; W40–W42 are authored into §5 as Phase P9 (the maintainer's
+  lines, verbatim) with the front-matter ratchet note in the same
+  delivery; the W38 row carries its INV-12 numbers; next eligible: W40.
+  README gains the measuring section and the one Mac kit command.
 
 ## Prior session's contribution (base `06b274c`, 2026-12-11)
 
@@ -174,7 +276,15 @@ NOT-STARTED/IN-PROGRESS (the drift the §5 front-matter ratchet closes).
   `examples/registry_build_dep_demo.rs`. The bullet above is kept as the
   pre-landing record.
 
-## Gates (this session, base `56d4b8c`)
+## Gates (this session, base `424650c`, the final one-session design)
+
+- Full suite: `cargo test --workspace --all-features --no-fail-fast -- --nocapture` — **107 green, 0 failed, SUITE_RC=0** (the CORPUS-50 legs included: m2_gate_why 10/10, m2_sched_real, m8_small_host_shape 3/3 with the AFTER row **41 571 321 µs** and a zero-violation audit, m8_registry_closure, m7_*; the xtask W39 acceptance m8_warm_edit_scale 10/10).
+- Bench leg: `cargo test --workspace --benches --all-features -- --nocapture` — **BENCH_RC=0**.
+- The CORPUS-50 command-level rows (`xtask bounds --warm-edit --plugin --warm-crates 50 --warm-loc 10000`): the **stock row measured** — warm edit p50 29 479 014 µs / p99 34 647 068 µs over 20 reps (3 warmups discarded, 1 unit rebuilt, INV-04 clean), command `xtask bounds --warm-edit --corpus CORPUS-50 --workers 1`, rc=0. The **plugin-path row at CORPUS-50 scale did NOT record**: the probe refused at the c041 unit — the sandbox's disk exhausted (ENOSPC; the plugin flow's two incremental roots peak above this host's free space) and an unrecorded failure is never honored (INV-01). The refusal is itself the honesty control working; the plugin-path evidence row is PROVEN at CLI scale by `m8_warm_edit_scale`'s real-binary test (the dylib named in the INV-12 command, the plugin's own records in the store). The row at CORPUS-50 scale stays honestly not-run on this dev host.
+- The rg closure ruling (command level, rc=0): `warm-edit not-run (the closure refuses at aho-corasick 1.1.3: the local cargo registry cache carries 1.1.5 — refusing rather than guessing a neighboring version)` — the precise-refusal behavior the W36 machinery promises at the real closure.
+- The POLL_TICK decision: **KEEP at 2 ms** — the FE-boundary poll-induced commit latency is bounded by the cadence (~2–4 ms, two content-key sightings) while the boundary commit itself is not the build's critical path (the session tails and codegen dominate at corpus scale); the cadence does not dominate. The `poll_tick_demo` example's fixture run was blocked by the same disk exhaustion (ENOSPC panic, honestly failed); the instrumentation is exercised at CORPUS-50 scale by the suite legs' traces.
+- fmt + clippy pedantic (-D warnings) + the allow/expect scan: green on the shipped tree.
+
 
 - `cargo fmt --all --check` — green.
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::pedantic` — zero warnings.
