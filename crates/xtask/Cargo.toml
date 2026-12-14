@@ -35,5 +35,9 @@ harness = false
 name = "cascade"
 harness = false
 
+[[bench]]
+name = "warm_edit_scale"
+harness = false
+
 [lints]
 workspace = true
