@@ -396,6 +396,8 @@ fn launch_section_carries_the_measured_warm_edit_row_and_the_corpus_rows() {
         variant: "stock",
         evidence: None,
         command: "xtask bounds --warm-edit --corpus CORPUS-9-DEV".to_owned(),
+        phases: Vec::new(),
+        poll: None,
     };
     let corpus = CorpusProbe {
         warm_edit: Some(reading),
