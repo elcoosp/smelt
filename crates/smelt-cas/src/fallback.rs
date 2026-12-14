@@ -150,6 +150,19 @@ pub fn plugin_fallback_key(crate_name: &str) -> Key {
     Key::domain(FALLBACK_LABEL, &[crate_name.as_bytes()])
 }
 
+/// The domain label the plugin's per-crate fallback COUNT keys itself
+/// under (§5 W45's per-cycle evidence): the fallback record above is
+/// latest-wins and cannot count, so the running little-endian u64 count
+/// under this domain is what a per-cycle delta reads — 1 per recorded
+/// fallback, the honest per-crate stock re-invocation tally.
+pub const FALLBACK_COUNT_LABEL: &str = "smelt fallback count 1";
+
+/// The CAS key of one crate's running fallback count (§5 W45).
+#[must_use]
+pub fn plugin_fallback_count_key(crate_name: &str) -> Key {
+    Key::domain(FALLBACK_COUNT_LABEL, &[crate_name.as_bytes()])
+}
+
 /// The oracle's findings and the core's decisions for one driven fallback.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FallbackReport {
