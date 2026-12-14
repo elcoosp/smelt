@@ -55,6 +55,13 @@ impl MemoryStore {
     pub(crate) fn tear_active_slot_crc(&mut self) {
         self.engine.tear_active_slot_crc();
     }
+
+    /// Flip one payload byte of the key's committed record, inside the
+    /// segment (§5 W43's planted control): the serve-time record CRC must
+    /// refuse the bytes even with the tip cache warm (§3.6 invariant 5).
+    pub fn tear_record_payload(&mut self, key: &Key) {
+        self.engine.tear_record_payload(key);
+    }
 }
 
 impl Default for MemoryStore {
