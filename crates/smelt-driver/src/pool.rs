@@ -33,9 +33,10 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use std::time::Instant;
 
 use smelt_cas::{
-    Class, Edition, Error, FileStore, Graph, Key, Lockfile, Manifest, MappedStore, Profile,
+    Class, Edition, Error, FileStore, Graph, Key, Lockfile, Manifest, MappedStore, Phase, Profile,
     ReadList, Store, Tag, TargetKind, Unit, explain,
 };
 
@@ -312,6 +313,7 @@ impl Pool {
     }
 
     fn spawn_worker(&mut self, slot: usize) -> Result<(), DriverError> {
+        let spawn_started = std::time::Instant::now();
         let class = self.classes[slot];
         let epoch = self.epochs[slot] + 1;
         self.epochs[slot] = epoch;
@@ -384,6 +386,11 @@ impl Pool {
             stdin,
             epoch,
         });
+        smelt_cas::stats::add_us(
+            smelt_cas::stats::WORKER_SPAWN,
+            smelt_cas::stats::elapsed_us(spawn_started.elapsed()),
+        );
+        smelt_cas::stats::bump(smelt_cas::stats::WORKER_SPAWN);
         Ok(())
     }
 
@@ -638,6 +645,13 @@ pub struct BuildReport {
     /// content + the worker's recorded reads via `drive_sandbox`; a reuse
     /// carries `ran = false`. Not serialized in the §2.1 JSON contract.
     pub proc_macros: Vec<ProcMacroOutcome>,
+    /// The build's phase breakdown (§5 W43): where the wall went — the
+    /// store edges (open, commit, flush, compaction, flock waits), the
+    /// content hashing, the reuse gates, the restore ladder, the metadata
+    /// commits, the worker spawns, and the coordinator's own stages
+    /// (ingest, schedule, generation commit). The INV-12 warm-path row
+    /// records it beside the p50/p99.
+    pub phases: Vec<smelt_cas::stats::PhaseRow>,
 }
 
 /// One unit's answer in a [`BuildReport`].
@@ -691,6 +705,17 @@ pub struct BuildRequest {
     pub profile: Profile,
 }
 
+/// Fold one coordinator stage's wall into the breakdown row (§5 W43).
+fn stage_row(stages: &mut Vec<smelt_cas::stats::PhaseRow>, name: &'static str, started: Instant) {
+    stages.push(smelt_cas::stats::PhaseRow {
+        phase: name,
+        us: smelt_cas::stats::elapsed_us(started.elapsed()),
+        bytes: 0,
+        count: 1,
+    });
+}
+
+
 /// The build engine (§1.4 steps 1–6, slice 1): ingest, decide, schedule,
 /// harvest, commit.
 ///
@@ -700,7 +725,10 @@ pub struct BuildRequest {
 /// [`DriverError::Worker`] when a compile fails, and [`DriverError::Io`]
 /// for storage failures.
 pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
+    let mut stages: Vec<smelt_cas::stats::PhaseRow> = Vec::new();
+    let started = Instant::now();
     let mut fixture = ingest_fixture(&request.root)?;
+    stage_row(&mut stages, "ingest_manifests", started);
 
     let smelt_dir = request.root.join("target/smelt");
     fs::create_dir_all(&smelt_dir).map_err(|error| io_error("the build dir failed", &error))?;
@@ -723,7 +751,9 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     // registry rows against the local cargo registry cache.
     let mut arena = open_arena(&arena_path)?;
     let slice = schedule(&fixture.graph, request.profile);
+    let ingest_started = Instant::now();
     let mut ingested = ingest_sources(&mut arena, &request.root, &mut fixture, &slice)?;
+    stage_row(&mut stages, "ingest_sources", ingest_started);
     // §3.2 W32: graph ingestion recognizes a package's `build.rs` — discover
     // the build scripts the workspace carries and ingest each script into the
     // shared arena alongside the lib sources, so the worker that compiles a
@@ -743,6 +773,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     // crate's source into the shared arena alongside the lib sources, so the
     // worker that compiles a crate to a host proc-macro dylib serves it from
     // the CAS, never the disk.
+    let prepass_started = Instant::now();
     let proc_macro_plans =
         proc_macro::discover(&request.root, fixture.graph.units(), &slice, &mut arena)?;
     // §3.1 W34: the proc-macro crates the workspace carries are built as host
@@ -759,16 +790,21 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         .copied()
         .filter(|index| !proc_macro_packages.contains(&fixture.graph.units()[*index].package))
         .collect();
+    stage_row(&mut stages, "discover_prepass", prepass_started);
+    let arena_stage = Instant::now();
     arena.commit()?;
     arena.flush()?;
+    stage_row(&mut stages, "arena_ingest_flush", arena_stage);
 
     // The decision layer is the cas read-list core: reconstruct what the
     // last generation recorded, then explain each unit against its current
     // inputs (§1.4 build step 1: "if cert==last_answer ... already built").
+    let cert_started = Instant::now();
     let mut records = open_records(&records_path)?;
     let cert_key = generation_certificate_key(&request.root);
     let certificate = load_certificate(&mut records, &cert_key)?;
     let prior = load_record(&mut records, certificate.map(|cert| cert.latest))?;
+    stage_row(&mut stages, "cert_load", cert_started);
 
     let driver = request.driver.clone().unwrap_or_else(driver_binary);
     let incremental = incremental_root(&request.root);
@@ -780,6 +816,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     // in the CAS, and join the `OUT_DIR` digest into the reader's sources
     // and env. A reuse (declarations unchanged) serves the cached `OUT_DIR`
     // from the CAS without re-spawning the script. See `run_build_scripts`.
+    let build_script_started = Instant::now();
     let build_script_pass = run_build_scripts(
         &build_script_plans,
         &mut BuildScriptCtx {
@@ -800,6 +837,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     )?;
     let unit_env = build_script_pass.unit_env;
     let build_script_outcomes = build_script_pass.outcomes;
+    stage_row(&mut stages, "build_script_pass", build_script_started);
 
     // §3.1 W34: the proc-macro host-path execution pre-pass. For each plan,
     // decide reuse through `smelt_cas::drive_sandbox`, compile the crate to a
@@ -811,6 +849,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     // the consumer's `Source` read-list group (§3.1 "every read ... becomes
     // part of the result's key"). See `run_proc_macros` for the per-plan
     // execution and the consumer fold.
+    let proc_macro_started = Instant::now();
     let proc_macro_pass = run_proc_macros(
         &proc_macro_plans,
         &mut ProcMacroCtx {
@@ -840,10 +879,16 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         prior_by_unit: prior_by_unit_of(prior.as_ref()),
         plugin: request.plugin.clone().or_else(|| plugin_beside(&driver)),
     };
+    stage_row(&mut stages, "proc_macro_pass", proc_macro_started);
+    let drive_started = Instant::now();
     let answer = drive_units(&pass, &arena_path, &mut records, &mut arena)?;
+    stage_row(&mut stages, "drive_schedule", drive_started);
+    let commit_started = Instant::now();
     let generation = commit_generation(&mut records, &cert_key, certificate, &answer.unit_records)?;
     records.flush()?;
+    stage_row(&mut stages, "generation_commit", commit_started);
 
+    let phases = assemble_breakdown(&answer, stages);
     let units = build_slice
         .iter()
         .filter_map(|index| answer.outcomes.get(index).cloned())
@@ -855,7 +900,60 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         units,
         build_scripts: build_script_outcomes,
         proc_macros: proc_macro_pass.outcomes,
+        phases,
     })
+}
+
+/// The breakdown row (§5 W43): the store edges' own counters, the
+/// coordinator's stages, and the scheduler's session counts, in one list
+/// the probe's INV-12 record renders. Extracted from [`run_build`] so the
+/// coordinator stays under the `too_many_lines` threshold (the allow-scan
+/// gate forbids inline allows).
+fn assemble_breakdown(
+    answer: &BuildAnswer,
+    mut stages: Vec<smelt_cas::stats::PhaseRow>,
+) -> Vec<smelt_cas::stats::PhaseRow> {
+    let mut phases = smelt_cas::stats::snapshot();
+    phases.append(&mut stages);
+    let count = |take: &dyn Fn(&crate::sched::SchedRun) -> bool| {
+        answer
+            .trace
+            .runs
+            .iter()
+            .filter(|run| take(run))
+            .count() as u64
+    };
+    let fe_sessions = count(&|run: &crate::sched::SchedRun| run.dispatched && run.phase == Phase::Fe);
+    let cg_reinvocations =
+        count(&|run: &crate::sched::SchedRun| run.dispatched && run.phase == Phase::Cg && !run.joint);
+    let joint_sessions = count(&|run: &crate::sched::SchedRun| run.dispatched && run.joint);
+    let units_reused = count(&|run: &crate::sched::SchedRun| run.reused());
+    let session_walls = answer
+        .trace
+        .runs
+        .iter()
+        .filter(|run| run.dispatched)
+        .map(|run| run.commit_us.saturating_sub(run.start_us))
+        .sum::<u64>();
+    for (phase, us, total) in [
+        ("fe_sessions", 0, fe_sessions),
+        ("cg_reinvocations", 0, cg_reinvocations),
+        ("joint_sessions", 0, joint_sessions),
+        ("units_reused", 0, units_reused),
+        (
+            "session_walls",
+            session_walls,
+            fe_sessions + cg_reinvocations + joint_sessions,
+        ),
+    ] {
+        phases.push(smelt_cas::stats::PhaseRow {
+            phase,
+            us,
+            bytes: 0,
+            count: total,
+        });
+    }
+    phases
 }
 
 /// The per-unit extra `--extern` pairs a build pass folds into a consumer's
