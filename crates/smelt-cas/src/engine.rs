@@ -509,8 +509,20 @@ impl Engine {
             self.refresh_tip_cache_after_commit(built, arena);
         }
         // The delta landed: its staged records are durable in the segment —
-        // the next commit stages only what arrives from here.
-        self.staged.clear();
+        // they JOIN the live set. The invariant is durability's own: every
+        // committed record is a live record, and the one path that breaks
+        // it is a rebuild's engine swap (`rebuild_from_file`'s short-file
+        // arm starts a fresh engine whose live set is empty while the
+        // writer's staged intent rides across) — a later compaction or
+        // collection built from that empty live set would erase every
+        // record committed before the rebuild. The staged values are the
+        // newest by construction (the delta IS the staged set), so the
+        // fold is idempotent on the normal insert path (which already
+        // carries them in `live`), and the next commit stages only what
+        // arrives from here.
+        for (key, record) in std::mem::take(&mut self.staged) {
+            self.live.insert(key, record);
+        }
         Ok(new_gen)
     }
 
