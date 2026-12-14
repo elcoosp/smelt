@@ -58,7 +58,15 @@ impl Key {
     /// BLAKE3 of `bytes`.
     #[must_use]
     pub fn of(bytes: &[u8]) -> Self {
-        Self(*blake3::hash(bytes).as_bytes())
+        let started = std::time::Instant::now();
+        let key = Self(*blake3::hash(bytes).as_bytes());
+        crate::stats::add_us(
+            crate::stats::CONTENT_HASH,
+            crate::stats::elapsed_us(started.elapsed()),
+        );
+        crate::stats::add_bytes(crate::stats::CONTENT_HASH, bytes.len() as u64);
+        crate::stats::bump(crate::stats::CONTENT_HASH);
+        key
     }
 
     /// Domain-separated hash. Each part is length-prefixed so boundaries cannot alias.
