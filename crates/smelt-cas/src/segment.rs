@@ -31,16 +31,10 @@ pub struct Built {
     pub digest: [u8; 32],
     /// CRC32C of `bytes`.
     pub crc: u32,
-}
-
-/// A verified view of a segment inside a larger mapping.
-pub struct Parsed<'a> {
-    /// Sorted index.
-    pub index: &'a [IndexEntry],
-    /// Footer digest.
-    pub digest: [u8; 32],
-    /// The segment bytes themselves.
-    pub bytes: &'a [u8],
+    /// The sorted index the bytes carry — the delta link's cache entry
+    /// without a re-parse (§5 W43's residual fix: the commit hands the
+    /// chain cache the index it just built).
+    pub index: Vec<IndexEntry>,
 }
 
 /// Builds a segment. `records` must be sorted by key and contain no duplicates.
@@ -145,7 +139,12 @@ pub fn build(records: &[Record<'_>]) -> Result<Built, Error> {
         .ok_or(Error::Truncated)?
         .copy_from_slice(&digest);
     let crc = crc32c(&bytes);
-    Ok(Built { bytes, digest, crc })
+    Ok(Built {
+        bytes,
+        digest,
+        crc,
+        index,
+    })
 }
 
 /// CRC32C of the key, the packed tag, and the payload.
@@ -154,23 +153,32 @@ pub fn entry_crc(key: &Key, tag: u16, payload: &[u8]) -> u32 {
     crc32c_parts(&[key.as_bytes(), &tag.to_le_bytes(), payload])
 }
 
-/// Verifies the segment at `offset` and returns its total length.
-///
-/// # Errors
-///
-/// Returns [`Error::Truncated`], [`Error::BadMagic`], [`Error::Integrity`],
-/// or [`Error::Align`] when the bytes are not a sealed segment.
-pub fn validated_len(mapping: &[u8], offset: usize) -> Result<usize, Error> {
-    Ok(parse(mapping, offset)?.bytes.len())
+/// A structurally validated segment: its self-consistent header, footer,
+/// and sorted index, with the total length the header fields imply.
+pub struct ParsedStructure<'a> {
+    /// Sorted index.
+    pub index: &'a [IndexEntry],
+    /// The segment's total length (payloads and all, padding included) —
+    /// the walk's step.
+    pub len: usize,
 }
 
-/// Parses and verifies the segment at `offset`.
+/// Validates the segment at `offset` WITHOUT reading or hashing its
+/// payloads (§5 W43's residual fix): the header and footer fields agree,
+/// the index is sorted and in bounds, and the length follows from the
+/// header. The whole-segment BLAKE3 digest stays the build time's own
+/// check plus the head slot's CRC32C claim at open (the claim covers
+/// every byte, so a rotted segment fails its slot and rolls back), and
+/// every served record re-verifies its own CRC and content address at
+/// serve time (§3.6 invariant 5: never wrong bytes). This is what keeps
+/// an open O(index bytes) instead of O(store bytes) — the walk touches
+/// no payload byte.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Truncated`], [`Error::BadMagic`], [`Error::Integrity`],
-/// or [`Error::Align`].
-pub fn parse(mapping: &[u8], offset: usize) -> Result<Parsed<'_>, Error> {
+/// or [`Error::Align`] when the bytes are not a well-formed segment.
+pub fn parse_structure(mapping: &[u8], offset: usize) -> Result<ParsedStructure<'_>, Error> {
     let header_bytes = mapping
         .get(offset..offset + size_of::<SegHeader>())
         .ok_or(Error::Truncated)?;
@@ -200,14 +208,6 @@ pub fn parse(mapping: &[u8], offset: usize) -> Result<Parsed<'_>, Error> {
     if read_u64(&bytes[footer_off + 8..footer_off + 16])? != header.index_off {
         return Err(Error::Integrity);
     }
-    let digest = *blake3::hash(&bytes[..digest_at]).as_bytes();
-    if bytes
-        .get(digest_at..digest_at + 32)
-        .ok_or(Error::Truncated)?
-        != digest
-    {
-        return Err(Error::Integrity);
-    }
     let index_raw = bytes
         .get(index_off..index_off + index_bytes)
         .ok_or(Error::Truncated)?;
@@ -220,11 +220,7 @@ pub fn parse(mapping: &[u8], offset: usize) -> Result<Parsed<'_>, Error> {
     {
         return Err(Error::Integrity);
     }
-    Ok(Parsed {
-        index,
-        digest,
-        bytes,
-    })
+    Ok(ParsedStructure { index, len: total })
 }
 
 /// Payload addressed by an index entry.
@@ -261,29 +257,9 @@ fn index_sorted(index: &[IndexEntry]) -> bool {
     index.windows(2).all(|pair| pair[0].key < pair[1].key)
 }
 
-/// End of the last valid segment, or [`crate::format::ARENA_OFF`] when none exist.
-#[must_use]
-pub fn discover_end(mapping: &[u8]) -> usize {
-    let mut offset = crate::format::ARENA_OFF;
-    let mut end = crate::format::ARENA_OFF;
-    while offset + size_of::<SegHeader>() <= mapping.len() {
-        match validated_len(mapping, offset) {
-            Ok(len) => {
-                end = offset + len;
-                match align_up(end, 16) {
-                    Ok(next) => offset = next,
-                    Err(_) => break,
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    end
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Record, build, parse, payload};
+    use super::{Record, build, parse_structure, payload};
     use crate::format::{Key, Tag};
 
     #[test]
@@ -296,9 +272,9 @@ mod tests {
             bytes: body,
         }])
         .unwrap();
-        let parsed = parse(&built.bytes, 0).unwrap();
-        assert_eq!(parsed.digest, built.digest);
-        let (_tag, got) = payload(parsed.bytes, &parsed.index[0]).unwrap();
+        let parsed = parse_structure(&built.bytes, 0).unwrap();
+        assert_eq!(parsed.len, built.bytes.len());
+        let (_tag, got) = payload(&built.bytes, &parsed.index[0]).unwrap();
         assert_eq!(got, body);
     }
 }
