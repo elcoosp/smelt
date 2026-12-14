@@ -264,7 +264,42 @@ cargo run -p smelt-driver --example proc_macro_demo       # the W34 proc-macro h
 cargo run -p smelt-codegen --example identity_demo        # the W10b identity record demo
 cargo run -p smelt-codegen --example selection_demo       # the W26 selection record + postings demo
 cargo run -p smelt-codegen --example forge_ingots_demo    # the W12/W13 ingot-record + tier demo
+cargo run -p xtask --example warm_edit_scale_demo         # the W39 warm-edit rows, both variants, with the plugin-run evidence
+cargo run -p xtask --example ref_kit_demo                 # the W39 measurement kit end-to-end on a dev-sized battery
+cargo run -p smelt-driver --example poll_tick_demo        # the W39 FE-boundary poll-latency row over the two-crate fixture
 ```
+
+### Measuring (the §4.3 protocol)
+
+`cargo run -p xtask -- bounds [--check] [--warm-edit] [--plugin] [--cascade]`
+runs the cas benches through the real `cargo bench` edge, probes the §2.1
+no-op seam, and records `perf/bounds.json` with the INV-12 tuple (commit,
+runner class, corpus, command) per row — development-class numbers gate
+nothing (§4.3/INV-12). `--warm-edit` records the §4.1 warm-edit row over a
+generated corpus (the stock path); `--plugin` adds the plugin-path variant:
+the `-Zcodegen-backend` dylib located through the CLI's own locator, the real
+two-phase warm cycle (FE plugin attempt + CG stock re-invocation), and the
+plugin-run evidence — the fallback/identity records the plugin's own
+sessions wrote into the corpus's records store — named in the row. A
+granularity breach refuses to record; the INV-04 rule is never relaxed into
+a number.
+
+#### The one-command measurement kit (`xtask ref-kit`)
+
+The maintainer's reference run is one command on the reference Mac:
+
+```
+cargo run -p xtask -- ref-kit --out perf
+```
+
+The kit runs the full §4.3 battery — the cas benches, the no-op probe, the
+warm-edit row in BOTH variants on the plan's CORPUS-50 (`--crates 50 --loc
+10000` by default), the cascade row, the row-M4 cross-checkout gate, and the
+§2.3.6 FE-boundary poll-latency row — detects the runner class (`REF-MAC`
+only on the reference macOS arm64 host, detected, never claimed) and writes
+`perf/ref-kit.json` with the INV-12 tuple per leg. Any other host records
+`DEV-SANDBOX` honestly; the REF-MAC/D-09/cross-host numbers stay not-run
+until the maintainer's run (§0).
 
 ## Posture
 
