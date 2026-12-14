@@ -55,6 +55,7 @@ const PHASES: &[&str] = &[
     "worker_spawn",
     "segment_build",
     "segment_parse",
+    "ingot_link",
 ];
 
 /// The store's open edge (`fs::read` + parse, [`crate::filemap::FileStore::open`]).
@@ -91,6 +92,11 @@ pub const SEGMENT_BUILD: usize = 14;
 /// runs — once per commit/open with the cached tip, once per lookup
 /// before it).
 pub const SEGMENT_PARSE: usize = 15;
+
+/// The covered unit's W16 image link + artifact export (§5 W46): the
+/// `link_crate_ingots` edge the build path consumes and the binding-table
+/// export the unit's record keeps.
+pub const INGOT_LINK: usize = 16;
 
 const CELLS: usize = PHASES.len() * 3;
 
