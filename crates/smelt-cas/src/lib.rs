@@ -229,6 +229,7 @@ pub use sched::{
     Class, Phase, Run, SchedReport, SchedViolation, dag_schedule, drive_sched, node,
     planted_partial_visible, planted_wrong_edge,
 };
+pub use segment::parse_structure;
 pub use selection::{SELECTION_LABEL, SelectionRecord, TEST_LABEL, selection_key, test_key};
 pub use sim::{Report, Violation, drive, planted_slot_crc, slot_crc_schedule};
 
