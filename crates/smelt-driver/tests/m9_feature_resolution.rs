@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 
 use smelt_cas::{Edition, FileStore, Key, Profile, ReadList, Store, Tag};
 use smelt_driver::{
-    BuildReport, BuildRequest, GenerationRecord, UnitRecord, generation_certificate,
+    BuildReport, BuildRequest, GenerationRecord, generation_certificate,
     generation_certificate_key, run_build,
 };
 
@@ -183,25 +183,6 @@ fn request(dir: &Path) -> BuildRequest {
         flags: Vec::new(),
         profile: Profile::Dev,
     }
-}
-
-/// The unit record for `name` in the latest generation.
-fn unit_record(root: &Path, name: &str) -> UnitRecord {
-    let certificate = generation_certificate(root)
-        .expect("the records store reads")
-        .expect("a build committed its certificate");
-    let records_path = root.join("target/smelt/records.cas");
-    let records = FileStore::open(&records_path).expect("the records store opens");
-    let (_, bytes) = records
-        .get(&certificate.latest)
-        .expect("the record store reads")
-        .expect("the latest record is committed");
-    let record = GenerationRecord::decode(&bytes).expect("the generation record decodes");
-    record
-        .units
-        .into_iter()
-        .find(|unit| unit.name == name)
-        .expect("the unit is in the latest generation")
 }
 
 fn rebuilt(report: &BuildReport, name: &str) -> bool {
