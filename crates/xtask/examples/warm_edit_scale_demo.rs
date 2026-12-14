@@ -62,6 +62,8 @@ fn main() {
             .name
             .clone();
         let reading = probe_warm_edit(&WarmEditOpts {
+            flags: Vec::new(),
+            resident: false,
             root: dir.clone(),
             leaf: leaf.clone(),
             driver: Some(driver.clone()),
