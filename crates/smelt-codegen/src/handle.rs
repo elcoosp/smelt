@@ -31,8 +31,9 @@ use std::sync::OnceLock;
 
 use smelt_cas::{
     CrateIngotIndex, Error, FallbackRecord, FileStore, IdentityRecord, Ingot, Key, SelectionRecord,
-    Store, Tag, crate_identity_key, crate_ingot_index_key, harness_selection_key,
-    metadata_serve_key, plugin_fallback_key, selection_key,
+    Store, Tag, crate_identity_key, crate_ingot_index_key, crate_ingot_write_count_key,
+    harness_selection_key, metadata_serve_count_key, metadata_serve_key, plugin_fallback_count_key,
+    plugin_fallback_key, selection_key,
 };
 
 use crate::forge::CrateIngots;
@@ -174,6 +175,7 @@ pub fn record_fallback_at(store: &mut FileStore, crate_name: &str) -> Result<(),
             &record,
         )
         .map_err(|error| format!("the fallback record failed to insert: {error}"))?;
+    bump_count_at(store, &plugin_fallback_count_key(crate_name))?;
     store
         .commit()
         .map_err(|error| format!("the fallback record failed to commit: {error}"))?;
@@ -387,6 +389,7 @@ pub fn record_ingots_at(
             &encoded,
         )
         .map_err(|error| format!("the ingot index failed to insert: {error}"))?;
+    bump_count_at(store, &crate_ingot_write_count_key(crate_name))?;
     store
         .commit()
         .map_err(|error| format!("the ingot records failed to commit: {error}"))?;
@@ -527,12 +530,64 @@ pub fn record_metadata_serve_at(
             served.as_bytes(),
         )
         .map_err(|error| format!("the metadata serve journal failed to insert: {error}"))?;
+    // The serve count (§5 W45's per-cycle breakdown): a running
+    // little-endian u64 under [`metadata_serve_count_key`], incremented at
+    // every serve — the serve journal above is latest-wins and cannot
+    // count, so the per-cycle delta reads here. A missing count is the
+    // first serve; a payload that is not 8 bytes is refused (never
+    // re-zeroed — a torn count must fail loudly, not silently restart).
+    let previous: u64 = match store.get(&metadata_serve_count_key(rlib_path)) {
+        Ok(Some((_, bytes))) => {
+            let raw: [u8; 8] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "the metadata serve count record is not 8 bytes".to_owned())?;
+            u64::from_le_bytes(raw)
+        }
+        Ok(None) => 0,
+        Err(error) => {
+            return Err(format!("the metadata serve count failed to read: {error}"));
+        }
+    };
+    store
+        .insert(
+            metadata_serve_count_key(rlib_path),
+            Tag::Metadata.pack(false),
+            &previous.wrapping_add(1).to_le_bytes(),
+        )
+        .map_err(|error| format!("the metadata serve count failed to insert: {error}"))?;
     store
         .commit()
         .map_err(|error| format!("the metadata serve journal failed to commit: {error}"))?;
     store
         .flush()
         .map_err(|error| format!("the metadata serve journal failed to flush: {error}"))
+}
+
+/// The running serve count the bridge has journaled for `rlib_path`, or
+/// `None` when the path was never served (§5 W45's per-cycle evidence).
+///
+/// # Errors
+///
+/// Returns the store's read failure; a missing store reads as `Ok(None)`.
+///
+/// # Panics
+///
+/// Panics when a present count record is not 8 bytes — the writer above
+/// only ever writes 8, so a short record is a store corruption the caller
+/// must see.
+pub fn metadata_serve_count_at(store: &FileStore, rlib_path: &Path) -> Result<Option<u64>, String> {
+    let Some((_, bytes)) = store
+        .get(&metadata_serve_count_key(rlib_path))
+        .map_err(|error| format!("the metadata serve count failed to read: {error}"))?
+    else {
+        return Ok(None);
+    };
+    let raw: [u8; 8] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "the metadata serve count record is not 8 bytes".to_owned())?;
+    Ok(Some(u64::from_le_bytes(raw)))
 }
 
 /// The key whose bytes the bridge last served for `rlib_path` from the
@@ -554,6 +609,55 @@ pub fn metadata_served_at(store: &FileStore, rlib_path: &Path) -> Result<Option<
         .try_into()
         .map_err(|_| "a serve journal entry is not a 32-byte key".to_owned())?;
     Ok(Some(Key::from_bytes(raw)))
+}
+
+/// Bump the 8-byte little-endian running count under `key` by one (§5
+/// W45's per-cycle evidence): the latest-wins records cannot count, so
+/// the per-cycle deltas read these counters. A missing count is the first
+/// bump; a present count that is not 8 bytes is refused — never re-zeroed.
+///
+/// # Errors
+///
+/// Returns the store's failure, rendered with its context.
+fn bump_count_at(store: &mut FileStore, key: &Key) -> Result<(), String> {
+    let previous: u64 = match store.get(key) {
+        Ok(Some((_, bytes))) => {
+            let raw: [u8; 8] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "a running count record is not 8 bytes".to_owned())?;
+            u64::from_le_bytes(raw)
+        }
+        Ok(None) => 0,
+        Err(error) => return Err(format!("a running count failed to read: {error}")),
+    };
+    store
+        .insert(
+            *key,
+            Tag::Metadata.pack(false),
+            &previous.wrapping_add(1).to_le_bytes(),
+        )
+        .map_err(|error| format!("a running count failed to insert: {error}"))
+}
+
+/// The running count under `key`, or `None` when never written (§5 W45's
+/// per-cycle evidence reads).
+///
+/// # Errors
+///
+/// Returns the store's read failure.
+pub fn read_count_at(store: &FileStore, key: &Key) -> Result<Option<u64>, String> {
+    let Some((_, bytes)) = store
+        .get(key)
+        .map_err(|error| format!("a running count failed to read: {error}"))?
+    else {
+        return Ok(None);
+    };
+    let raw: [u8; 8] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "a running count record is not 8 bytes".to_owned())?;
+    Ok(Some(u64::from_le_bytes(raw)))
 }
 
 /// The env-edge wrapper the bridge's serve path calls: resolve
