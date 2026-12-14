@@ -86,6 +86,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         spec.crates, CORPUS_WARMUPS, CORPUS_REPS
     );
     let opts = WarmEditOpts {
+        flags: Vec::new(),
+        resident: false,
         root: dir.clone(),
         leaf,
         driver: Some(driver),
