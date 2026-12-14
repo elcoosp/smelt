@@ -343,6 +343,12 @@ struct WarmProbeArgs {
     /// the stock row (§5 W39's S1) — the dylib located through the CLI's
     /// own locator, the plugin-run evidence named in the row.
     plugin: bool,
+    /// `--warm-resident`: the warm cycles ride the resident warm path
+    /// (§5 W45's S2) — one `BuildSession` over the corpus, the open store
+    /// and the live worker pool reused across cycles. The default (flag
+    /// absent) rides the one-shot path: the honest BEFORE the W45 plan
+    /// line instrumented. The row's INV-12 command records the mode.
+    resident: bool,
     /// `--warm-crates N`: the generated corpus's crate count.
     crates: Option<usize>,
     /// `--warm-loc N`: the generated corpus's lines per crate.
@@ -373,6 +379,7 @@ fn parse_bounds_args(args: &[&str]) -> Result<BoundsArgs, Failure> {
         warm: WarmProbeArgs {
             edit: false,
             plugin: false,
+            resident: false,
             crates: None,
             loc: None,
             warmups: None,
@@ -402,6 +409,7 @@ fn parse_bounds_args(args: &[&str]) -> Result<BoundsArgs, Failure> {
             "--root" => parsed.root = Some(PathBuf::from(value("--root")?)),
             "--perf" => parsed.perf = Some(PathBuf::from(value("--perf")?)),
             "--warm-edit" => parsed.warm.edit = true,
+            "--warm-resident" => parsed.warm.resident = true,
             "--warm-crates" => {
                 parsed.warm.crates = Some(parse_count(&value("--warm-crates")?, "--warm-crates")?);
             }
@@ -583,6 +591,8 @@ fn run_warm_edit_probe(
     };
     let driver = ensure_driver(root).map_err(|error| Failure::Run(error.to_string()))?;
     let opts = WarmEditOpts {
+        flags: Vec::new(),
+        resident: warm.resident,
         root: corpus_root,
         leaf,
         driver: Some(driver),
@@ -644,6 +654,8 @@ fn run_warm_edit_plugin_probe(
         dylib.display()
     );
     let opts = WarmEditOpts {
+        flags: Vec::new(),
+        resident: warm.resident,
         root: corpus_root,
         leaf,
         driver: Some(driver),
@@ -656,8 +668,9 @@ fn run_warm_edit_plugin_probe(
     match probe_warm_edit(&opts) {
         Ok(reading) => {
             println!(
-                "probe: warm edit [plugin] p50 {} µs / p99 {} µs over {} reps ({} warmups \
-                 discarded, {} units rebuilt) — {}{}",
+                "probe: warm edit [plugin{}] p50 {} µs / p99 {} µs over {} reps ({} warmups \
+                 discarded, {} units rebuilt) — {}{}{}",
+                if warm.resident { " resident" } else { "" },
                 reading.p50_us,
                 reading.p99_us,
                 reading.reps,
@@ -668,6 +681,11 @@ fn run_warm_edit_plugin_probe(
                     .evidence
                     .as_deref()
                     .map(|text| format!(" [{text}]"))
+                    .unwrap_or_default(),
+                reading
+                    .forge_coverage
+                    .as_deref()
+                    .map(|text| format!(" {{{text}}}"))
                     .unwrap_or_default()
             );
             probe.warm_edit_plugin = Some(reading);
@@ -991,7 +1009,7 @@ fn usage() -> String {
     let _ = writeln!(
         text,
         "  bounds [--check] [--bench NAME]… [--corpus NAME] [--root DIR] [--perf DIR] \
-         [--warm-edit] [--plugin] [--warm-crates N] [--warm-loc N] [--warm-warmups N] [--warm-reps N] \
+         [--warm-edit] [--plugin] [--warm-resident] [--warm-crates N] [--warm-loc N] [--warm-warmups N] [--warm-reps N] \
          [--warm-corpus-dir DIR] [--rg-dir DIR] [--cascade] [--cascade-crates N] [--cascade-warmups N] [--cascade-reps N]"
     );
     let _ = writeln!(
