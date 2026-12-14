@@ -465,6 +465,7 @@ dependencies = [
  "crossbeam-deque",
  "libc",
  "smelt-cas",
+ "smelt-image",
  "toml",
  "xtask",
 ]
