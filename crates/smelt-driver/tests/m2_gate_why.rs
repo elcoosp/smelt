@@ -67,7 +67,7 @@ fn request(dir: &Path) -> BuildRequest {
         root: dir.to_path_buf(),
         // One worker: the why stage's assertion is the recorded
         // explanations, not scheduling parallelism — that is W14's trace
-        // audit's business (`m2_sched_real.rs`, 2 workers). A serialized
+        // audit's business (`m2_sched_real.rs`, workers: 4 — the R1 rider's witness shape). A serialized
         // build keeps the dev-class runner honest under its own memory
         // budget (INV-12/R6): two concurrent incremental sessions on
         // 10 000-LOC crates have been observed to abort a session with a
