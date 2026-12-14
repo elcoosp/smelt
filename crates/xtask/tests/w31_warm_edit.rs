@@ -139,6 +139,8 @@ fn a_fanin3_warm_edit_rebuilds_exactly_the_leaf() {
     let members = warm_corpus(&dir);
     let driver = ensure_driver(&workspace_root()).expect("the driver builds");
     let opts = WarmEditOpts {
+        flags: Vec::new(),
+        resident: false,
         root: dir.clone(),
         leaf: members.last().expect("the corpus has a leaf").clone(),
         driver: Some(driver),
@@ -175,6 +177,8 @@ fn the_probe_rejects_an_edit_that_rebuilds_past_the_leaf() {
     let members = warm_corpus(&dir);
     let driver = ensure_driver(&workspace_root()).expect("the driver builds");
     let opts = WarmEditOpts {
+        flags: Vec::new(),
+        resident: false,
         root: dir.clone(),
         leaf: members.first().expect("the corpus has a root").clone(),
         driver: Some(driver),
@@ -217,6 +221,8 @@ fn a_reuse_clean_warm_path_measures_the_row() {
         .collect();
     let driver = ensure_driver(&workspace_root()).expect("the driver builds");
     let opts = WarmEditOpts {
+        flags: Vec::new(),
+        resident: false,
         root: dir.clone(),
         leaf: members.last().expect("the corpus has a leaf").clone(),
         driver: Some(driver),
@@ -398,6 +404,9 @@ fn launch_section_carries_the_measured_warm_edit_row_and_the_corpus_rows() {
         command: "xtask bounds --warm-edit --corpus CORPUS-9-DEV".to_owned(),
         phases: Vec::new(),
         poll: None,
+        cycles: Vec::new(),
+        resident: false,
+        forge_coverage: None,
     };
     let corpus = CorpusProbe {
         warm_edit: Some(reading),
