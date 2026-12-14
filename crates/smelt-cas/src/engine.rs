@@ -184,6 +184,45 @@ impl Backing for VecBacking {
     }
 }
 
+/// The parsed tip's cached identity and verified index (§5 W43): before
+/// the cache, every `get`/`contains`/`len` re-ran the whole-segment
+/// digest and CRC verify (`segment::parse`) — the measured BEFORE row paid
+/// a full-segment pass per ingested file and per record load, the
+/// dominant phase of a warm cycle that rebuilds one unit. The cache holds
+/// the verified index; every access re-decodes both head slots (64 bytes
+/// each) and compares them with the bytes the cache was built from, so a
+/// torn slot, a flip the cache never saw, or a rewrite that moved the
+/// segment falls back to the full verify — the tear controls keep their
+/// teeth (the planted-bug lever rides the slot decode, not this cache).
+#[derive(Debug)]
+struct TipCache {
+    /// The raw head-slot bytes the cache was built from.
+    slot0: [u8; SLOT_LEN],
+    slot1: [u8; SLOT_LEN],
+    /// The arena length at build time (a compact/collect rewrite moves
+    /// the segment without touching the active slot's bytes).
+    arena_len: usize,
+    /// The committed segment's offset in the arena.
+    offset: usize,
+    /// The segment's byte length (the payload window `payload` reads).
+    seg_len: usize,
+    /// The verified index, owned so lookups borrow nothing but the arena.
+    index: Vec<crate::format::IndexEntry>,
+}
+
+/// A served view of the committed tip: the segment window and the cached
+/// verified index, borrowed from the engine for the lookup's lifetime.
+struct TipView<'a> {
+    /// The committed segment's offset in the arena.
+    offset: usize,
+    /// The segment's byte length.
+    seg_len: usize,
+    /// The verified index (the cache's owned copy).
+    index: std::cell::Ref<'a, Vec<crate::format::IndexEntry>>,
+    /// The arena bytes the segment lives in.
+    arena: &'a [u8],
+}
+
 /// In-RAM store state shared by every backing buffer.
 #[derive(Debug)]
 pub(crate) struct Engine {
@@ -196,6 +235,15 @@ pub(crate) struct Engine {
     pub sealed: bool,
     /// `false` skips the slot CRC — the planted-bug control.
     pub verify: bool,
+    /// Records staged since the last commit whose (tag, bytes) the live
+    /// set does not already carry — the no-change commit's guard (§5
+    /// W43: the warm cycle's post-ingest commit staged only records the
+    /// tip already had, yet built a full cumulative segment and flipped
+    /// a slot for it).
+    pub(crate) staged_new: u64,
+    /// The parsed tip cache (see [`TipCache`]); `None` before the first
+    /// verify parse and after every arena rewrite.
+    tip_cache: std::cell::RefCell<Option<TipCache>>,
 }
 
 impl Engine {
@@ -207,6 +255,8 @@ impl Engine {
             generation: 0,
             sealed: false,
             verify,
+            staged_new: 0,
+            tip_cache: std::cell::RefCell::new(None),
         }
     }
 
@@ -241,6 +291,8 @@ impl Engine {
             generation: 0,
             sealed: false,
             verify,
+            staged_new: 0,
+            tip_cache: std::cell::RefCell::new(None),
         };
         if let Some((off, slot)) = engine.committed_tip()? {
             engine.generation = slot.generation;
@@ -284,6 +336,19 @@ impl Engine {
         if kind.content_addressed() && Key::of(bytes) != key {
             return Err(Error::WrongBytes);
         }
+        // The no-change commit's guard (§5 W43): a record the live set
+        // already carries unchanged — the warm re-ingest's shape, same
+        // bytes, same keys — stages nothing new, so the next commit has
+        // nothing to build.
+        let unchanged = self
+            .live
+            .get(&key)
+            .is_some_and(|(staged_tag, staged_bytes)| {
+                *staged_tag == tag && staged_bytes.as_slice() == bytes
+            });
+        if !unchanged {
+            self.staged_new += 1;
+        }
         self.live.insert(key, (tag, bytes.to_vec()));
         Ok(())
     }
@@ -292,6 +357,18 @@ impl Engine {
         if self.sealed {
             return Err(Error::Sealed);
         }
+        // The no-change commit (§5 W43): nothing staged that the live set
+        // did not already carry — no segment, no slot flip, no generation
+        // bump. The warm cycle's post-ingest commit (and any caller that
+        // re-commits an unchanged set) answered "already built" by
+        // building a full cumulative segment for it; the durable tip is
+        // already the answer, and rewriting it is the cost the row
+        // measured. Uncommitted work was never durable (§2.3.2) — there
+        // is none here by construction.
+        if self.staged_new == 0 {
+            return Ok(self.generation);
+        }
+        let started = std::time::Instant::now();
         // The snapshot-per-commit segment format grows the mapping by one
         // live-set image per commit; §2.2.6's watermark shape bounds it —
         // when the history outgrows four live sets (and at least a floor
@@ -321,8 +398,28 @@ impl Engine {
                 bytes: bytes.as_slice(),
             })
             .collect();
+        let build_started = std::time::Instant::now();
         let built = segment::build(&records)?;
+        crate::stats::add_us(
+            crate::stats::SEGMENT_BUILD,
+            crate::stats::elapsed_us(build_started.elapsed()),
+        );
+        crate::stats::add_bytes(crate::stats::SEGMENT_BUILD, built.bytes.len() as u64);
+        crate::stats::bump(crate::stats::SEGMENT_BUILD);
+        let extend_started = std::time::Instant::now();
         self.arena.extend(&built.bytes)?;
+        crate::stats::add_us(
+            crate::stats::ARENA_EXTEND,
+            crate::stats::elapsed_us(extend_started.elapsed()),
+        );
+        crate::stats::add_bytes(crate::stats::ARENA_EXTEND, built.bytes.len() as u64);
+        crate::stats::bump(crate::stats::ARENA_EXTEND);
+        crate::stats::add_us(
+            crate::stats::STORE_COMMIT,
+            crate::stats::elapsed_us(started.elapsed()),
+        );
+        crate::stats::add_bytes(crate::stats::STORE_COMMIT, built.bytes.len() as u64);
+        crate::stats::bump(crate::stats::STORE_COMMIT);
         let new_gen = self.generation.checked_add(1).ok_or(Error::Overflow)?;
         let slot = Slot {
             generation: new_gen,
@@ -335,6 +432,7 @@ impl Engine {
         let arena = self.arena.as_mut_slice();
         arena[slot_off..slot_off + encoded.len()].copy_from_slice(&encoded);
         self.generation = new_gen;
+        self.staged_new = 0;
         Ok(new_gen)
     }
 
@@ -349,6 +447,7 @@ impl Engine {
     /// Corrupt the active slot's CRC byte, leaving `seg_id` intact. The
     /// reference model must roll back: this is the planted-bug lever.
     pub(crate) fn tear_active_slot_crc(&mut self) {
+        self.tip_cache.borrow_mut().take();
         if self.generation == 0 {
             return;
         }
@@ -360,31 +459,138 @@ impl Engine {
         }
     }
 
+    /// Flip one payload byte of the key's committed record, inside the
+    /// segment (the slot bytes stay intact). The planted-bug lever for the
+    /// cached tip's per-record guarantee: the serve-time record CRC must
+    /// refuse the bytes, cache or no cache (§3.6 invariant 5).
+    pub(crate) fn tear_record_payload(&mut self, key: &Key) {
+        let start = {
+            let Ok(Some(view)) = self.cached_tip() else {
+                return;
+            };
+            let Some(idx) = lookup(&view.index, key) else {
+                return;
+            };
+            let entry = view.index[idx];
+            let (relative, _) = crate::format::unpack_place(entry.place);
+            view.offset + usize::try_from(relative).unwrap_or(usize::MAX)
+        };
+        let arena = self.arena.as_mut_slice();
+        if start < arena.len() {
+            arena[start] ^= 0xFF;
+        }
+    }
+
     pub(crate) fn contains(&self, key: &Key) -> Result<bool, Error> {
-        Ok(self
-            .tip()?
-            .is_some_and(|parsed| lookup(parsed.index, key).is_some()))
+        let Some(view) = self.cached_tip()? else {
+            return Ok(false);
+        };
+        Ok(lookup(&view.index, key).is_some())
     }
 
     pub(crate) fn get(&self, key: &Key) -> Result<Option<(u16, Vec<u8>)>, Error> {
-        let Some(parsed) = self.tip()? else {
+        let Some(view) = self.cached_tip()? else {
             return Ok(None);
         };
-        let Some(idx) = lookup(parsed.index, key) else {
+        let Some(idx) = lookup(&view.index, key) else {
             return Ok(None);
         };
-        let (tag, bytes) = segment::payload(parsed.bytes, &parsed.index[idx])?;
-        Ok(Some((tag, bytes.to_vec())))
+        let entry = &view.index[idx];
+        let segment_bytes = &view.arena[view.offset..view.offset + view.seg_len];
+        // `payload` re-verifies the record CRC and the content address at
+        // serve time — every served byte's integrity holds regardless of
+        // the cached index (§3.6 invariant 5: never wrong bytes).
+        segment::payload(segment_bytes, entry)
+            .map(|(tag, bytes)| (tag, bytes.to_vec()))
+            .map(Some)
     }
 
     pub(crate) fn len(&self) -> usize {
-        match self.tip() {
-            Ok(Some(parsed)) => parsed.index.len(),
+        match self.cached_tip() {
+            Ok(Some(view)) => view.index.len(),
             _ => 0,
         }
     }
 
+    /// The committed tip through the cache (§5 W43). The head slots (64
+    /// bytes each) and the arena length are re-read on every access and
+    /// compared with what the cache was built from; any mismatch — a torn
+    /// slot, a flipped generation, a rewrite that moved the segment —
+    /// falls back to the full verify scan and repopulates the cache. The
+    /// segment bytes themselves are immutable once written (commits
+    /// append), so a cache hit serves the same verified view.
+    fn cached_tip(&self) -> Result<Option<TipView<'_>>, Error> {
+        let arena = self.arena.as_slice();
+        let slot0 = arena
+            .get(SLOT0_OFF..SLOT0_OFF + SLOT_LEN)
+            .ok_or(Error::Truncated)?;
+        let slot1 = arena
+            .get(SLOT1_OFF..SLOT1_OFF + SLOT_LEN)
+            .ok_or(Error::Truncated)?;
+        let arena_len = arena.len();
+        if let Some(cached) = self.tip_cache.borrow().as_ref()
+            && cached.slot0.as_slice() == slot0
+            && cached.slot1.as_slice() == slot1
+            && cached.arena_len == arena_len
+        {
+            let (offset, seg_len) = (cached.offset, cached.seg_len);
+            let cache = self.tip_cache.borrow();
+            return Ok(Some(TipView {
+                offset,
+                seg_len,
+                index: std::cell::Ref::map(cache, |cache| {
+                    &cache.as_ref().expect("the cache holds").index
+                }),
+                arena,
+            }));
+        }
+        let Some((off, _slot)) = self.committed_tip()? else {
+            *self.tip_cache.borrow_mut() = None;
+            return Ok(None);
+        };
+        let parse_started = std::time::Instant::now();
+        let parsed = segment::parse(arena, off)?;
+        crate::stats::add_us(
+            crate::stats::SEGMENT_PARSE,
+            crate::stats::elapsed_us(parse_started.elapsed()),
+        );
+        crate::stats::add_bytes(crate::stats::SEGMENT_PARSE, parsed.bytes.len() as u64);
+        crate::stats::bump(crate::stats::SEGMENT_PARSE);
+        let cache = TipCache {
+            slot0: slot0.try_into().expect("the slot is SLOT_LEN bytes"),
+            slot1: slot1.try_into().expect("the slot is SLOT_LEN bytes"),
+            arena_len,
+            offset: off,
+            seg_len: parsed.bytes.len(),
+            index: parsed.index.to_vec(),
+        };
+        let seg_len = cache.seg_len;
+        *self.tip_cache.borrow_mut() = Some(cache);
+        let cache = self.tip_cache.borrow();
+        Ok(Some(TipView {
+            offset: off,
+            seg_len,
+            index: std::cell::Ref::map(cache, |cache| {
+                &cache.as_ref().expect("the cache holds").index
+            }),
+            arena,
+        }))
+    }
+
     pub(crate) fn compact(&mut self) -> Result<usize, Error> {
+        let started = std::time::Instant::now();
+        let compacted_len = self.compact_inner()?;
+        crate::stats::add_us(
+            crate::stats::STORE_COMPACT,
+            crate::stats::elapsed_us(started.elapsed()),
+        );
+        crate::stats::add_bytes(crate::stats::STORE_COMPACT, compacted_len as u64);
+        crate::stats::bump(crate::stats::STORE_COMPACT);
+        Ok(compacted_len)
+    }
+
+    fn compact_inner(&mut self) -> Result<usize, Error> {
+        self.tip_cache.borrow_mut().take();
         let Some(parsed) = self.tip()? else {
             return Ok(0);
         };
@@ -405,6 +611,7 @@ impl Engine {
     pub(crate) fn collect(&mut self, keep: &BTreeSet<Key>) -> Result<usize, Error> {
         // Collection acts on committed generations; a staged-only store keeps
         // its staged set (filtered) and its (empty) arena.
+        self.tip_cache.borrow_mut().take();
         self.live.retain(|key, _| keep.contains(key));
         if self.generation == 0 {
             return Ok(0);
