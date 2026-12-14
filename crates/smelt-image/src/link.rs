@@ -28,6 +28,18 @@ use smelt_cas::{
     Store, Tag, crate_ingot_index_key,
 };
 
+/// The §2.5.3 patching dialect this host executes (§6's lane honesty, the
+/// same detection the run session performs): the image serves the machine
+/// code its lane runs.
+#[must_use]
+pub fn host_isa() -> Isa {
+    if cfg!(target_arch = "x86_64") {
+        Isa::X86_64
+    } else {
+        Isa::Aarch64
+    }
+}
+
 /// The §2.5.1 dev image: the plan's full 2 GiB reservation (1 GiB of
 /// `.text` slots at `0x0000_0000`, `.rodata` at `0x4000_0000`, GOT at
 /// `0x6000_0000`, `.data`/`.bss` at `0x6400_0000`, unwind/stackmap at
@@ -163,6 +175,151 @@ pub(crate) fn fetch_vouched(
         )));
     }
     Ok(ingot)
+}
+
+/// The ingot-link artifact of record's magic: the binding table a
+/// covered unit's build exports (W46 — the §2.4.5 clause "the stock rlib
+/// remains the artifact of record until W16 links ingots", superseded for
+/// covered units). The file is the link's record, not a supply: the ingot
+/// records stay the CAS's own content-addressed truth, and a consumer
+/// re-links from the store through [`link_crate_ingots`].
+pub const INGOT_LINK_MAGIC: [u8; 4] = *b"SMIL";
+
+/// The artifact format version this crate writes and accepts.
+pub const INGOT_LINK_VERSION: u32 = 1;
+
+/// Encode one crate's linked binding table as the artifact-of-record
+/// bytes a covered unit's build writes beside its outputs. The encoding
+/// is a pure function of the link (the deterministic link order, the
+/// fixed layout bases), so two checkouts of one fixture derive
+/// byte-identical artifacts (the W37/W41 identity precedent).
+#[must_use]
+pub fn encode_crate_link(link: &CrateLink) -> Vec<u8> {
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&INGOT_LINK_MAGIC);
+    wire.extend_from_slice(&INGOT_LINK_VERSION.to_le_bytes());
+    wire.extend_from_slice(
+        &u32::try_from(link.crate_name.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    wire.extend_from_slice(link.crate_name.as_bytes());
+    wire.extend_from_slice(
+        &u32::try_from(link.bindings.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    for bound in &link.bindings {
+        wire.extend_from_slice(bound.key.as_bytes());
+        wire.extend_from_slice(&bound.binding.symbol.to_le_bytes());
+        wire.extend_from_slice(&bound.binding.slot_addr.to_le_bytes());
+        wire.extend_from_slice(&(bound.binding.got_entry as u64).to_le_bytes());
+        wire.extend_from_slice(&(bound.binding.code_len as u64).to_le_bytes());
+        wire.push(u8::from(bound.cross_function));
+    }
+    wire
+}
+
+/// Decode an ingot-link artifact's binding table — the downstream
+/// consumer's read edge. Every structural fault (magic, version, truncation)
+/// is a [`LinkError::Integrity`]; the decoded [`CrateLink`] mirrors the
+/// link that produced the artifact.
+///
+/// # Panics
+///
+/// Never on any input: the fixed-size slices the decoder indexes are
+/// length-checked before every `try_into`, and the final consumed-length
+/// check is a `debug_assert` (a release build skips it).
+///
+/// # Errors
+///
+/// Returns [`LinkError::Integrity`] when the bytes are not an ingot-link
+/// artifact of this crate's version, or end mid-field.
+pub fn decode_crate_link(bytes: &[u8]) -> Result<CrateLink, LinkError> {
+    let integrity = |why: String| LinkError::Integrity(format!("the ingot link artifact: {why}"));
+    if bytes.len() < 12 || bytes[..4] != INGOT_LINK_MAGIC {
+        return Err(integrity("the magic does not open the file".to_owned()));
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().expect("the slice is 4 bytes"));
+    if version != INGOT_LINK_VERSION {
+        return Err(integrity(format!(
+            "the version {version} is not {INGOT_LINK_VERSION}"
+        )));
+    }
+    let mut cursor = 8_usize;
+    let read_u32 = |cursor: &mut usize| -> Result<u32, LinkError> {
+        let end = cursor
+            .checked_add(4)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| integrity("the file ends mid-count".to_owned()))?;
+        let value = u32::from_le_bytes(
+            bytes[*cursor..end]
+                .try_into()
+                .expect("the slice is 4 bytes"),
+        );
+        *cursor = end;
+        Ok(value)
+    };
+    let name_len = read_u32(&mut cursor)? as usize;
+    let name_end = cursor
+        .checked_add(name_len)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| integrity("the file ends mid-name".to_owned()))?;
+    let crate_name = String::from_utf8(bytes[cursor..name_end].to_vec())
+        .map_err(|error| integrity(format!("the crate name is not UTF-8: {error}")))?;
+    cursor = name_end;
+    let count = read_u32(&mut cursor)? as usize;
+    let entry_len = 32 + 8 + 8 + 8 + 8 + 1;
+    let entries_end = cursor
+        .checked_add(
+            count
+                .checked_mul(entry_len)
+                .ok_or_else(|| integrity("the entry count overflows the file".to_owned()))?,
+        )
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| integrity("the file ends mid-bindings".to_owned()))?;
+    let mut bindings = Vec::with_capacity(count);
+    for _ in 0..count {
+        let key = Key::from_bytes(
+            bytes[cursor..cursor + 32]
+                .try_into()
+                .expect("the slice is 32"),
+        );
+        cursor += 32;
+        let read_u64 = |cursor: &mut usize| -> u64 {
+            let value = u64::from_le_bytes(
+                bytes[*cursor..*cursor + 8]
+                    .try_into()
+                    .expect("the slice is 8"),
+            );
+            *cursor += 8;
+            value
+        };
+        let symbol = read_u64(&mut cursor);
+        let slot_addr = read_u64(&mut cursor);
+        let got_entry = read_u64(&mut cursor);
+        let code_len = read_u64(&mut cursor);
+        let cross_function = bytes[cursor] == 1;
+        cursor += 1;
+        bindings.push(IngotBinding {
+            key,
+            binding: Binding {
+                symbol,
+                slot_addr,
+                got_entry: usize::try_from(got_entry).unwrap_or(usize::MAX),
+                code_len: usize::try_from(code_len).unwrap_or(usize::MAX),
+            },
+            cross_function,
+        });
+    }
+    debug_assert_eq!(
+        cursor, entries_end,
+        "the decoder consumed exactly the bindings"
+    );
+    Ok(CrateLink {
+        crate_name,
+        bindings,
+    })
 }
 
 /// Link one crate's emitted ingot set from the real store into `image`.
