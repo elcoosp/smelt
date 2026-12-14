@@ -45,7 +45,7 @@ use smelt_cas::{
     crate_ingot_index_key, drive_bounds, drive_launch_gate, no_op, planted_over_budget,
     plugin_fallback_key, selection_key,
 };
-use smelt_driver::{BuildReport, BuildRequest, run_build};
+use smelt_driver::{BuildReport, BuildRequest, PollLatencyRow, poll_latency_row, run_build};
 
 /// The runner class this sandbox produces (§4.3: "Sandbox-class runners
 /// may produce *development* numbers"; launch gates require `REF-MAC`).
@@ -851,7 +851,7 @@ fn push_corpus_rows_json(text: &mut String, corpus_rows: &[CorpusReading]) {
             text,
             "    {{\"corpus\": \"{}\", \"variant\": \"{}\", \"p50_us\": {}, \"p99_us\": {}, \
              \"reps\": {}, \"warmups_discarded\": {}, \"units_rebuilt\": {}, \"units_total\": \
-             {}, \"warmup_anomalies\": {}, \"evidence\": {}, \"command\": \"{}\"}}{comma}",
+             {}, \"warmup_anomalies\": {}, \"evidence\": {}, \"command\": \"{}\", {}}}{comma}",
             escape(&reading.corpus),
             escape(reading.variant),
             reading.p50_us,
@@ -866,9 +866,46 @@ fn push_corpus_rows_json(text: &mut String, corpus_rows: &[CorpusReading]) {
                 None => "null".to_owned(),
             },
             escape(&reading.command),
+            push_row_breakdown_json(reading),
         );
     }
     let _ = writeln!(text, "  ],");
+}
+
+/// The breakdown half of one corpus row's JSON object (§5 W43): the
+/// warm cycle's `phases` rows and the FE-boundary `poll` row, or
+/// `\"phases\": [], \"poll\": null` when the reading carries none.
+fn push_row_breakdown_json(reading: &CorpusReading) -> String {
+    let mut text = String::from("\"phases\": [");
+    for (index, row) in reading.phases.iter().enumerate() {
+        let comma = if index + 1 == reading.phases.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = write!(
+            text,
+            "{{\"phase\": \"{}\", \"us\": {}, \"bytes\": {}, \"count\": {}}}{comma}",
+            escape(row.phase),
+            row.us,
+            row.bytes,
+            row.count,
+        );
+    }
+    let _ = write!(text, "], \"poll\": ");
+    match reading.poll {
+        Some(poll) => {
+            let _ = write!(
+                text,
+                "{{\"p50_us\": {}, \"p99_us\": {}, \"samples\": {}, \"harvest_commits\": {}}}",
+                poll.p50_us, poll.p99_us, poll.samples, poll.harvest_commits
+            );
+        }
+        None => {
+            text.push_str("null");
+        }
+    }
+    text
 }
 
 fn push_launch_json(text: &mut String, launch: &LaunchSection) {
@@ -935,7 +972,11 @@ fn push_launch_json(text: &mut String, launch: &LaunchSection) {
             escape(&corpus.reason),
         );
     }
-    let _ = writeln!(text, "  ]");
+    let _ = writeln!(text, "  ],");
+    // The comma above closes the corpora array before corpus_notes — the
+    // report must stay valid JSON when the array is empty (the W43
+    // delivery's micro-debt: nothing parsed the report, so the missing
+    // comma survived every render-identity gate).
     let _ = writeln!(text, "  \"corpus_notes\": [");
     for (index, note) in launch.corpus_notes.iter().enumerate() {
         let comma = if index + 1 == launch.corpus_notes.len() {
@@ -1051,6 +1092,18 @@ pub struct CorpusReading {
     pub evidence: Option<String>,
     /// The exact command the reading belongs to (INV-12).
     pub command: String,
+    /// The warm cycle's phase breakdown (§5 W43): where the wall went,
+    /// from the LAST measured cycle's build report — the store edges
+    /// (open, commit, flush, compaction, flock waits), the content
+    /// hashing, the reuse gates, the restore ladder, the metadata
+    /// commits, the worker spawns, the dispatched session counts, and
+    /// the coordinator's stages. Empty on traces that never built.
+    pub phases: Vec<smelt_cas::stats::PhaseRow>,
+    /// The FE-boundary poll row over the LAST measured cycle's trace (the
+    /// W39 S3 instrumentation): the poll-induced commit latency p50/p99
+    /// with the boundary counts — the evidence the `POLL_TICK` decision
+    /// rides. `None` when no metadata committed mid-flight.
+    pub poll: Option<PollLatencyRow>,
 }
 
 /// One §4.3 corpus the run recorded: a materialized corpus's identity and
@@ -1548,6 +1601,10 @@ pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError
     let mut walls_us = Vec::with_capacity(opts.reps);
     let mut units_rebuilt = 0_usize;
     let mut warmup_anomalies = 0_usize;
+    // The breakdown carrier (§5 W43): the LAST measured cycle's phase
+    // rows and poll row — a steady warm cycle's wall decomposition.
+    let mut last_phases: Vec<smelt_cas::stats::PhaseRow> = Vec::new();
+    let mut last_poll: Option<PollLatencyRow> = None;
     for cycle in 0..(opts.warmups + opts.reps) {
         edit_member_body(&opts.root, &opts.leaf, cycle)?;
         let started = Instant::now();
@@ -1555,6 +1612,10 @@ pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError
             .map_err(|error| BoundsError::Io(format!("warm-edit cycle {cycle}: {error}")))?;
         let wall = started.elapsed();
         let measured = cycle >= opts.warmups;
+        if measured {
+            last_phases = report.phases.clone();
+            last_poll = poll_latency_row(&report.trace);
+        }
         match assert_rebuilt_exactly(&report, &opts.leaf) {
             Ok(rebuilt) => units_rebuilt = rebuilt,
             // The §4.3 warmup rule: a warmup cycle's first-session noise
@@ -1616,6 +1677,8 @@ pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError
                 opts.corpus, opts.workers
             ),
         },
+        phases: last_phases,
+        poll: last_poll,
     })
 }
 
@@ -1712,6 +1775,8 @@ pub fn probe_cascade(opts: &CascadeOpts) -> Result<CorpusReading, BoundsError> {
             "xtask bounds --cascade --corpus {} --workers {}",
             opts.corpus, opts.workers
         ),
+        phases: Vec::new(),
+        poll: None,
     })
 }
 
