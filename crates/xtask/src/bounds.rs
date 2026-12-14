@@ -40,9 +40,10 @@ use std::process::Command;
 use std::time::Instant;
 
 use smelt_cas::{
-    BLAZE_TOLERANCE_PCT, BoundsReport, Certificate, Key, Measurement, MemoryStore, Metric, Profile,
-    RunnerClass, Store, Tag, Watcher, bounds_fixture, drive_bounds, drive_launch_gate, no_op,
-    planted_over_budget,
+    BLAZE_TOLERANCE_PCT, BoundsReport, Certificate, FileStore, Key, Measurement, MemoryStore,
+    Metric, Profile, RunnerClass, Store, Tag, Watcher, bounds_fixture, crate_identity_key,
+    crate_ingot_index_key, drive_bounds, drive_launch_gate, no_op, planted_over_budget,
+    plugin_fallback_key, selection_key,
 };
 use smelt_driver::{BuildReport, BuildRequest, run_build};
 
@@ -634,6 +635,11 @@ pub struct LaunchSection {
     /// The corpus probe's honest refusals (a warm cycle that reran past
     /// the edited unit names its reran set — never a number).
     pub corpus_notes: Vec<String>,
+    /// The §4.1 corpus rows this run recorded, in row order: the stock
+    /// warm-edit reading, the plugin-path reading, the cascade reading —
+    /// each carrying the §4.3 protocol fields, the INV-04 granularity,
+    /// and the INV-12 command (the report's per-variant rows).
+    pub corpus_rows: Vec<CorpusReading>,
 }
 
 /// Build the launch section for a run that carries corpus-tier readings:
@@ -669,6 +675,12 @@ pub fn launch_section_with_corpus(
             measured_us: reading.p50_us,
         });
     }
+    if let Some(reading) = corpus.warm_edit_plugin.as_ref() {
+        readings.push(Measurement {
+            metric: Metric::WarmEditPath,
+            measured_us: reading.p50_us,
+        });
+    }
     let mut measurements = measurement_rows(&readings);
     if let (Some(row), Some(reading)) = (
         measurements
@@ -694,6 +706,14 @@ pub fn launch_section_with_corpus(
     ) {
         row.p99_us = Some(reading.p99_us);
     }
+    if let (Some(row), Some(reading)) = (
+        measurements
+            .iter_mut()
+            .find(|row| row.metric == Metric::WarmEditPath.label()),
+        corpus.warm_edit_plugin.as_ref(),
+    ) {
+        row.p99_us = Some(reading.p99_us);
+    }
     let report = drive_bounds(&readings);
     let gate = drive_launch_gate(RunnerClass::DevSandbox, &report);
     let mut notes = corpus.corpus_notes.clone();
@@ -703,6 +723,18 @@ pub fn launch_section_with_corpus(
             reading.units_rebuilt, reading.units_total, reading.reps
         ));
     }
+    if let Some(reading) = corpus.warm_edit_plugin.as_ref() {
+        notes.push(format!(
+            "warm-edit [plugin]: {}/{} units rebuilt per cycle ({} reps) — {}",
+            reading.units_rebuilt,
+            reading.units_total,
+            reading.reps,
+            reading
+                .evidence
+                .as_deref()
+                .unwrap_or("no plugin-run evidence recorded")
+        ));
+    }
     LaunchSection {
         runner_class: RunnerClass::DevSandbox.label(),
         verdict: gate.verdict.label(),
@@ -710,6 +742,19 @@ pub fn launch_section_with_corpus(
         measurements,
         corpora: corpus.corpora.clone(),
         corpus_notes: notes,
+        corpus_rows: {
+            let mut rows = Vec::new();
+            if let Some(reading) = corpus.warm_edit.as_ref() {
+                rows.push(reading.clone());
+            }
+            if let Some(reading) = corpus.warm_edit_plugin.as_ref() {
+                rows.push(reading.clone());
+            }
+            if let Some(reading) = corpus.cascade.as_ref() {
+                rows.push(reading.clone());
+            }
+            rows
+        },
     }
 }
 
@@ -789,6 +834,43 @@ pub fn report_json(
 /// verdict, the W31 checklist, the recorded corpora, and the corpus
 /// probe's refusals — one helper so the renderer stays under its lint
 /// line budget and each section reads in order.
+/// The §4.1 corpus rows' JSON (§5 W39's S1/S2): one row per recorded
+/// reading — the stock and plugin-path warm-edit readings and the cascade
+/// reading — each with the §4.3 protocol fields, the INV-04 granularity,
+/// the plugin-run evidence (null on the stock path), and the INV-12
+/// command.
+fn push_corpus_rows_json(text: &mut String, corpus_rows: &[CorpusReading]) {
+    let _ = writeln!(text, "  \"corpus_rows\": [");
+    for (index, reading) in corpus_rows.iter().enumerate() {
+        let comma = if index + 1 == corpus_rows.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = writeln!(
+            text,
+            "    {{\"corpus\": \"{}\", \"variant\": \"{}\", \"p50_us\": {}, \"p99_us\": {}, \
+             \"reps\": {}, \"warmups_discarded\": {}, \"units_rebuilt\": {}, \"units_total\": \
+             {}, \"warmup_anomalies\": {}, \"evidence\": {}, \"command\": \"{}\"}}{comma}",
+            escape(&reading.corpus),
+            escape(reading.variant),
+            reading.p50_us,
+            reading.p99_us,
+            reading.reps,
+            reading.warmups_discarded,
+            reading.units_rebuilt,
+            reading.units_total,
+            reading.warmup_anomalies,
+            match &reading.evidence {
+                Some(text) => format!("\"{}\"", escape(text)),
+                None => "null".to_owned(),
+            },
+            escape(&reading.command),
+        );
+    }
+    let _ = writeln!(text, "  ],");
+}
+
 fn push_launch_json(text: &mut String, launch: &LaunchSection) {
     let _ = writeln!(text, "  \"measurements\": [");
     for (index, row) in launch.measurements.iter().enumerate() {
@@ -835,6 +917,7 @@ fn push_launch_json(text: &mut String, launch: &LaunchSection) {
         );
     }
     let _ = writeln!(text, "  ],");
+    push_corpus_rows_json(text, &launch.corpus_rows);
     let _ = writeln!(text, "  \"corpora\": [");
     for (index, corpus) in launch.corpora.iter().enumerate() {
         let comma = if index + 1 == launch.corpora.len() {
@@ -958,6 +1041,14 @@ pub struct CorpusReading {
     /// (`a_fanin_three_leaf_edit_rebuilds_exactly_the_leaf`); this field is
     /// expected to read 0 on a steady runner.
     pub warmup_anomalies: usize,
+    /// Which path the reading measured (§5 W39's S1/S2): the stock path
+    /// (`stock`) or the plugin path (`plugin` — the `-Zcodegen-backend`
+    /// dylib attempt + the CG stock re-invocation per warm cycle).
+    pub variant: &'static str,
+    /// The plugin-run evidence the row carried (§5 W39's S1: the row
+    /// must carry evidence the plugin actually ran): the plugin's own
+    /// record kinds found for the edited unit. `None` on the stock path.
+    pub evidence: Option<String>,
     /// The exact command the reading belongs to (INV-12).
     pub command: String,
 }
@@ -991,6 +1082,9 @@ pub struct CorpusStatus {
 pub struct CorpusProbe {
     /// The warm-edit reading, when the corpus probe measured one.
     pub warm_edit: Option<CorpusReading>,
+    /// The plugin-path warm-edit reading (§5 W39's S1/S2), when the run
+    /// measured one — a separate row, never a relabeled stock row.
+    pub warm_edit_plugin: Option<CorpusReading>,
     /// The cascade reading, when the corpus probe measured one.
     pub cascade: Option<CorpusReading>,
     /// The corpora the run recorded (a materialized CORPUS-RG, …).
@@ -1071,6 +1165,11 @@ pub struct WarmEditOpts {
     pub reps: usize,
     /// The INV-12 corpus label the reading records.
     pub corpus: String,
+    /// The plugin dylib the variant attempts every unit with (§5 W39's
+    /// S1); `None` measures the stock path — through a driver copy with
+    /// no dylib beside it, so the pool's auto-located attempt never
+    /// relabels a stock row.
+    pub plugin: Option<std::path::PathBuf>,
 }
 
 /// The ruling one materialized corpus's registry closure records (§5 W36).
@@ -1132,18 +1231,17 @@ pub fn corpus_closure_ruling(materialized: &Path) -> Result<ClosureRuling, Bound
         });
     }
 
-    // The corpus's own boundary facts: the root manifest's bin targets and
-    // proc-macro libs are the workspace members a normal-dep build cannot
-    // compile yet, named beside the closure's own.
+    // The corpus's own boundary facts: the proc-macro libs the W42
+    // boundary owns. The W36-era bin-target set is gone — W37 landed bin
+    // targets through the stock path, so a bin no longer refuses a build.
     let mut proc_macros: Vec<String> = Vec::new();
-    let mut bins: Vec<String> = Vec::new();
     let root_manifest = materialized.join("Cargo.toml");
     if root_manifest.is_file() {
         let bytes = fs::read(&root_manifest)
             .map_err(|error| BoundsError::Io(format!("{}: {error}", root_manifest.display())))?;
         let manifest = smelt_cas::Manifest::parse(&bytes)
             .map_err(|error| BoundsError::Io(format!("{}: {error}", root_manifest.display())))?;
-        classify_boundaries(&manifest, &mut proc_macros, &mut bins);
+        classify_boundaries(&manifest, &mut proc_macros);
     }
 
     let mut resolved = 0_usize;
@@ -1173,27 +1271,26 @@ pub fn corpus_closure_ruling(materialized: &Path) -> Result<ClosureRuling, Bound
             .map_err(|error| BoundsError::Io(format!("{}: {error}", manifest_path.display())))?;
         let manifest = smelt_cas::Manifest::parse(&bytes)
             .map_err(|error| BoundsError::Io(format!("{}: {error}", manifest_path.display())))?;
-        classify_boundaries(&manifest, &mut proc_macros, &mut bins);
+        classify_boundaries(&manifest, &mut proc_macros);
         resolved += 1;
     }
 
     proc_macros.sort();
     proc_macros.dedup();
-    bins.sort();
-    bins.dedup();
-    let reason = if proc_macros.is_empty() && bins.is_empty() {
+    let reason = if proc_macros.is_empty() {
         format!(
             "all {resolved} registry packages in the closure resolve from the local \
              cargo registry cache; the warm-edit probe may run against the corpus \
-             (feature resolution is the unmodeled remainder — W37+)"
+             (feature resolution is the W40 boundary; registry proc-macro crates \
+             are the W42 boundary)"
         )
     } else {
         format!(
             "all {resolved} registry packages resolve from the local cargo registry \
-             cache; the boundaries that still refuse a build are named: proc-macro \
-             crates [{}]; bin targets [{}]; feature resolution unmodeled (W37+)",
-            proc_macros.join(", "),
-            bins.join(", ")
+             cache; the boundaries that still refuse a full build are named: \
+             proc-macro crates [{}] (the W42 boundary); feature resolution unmodeled \
+             (the W40 boundary)",
+            proc_macros.join(", ")
         )
     };
     Ok(ClosureRuling {
@@ -1202,22 +1299,13 @@ pub fn corpus_closure_ruling(materialized: &Path) -> Result<ClosureRuling, Bound
     })
 }
 
-/// Fold one manifest's boundary facts into the ruling's sets: a lib target
-/// carrying `proc-macro = true`, and every `[[bin]]` target.
-fn classify_boundaries(
-    manifest: &smelt_cas::Manifest,
-    proc_macros: &mut Vec<String>,
-    bins: &mut Vec<String>,
-) {
+/// Fold one manifest's boundary fact into the ruling's set: a lib target
+/// carrying `proc-macro = true` (the W42 boundary; the W36-era bin-target
+/// arm is gone — W37 landed bin targets through the stock path).
+fn classify_boundaries(manifest: &smelt_cas::Manifest, proc_macros: &mut Vec<String>) {
     for spec in &manifest.targets {
-        match spec.kind {
-            smelt_cas::TargetKind::Lib => {
-                if spec.proc_macro {
-                    proc_macros.push(manifest.package.clone());
-                }
-            }
-            smelt_cas::TargetKind::Bin => bins.push(spec.name.clone()),
-            smelt_cas::TargetKind::Test | smelt_cas::TargetKind::Bench => {}
+        if spec.kind == smelt_cas::TargetKind::Lib && spec.proc_macro {
+            proc_macros.push(manifest.package.clone());
         }
     }
 }
@@ -1257,6 +1345,154 @@ pub fn ensure_driver(workspace_root: &Path) -> Result<PathBuf, BoundsError> {
     }
 }
 
+/// Build the workspace's `smelt-codegen` dylib through the real cargo
+/// edge and return its path — the plugin-path probe's `-Zcodegen-backend`
+/// attempt seam, the same locator the CLI uses (`crates/smelt/src/run.rs`:
+/// build the member, then locate `libsmelt_codegen.so` beside the other
+/// targets; §2.4.1).
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when the build fails or the dylib does not
+/// land, with the diagnostic tail named.
+pub fn ensure_plugin(workspace_root: &Path) -> Result<PathBuf, BoundsError> {
+    let target = workspace_root.join("target").join("debug");
+    let plugin = target.join(format!(
+        "{}smelt_codegen{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    if !plugin.is_file() {
+        let output = Command::new("cargo")
+            .args(["build", "-p", "smelt-codegen"])
+            .current_dir(workspace_root)
+            .output()
+            .map_err(|error| BoundsError::Io(format!("cargo build -p smelt-codegen: {error}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail = stderr.lines().rev().take(3).collect::<Vec<_>>().join(" | ");
+            return Err(BoundsError::Io(format!(
+                "cargo build -p smelt-codegen failed: {tail}"
+            )));
+        }
+    }
+    if plugin.is_file() {
+        Ok(plugin)
+    } else {
+        Err(BoundsError::Io(format!(
+            "{}: the plugin dylib did not land",
+            plugin.display()
+        )))
+    }
+}
+
+/// Copy the driver binary into a scratch directory with nothing beside it
+/// and return the copy's path — the stock probes' deterministic driver.
+/// The pool's `plugin: None` auto-locates a `-Zcodegen-backend` dylib
+/// beside the driver (`smelt_driver`'s locator), and a workspace that
+/// built `smelt-codegen` once carries one, so a stock row driven through
+/// the workspace's own target dir would silently ride the plugin path —
+/// the `m8_bin_targets` convention, lifted to the harness level.
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when the copy fails, with both paths named.
+pub fn stock_driver_copy(driver: &Path) -> Result<PathBuf, BoundsError> {
+    let dir = std::env::temp_dir().join(format!("smelt-stock-driver-{}", std::process::id()));
+    fs::create_dir_all(&dir)
+        .map_err(|error| BoundsError::Io(format!("{}: {error}", dir.display())))?;
+    let copy = dir.join("smelt-driver");
+    if !copy.is_file() {
+        fs::copy(driver, &copy).map_err(|error| {
+            BoundsError::Io(format!(
+                "{} → {}: {error}",
+                driver.display(),
+                copy.display()
+            ))
+        })?;
+    }
+    Ok(copy)
+}
+
+/// The plugin-run evidence a plugin-path row requires (§5 W39's S1: "the
+/// row must carry evidence the plugin actually ran (identity/ingot/
+/// fallback records present in the arena) — a `plugin:None` row relabeled
+/// `plugin` is forbidden"): which of the plugin's own records are present
+/// for the edited unit in the build's records store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginEvidence {
+    /// The plugin's own record kinds found for the unit, in the order
+    /// probed: `"fallback"` — every plugin-attempted session that hands
+    /// codegen to stock rustc (§2.4.5) wrote one, the minimal proof a
+    /// plugin session ran on this crate — plus its own `"identity"`
+    /// (W10b), `"selection"` (W26), and `"ingot-index"` (§2.4.4) records.
+    pub kinds: Vec<&'static str>,
+}
+
+/// Read the plugin-run evidence for `crate_name` out of the build's
+/// records store (`<root>/target/smelt/fallbacks.cas`, the store the
+/// coordinator names for the plugin's env-edge writes): the plugin's
+/// fallback record plus its own identity/selection/ingot-index records.
+/// A store without the fallback record REFUSES — a plugin-path row never
+/// records without the plugin's own bytes in the store.
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when the store is missing or unreadable,
+/// or when the plugin left no fallback record for the unit.
+pub fn plugin_ran_evidence(root: &Path, crate_name: &str) -> Result<PluginEvidence, BoundsError> {
+    let store_path = root.join("target").join("smelt").join("fallbacks.cas");
+    let store = FileStore::open(&store_path).map_err(|error| {
+        BoundsError::Io(format!(
+            "the plugin-path row refuses: no records store at {} ({error}) — the plugin \
+             never ran here, and a plugin:None row relabeled \"plugin\" is forbidden \
+             (§5 W39's S1)",
+            store_path.display()
+        ))
+    })?;
+    let present = |key: &Key| store.get(key).ok().flatten().is_some();
+    let mut kinds: Vec<&'static str> = Vec::new();
+    if present(&plugin_fallback_key(crate_name)) {
+        kinds.push("fallback");
+    }
+    if present(&crate_identity_key(crate_name)) {
+        kinds.push("identity");
+    }
+    if present(&selection_key(crate_name)) {
+        kinds.push("selection");
+    }
+    if present(&crate_ingot_index_key(crate_name)) {
+        kinds.push("ingot-index");
+    }
+    if !kinds.contains(&"fallback") {
+        return Err(BoundsError::Io(format!(
+            "the plugin-path row refuses: the plugin left no fallback record for {crate_name} \
+             in {} — the warm cycle did not drive the plugin, and a plugin:None row relabeled \
+             \"plugin\" is forbidden (§5 W39's S1)",
+            store_path.display()
+        )));
+    }
+    if !kinds.contains(&"identity")
+        && !kinds.contains(&"selection")
+        && !kinds.contains(&"ingot-index")
+    {
+        return Err(BoundsError::Io(format!(
+            "the plugin-path row refuses: the plugin's own identity/selection/ingot records \
+             for {crate_name} are missing from {} — the fallback record alone is not the \
+             plugin's run evidence (§5 W39's S1)",
+            store_path.display()
+        )));
+    }
+    Ok(PluginEvidence { kinds })
+}
+
+/// The evidence summary a recorded plugin row carries: the plugin's own
+/// record kinds found for the edited unit.
+#[must_use]
+fn evidence_summary(evidence: &PluginEvidence) -> String {
+    evidence.kinds.join("+")
+}
+
 /// The corpus-tier warm-edit probe: the §4.3 protocol over the real
 /// driver build of the materialized corpus. One cold build primes the
 /// stores (its wall is discarded), then `warmups + reps` cycles each
@@ -1272,11 +1508,24 @@ pub fn ensure_driver(workspace_root: &Path) -> Result<PathBuf, BoundsError> {
 /// Returns [`BoundsError::Io`] when a build fails or a cycle's rebuild
 /// granularity breaches INV-04, with the units named.
 pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError> {
+    // The stock variant's deterministic driver: a copy of the driver
+    // binary with no dylib beside it, so the pool's auto-located
+    // `-Zcodegen-backend` attempt never rides the stock row. The plugin
+    // variant pins its dylib explicitly (the CLI's locator).
+    let driver = opts
+        .driver
+        .clone()
+        .ok_or_else(|| BoundsError::Io("the warm-edit probe needs its driver binary".to_owned()))?;
+    let driver = match &opts.plugin {
+        Some(_) => driver,
+        None => stock_driver_copy(&driver)?,
+    };
+    let plugin_path = opts.plugin.clone();
     let request = |root: &Path| BuildRequest {
         root: root.to_path_buf(),
         workers: opts.workers,
-        driver: opts.driver.clone(),
-        plugin: None,
+        driver: Some(driver.clone()),
+        plugin: plugin_path.clone(),
         flags: Vec::new(),
         profile: Profile::Dev,
     };
@@ -1328,6 +1577,22 @@ pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError
         .copied()
         .ok_or_else(|| BoundsError::Io("no warm-edit reps measured".to_owned()))?;
     let p99 = walls_us.last().copied().unwrap_or(p50);
+    // The plugin-path row's evidence clause (§5 W39's S1): the plugin's
+    // own records must be in the corpus's records store before the row
+    // records — a plugin:None row relabeled "plugin" is forbidden.
+    let (variant, evidence) = if plugin_path.is_some() {
+        let evidence = plugin_ran_evidence(&opts.root, &opts.leaf)?;
+        (
+            "plugin",
+            Some(format!(
+                "plugin ran: {} records for {} in target/smelt/fallbacks.cas",
+                evidence_summary(&evidence),
+                opts.leaf
+            )),
+        )
+    } else {
+        ("stock", None)
+    };
     Ok(CorpusReading {
         corpus: opts.corpus.clone(),
         p50_us: p50,
@@ -1337,10 +1602,20 @@ pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError
         units_rebuilt,
         units_total: cold.units.len(),
         warmup_anomalies,
-        command: format!(
-            "xtask bounds --warm-edit --corpus {} --workers {}",
-            opts.corpus, opts.workers
-        ),
+        variant,
+        evidence,
+        command: match plugin_path.as_ref() {
+            Some(dylib) => format!(
+                "xtask bounds --warm-edit --plugin --corpus {} --workers {} --plugin-dylib {}",
+                opts.corpus,
+                opts.workers,
+                dylib.display()
+            ),
+            None => format!(
+                "xtask bounds --warm-edit --corpus {} --workers {}",
+                opts.corpus, opts.workers
+            ),
+        },
     })
 }
 
@@ -1357,10 +1632,18 @@ pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError
 /// Returns [`BoundsError::Io`] when a build fails or a cycle's rebuild
 /// set stops short of the DAG, with the units named.
 pub fn probe_cascade(opts: &CascadeOpts) -> Result<CorpusReading, BoundsError> {
+    // The cascade's stock-path driver: a copy with no dylib beside it,
+    // the same determinism the warm-edit probe applies (the pool's
+    // auto-located plugin attempt must never ride a stock row silently).
+    let driver = opts
+        .driver
+        .clone()
+        .ok_or_else(|| BoundsError::Io("the cascade probe needs its driver binary".to_owned()))?;
+    let driver = stock_driver_copy(&driver)?;
     let request = |root: &Path| BuildRequest {
         root: root.to_path_buf(),
         workers: opts.workers,
-        driver: opts.driver.clone(),
+        driver: Some(driver.clone()),
         plugin: None,
         flags: Vec::new(),
         profile: Profile::Dev,
@@ -1423,6 +1706,8 @@ pub fn probe_cascade(opts: &CascadeOpts) -> Result<CorpusReading, BoundsError> {
         units_rebuilt,
         units_total,
         warmup_anomalies,
+        variant: "stock",
+        evidence: None,
         command: format!(
             "xtask bounds --cascade --corpus {} --workers {}",
             opts.corpus, opts.workers
@@ -1543,6 +1828,14 @@ pub fn rg_status(materialized: &Path) -> Result<CorpusStatus, BoundsError> {
 
 /// The JSON string escaping the report needs: quotes, backslashes, and
 /// control bytes never break the record.
+/// The JSON string escaping the harness's renderers need — the report's
+/// and the ref-kit bundle's shared rules (quotes, backslashes, and
+/// control bytes never break the record).
+#[must_use]
+pub fn json_escape(text: &str) -> String {
+    escape(text)
+}
+
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
