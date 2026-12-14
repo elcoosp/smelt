@@ -160,6 +160,7 @@ fn build_bench(schema: &Schema) {
         units,
         build_scripts: Vec::new(),
         proc_macros: Vec::new(),
+        phases: Vec::new(),
     };
 
     let start = Instant::now();
