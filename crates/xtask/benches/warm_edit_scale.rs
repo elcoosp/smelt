@@ -71,6 +71,8 @@ fn main() {
     let leaf = members.last().expect("the corpus has a leaf").clone();
     let started = Instant::now();
     let stock = probe_warm_edit(&WarmEditOpts {
+        flags: Vec::new(),
+        resident: false,
         root: stock_dir.clone(),
         leaf: leaf.clone(),
         driver: Some(driver.clone()),
@@ -94,6 +96,8 @@ fn main() {
     let plugin_leaf = members.last().expect("the corpus has a leaf").clone();
     let started = Instant::now();
     let plugin = probe_warm_edit(&WarmEditOpts {
+        flags: Vec::new(),
+        resident: false,
         root: plugin_dir.clone(),
         leaf: plugin_leaf,
         driver: Some(driver),
