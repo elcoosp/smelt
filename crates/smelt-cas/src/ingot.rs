@@ -620,6 +620,23 @@ pub fn crate_ingot_write_count_key(crate_name: &str) -> Key {
     Key::domain(INGOT_WRITE_COUNT_LABEL, &[crate_name.as_bytes()])
 }
 
+/// The domain label a crate's covered-emit record keys itself under (§5
+/// W46's coverage telemetry): the record carries the content key of the
+/// identity derivation the crate's current ingot index belongs to, so a
+/// stale index (an emit from an older source state) never vouches for a
+/// newer attempt.
+pub const COVERED_EMIT_LABEL: &str = "smelt covered emit 1";
+
+/// The CAS key of one crate's covered-emit record (§5 W46): the 32-byte
+/// content key of the `crate_identity_key` record the backend's
+/// full-coverage emit was derived alongside. The driver's
+/// artifact-of-record gate vouches the index against it — the index is
+/// this attempt's emit only when the live identity record's key matches.
+#[must_use]
+pub fn covered_emit_key(crate_name: &str) -> Key {
+    Key::domain(COVERED_EMIT_LABEL, &[crate_name.as_bytes()])
+}
+
 /// A crate's ingot index: the sorted, deduplicated set of compile keys the
 /// backend's W12 emit produced for the crate's forge-covered bodies
 /// (§2.4.4 "Emit `IngotHeader + code + Reloc[] + rodata + unwind +
