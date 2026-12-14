@@ -93,6 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         warmups: 3,
         reps: 2,
         corpus: format!("CORPUS-{}-DEMO", spec.crates),
+        plugin: None,
     };
     match probe_warm_edit(&opts) {
         Ok(reading) => println!(
