@@ -56,8 +56,8 @@ use std::time::Duration;
 
 use smelt_cas::{
     Attempt, CodeId, ExecViolation, FileStore, Graph, Lockfile, Manifest, Outcome, Postings,
-    Record, SelectionRecord, Store, Tag, TargetKind, TestSpec, Verdict, drive_exec, result_key,
-    select, selection_key, test_key,
+    Record, SelectionRecord, Store, Tag, TargetKind, TestSpec, Verdict, drive_exec,
+    harness_selection_key, result_key, select, selection_key, test_key,
 };
 use smelt_driver::{BuildReport, DriverError};
 
@@ -430,7 +430,10 @@ fn harness_selections(
     let store = crate::run::open_records(root)?;
     let mut records = BTreeMap::new();
     for crate_name in crates {
-        let Some((_, bytes)) = store.get(&selection_key(crate_name))? else {
+        // The harness session's record rides the harness domain (the M1
+        // warm-verdict fix): its bindings fold the `cfg(test)` items, and
+        // the lib record's key is the changed set's current side.
+        let Some((_, bytes)) = store.get(&harness_selection_key(crate_name))? else {
             return Err(TestError::Store(format!(
                 "the {crate_name} harness session wrote no selection record: \
                  the postings have no source"
