@@ -167,6 +167,8 @@ fn launch_section_carries_the_measured_cascade_row() {
         units_rebuilt: 9,
         units_total: 9,
         warmup_anomalies: 0,
+        variant: "stock",
+        evidence: None,
         command: "xtask bounds --cascade --corpus CORPUS-9-DEV".to_owned(),
     };
     let corpus = CorpusProbe {
@@ -174,6 +176,7 @@ fn launch_section_carries_the_measured_cascade_row() {
         corpora: Vec::new(),
         corpus_notes: Vec::new(),
         warm_edit: None,
+        warm_edit_plugin: None,
     };
     let launch = launch_section_with_corpus(&root, None, &corpus, true);
     let cascade = launch
