@@ -62,11 +62,10 @@ fn fixture_manifests() -> Vec<String> {
     );
     manifests.push(app);
     for i in 1..=LINKS {
-        let mut manifest = String::from(
+        let mut manifest =
             "[package]\nname = \"link-%V\"\nversion = \"1.%V.0\"\nedition = \"2021\"\n\n\
              [features]\nserde = [\"dep:leaf-%V\"]\n\n[dependencies]\n"
-                .replace("%V", &i.to_string()),
-        );
+                .replace("%V", &i.to_string());
         let _ = writeln!(
             manifest,
             "leaf-{i} = {{ path = \"leaf-{i}\", optional = true }}"
