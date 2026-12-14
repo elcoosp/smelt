@@ -77,7 +77,7 @@ use crate::pool::{
     BuildAnswer, BuildPass, DriverError, HarvestedUnit, Pool, UnitOutcome, UnitRecord,
     driver_binary, incremental_root, io_error, reused_outcome, rmeta_of, rustc_args,
 };
-use crate::proto::{Job, Outcome};
+use crate::proto::{Job, Outcome, Report};
 
 /// The magic every standalone `.rmeta` opens with; a mid-flight read
 /// without it is a torn write, never committed (§3.6 invariant 5).
@@ -1709,76 +1709,47 @@ fn try_commit_metadata(
 ///
 /// The W09 fold-transient root cause (the "spurious same-layer reds" the
 /// §4.1 warm-edit row refused to record): the front-end emits `link` and
-/// `metadata` together, so the real rlib can land at this path *before* the
-/// mid-flight commit materializes the container. Overwriting the real rlib
-/// with the container would lose the artifact of record and leave the reuse
-/// gate comparing the container's bytes — a dependency whose inputs never
-/// moved would rebuild, and at corpus scale a whole same-layer fan would
-/// redden. The container is written only when the path does not already
-/// hold a real rlib: a path whose bytes differ from the container is a real
-/// rlib the front-end already linked, and the dependent resolves from it
-/// just as well.
-/// The W09 fold-transient root cause (the "spurious same-layer reds" the
-/// §4.1 warm-edit row refused to record): the front-end emits `link` and
-/// `metadata` together, so the real rlib can land at this path *before* the
-/// mid-flight commit materializes the container. Overwriting the real rlib
-/// with the container loses the artifact of record, and the reuse gate then
-/// compares the container's bytes — a dependency whose inputs never moved
-/// rebuilds, and at corpus scale a whole same-layer fan reddens. The
-/// container is written only when the path does not already hold a real
-/// rlib: a real rlib is an `ar` archive with a member beyond the metadata
-/// container's single `lib.rmeta` member (the codegen objects), so a path
-/// that carries one is left untouched and the dependent resolves from it
-/// just as well.
+/// `metadata` together, so the real rlib lands at this path around the
+/// mid-flight commit — overwriting it with the container would lose the
+/// artifact of record and leave the reuse gate comparing the container's
+/// bytes, a dependency whose inputs never moved would rebuild, and at
+/// corpus scale a whole same-layer fan would redden. The container is
+/// therefore created EXCLUSIVELY: a path that already holds bytes is never
+/// the container's business, whatever those bytes are — a landed real rlib,
+/// or the partial archive of rustc's write still in flight (the guard that
+/// classified archives by their members read exactly that partial window
+/// as container-shaped, and the truncating rewrite then landed after the
+/// session's own link: the cold bin-slice bench's link lost
+/// `corelib::value` to a dependency whose rlib path ended up holding the
+/// container). `create_new` makes every race with the session's own link
+/// resolve the same way: the FE's rlib write truncates over the container
+/// and wins (a real rlib is strictly better than the container), or the
+/// container is not written at all and the session's own link supplies
+/// the artifact. The §2.3.4 bridge serves the committed bytes from the
+/// arena either way — the container's own bytes are never the decode
+/// source.
 fn materialize_metadata_container(rlib: &Path, rmeta: &[u8]) -> Result<(), DriverError> {
-    if let Ok(existing) = fs::read(rlib)
-        && has_non_meta_member(&existing)
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(rlib)
     {
-        // The path already holds a real rlib (the front-end's link landed
-        // before this mid-flight commit). Leave it: clobbering it with the
-        // container is the fold transient that reddenened the warm-edit row.
-        return Ok(());
-    }
-    fs::write(rlib, metadata_container_bytes(rmeta)).map_err(|error| {
-        io_error(
+        Ok(mut file) => std::io::Write::write_all(&mut file, &metadata_container_bytes(rmeta))
+            .map_err(|error| {
+                io_error(
+                    &format!("the metadata container at {}", rlib.display()),
+                    &error,
+                )
+            }),
+        // The path holds bytes already: the front-end's own rlib landed
+        // before this commit (or is landing right now). Leave it — the
+        // dependent resolves from the arena's committed record either way.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(io_error(
             &format!("the metadata container at {}", rlib.display()),
             &error,
-        )
-    })
-}
-
-/// Whether `bytes` is a real rlib — an `ar` archive carrying a member beyond
-/// the metadata container's single `lib.rmeta` member. The container holds
-/// only `lib.rmeta`; a real rlib holds the metadata plus the codegen
-/// objects, so any member whose name is not `lib.rmeta` (or a second member)
-/// marks a real rlib the mid-flight commit must not overwrite. A partial or
-/// absent file parses to no such member and so invites the container.
-fn has_non_meta_member(bytes: &[u8]) -> bool {
-    if !bytes.starts_with(b"!<arch>\n") {
-        return false;
+        )),
     }
-    let mut cursor = "!<arch>\n".len();
-    while cursor + 60 <= bytes.len() {
-        let name = &bytes[cursor..cursor + 16];
-        let size_field = &bytes[cursor + 48..cursor + 58];
-        let Ok(text) = std::str::from_utf8(size_field) else {
-            return false;
-        };
-        let Ok(size) = text.trim().parse::<usize>() else {
-            return false;
-        };
-        if !name.starts_with(b"lib.rmeta") {
-            // A member beyond the metadata container's single `lib.rmeta`
-            // (a codegen object) marks a real rlib the mid-flight commit
-            // must not overwrite.
-            return true;
-        }
-        cursor = cursor.saturating_add(60).saturating_add(size);
-        if size % 2 == 1 {
-            cursor = cursor.saturating_add(1);
-        }
-    }
-    false
 }
 
 /// The metadata container bytes: the 8-byte `!<arch>\n` magic, one 60-byte
@@ -1873,6 +1844,149 @@ fn commit_fe_at_outcome(
     Ok(())
 }
 
+/// The record/arena pair the FE-Ok harvest touches: the records ledger the
+/// harvest writes and the arena the metadata commit serves. Grouped so
+/// [`finish_fe_ok`] stays under the `too_many_arguments` threshold without
+/// an inline allow (the allow-scan gate forbids those).
+struct FeHarvest<'a> {
+    records: &'a mut FileStore,
+    arena: &'a mut MappedStore,
+}
+
+/// The `(Fe, Ok)` arm of [`process_outcome`] — the session answered the
+/// whole FE attempt. The plugin produced the whole unit: FE and CG close
+/// on this one session (a future Forge's success path, §2.4.4). The CG run
+/// is joint — one process drove both halves, so the audit's FE-then-CG
+/// edge is exempt, as in the no-plugin mode.
+///
+/// The W09 fold-transient root cause (the "spurious same-layer reds"):
+/// when `try_commit_metadata` already advanced this unit to `FeCommitted`
+/// and queued the CG, harvesting here too would record the FE's
+/// `--emit=link,metadata` rlib key, then the CG's `--emit=link`
+/// re-emission (non-deterministic under `-Cincremental`) would overwrite
+/// it — a dependent that read the FE's key between the two harvests then
+/// mismatches the recorded one and rebuilds though its inputs never moved.
+/// When the CG is queued, the CG harvest is the artifact of record; close
+/// the FE window here and let the CG harvest stand, so a unit's recorded
+/// rlib key is the one its dependents read.
+///
+/// The JOINT build's harvest (§5 W39's fixes): the one session's own
+/// outputs (rlib + rmeta — one artifact pair, one SVH) are the unit's
+/// record, and no CG node exists to overwrite them. The session read its
+/// dependencies' rlibs from disk (the joint FE gate waited for them), so
+/// its read-list is the complete record the reuse gate vouches (§3.6
+/// invariant 1). The plugin-success session (the forge's whole-unit emit,
+/// §2.4.4) keeps its own CG-gated harvest below — its dependencies' rlibs
+/// may still be in flight. Extracted from [`process_outcome`] so the
+/// coordinator stays under the `too_many_lines` threshold (the allow-scan
+/// gate forbids inline allows).
+///
+/// # Errors
+///
+/// Propagates the metadata-commit and harvest ledger failures.
+fn finish_fe_ok(
+    pass: &BuildPass<'_>,
+    harvest: &mut FeHarvest<'_>,
+    slice: &mut [SliceUnit],
+    position: usize,
+    in_flight: &InFlight,
+    state: &mut RunState,
+    report: &Report,
+) -> Result<(), DriverError> {
+    if pass.plugin.is_none() {
+        let rmeta = slice[position].rmeta_path(pass.out_dir);
+        if !in_flight.fe_committed {
+            commit_attempt_metadata(harvest.arena, pass, &mut slice[position], &state.base)?;
+        }
+        record_poll_commit(
+            &mut state.trace,
+            slice,
+            position,
+            &rmeta,
+            PollBoundary::Harvest,
+        );
+        let (outcome, record, rlib_key) = harvest_unit(
+            pass,
+            harvest.records,
+            slice,
+            position,
+            &report.reads,
+            &report.outputs,
+            &state.base,
+        )?;
+        let now_us = u64::try_from(state.base.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let unit = &mut slice[position];
+        unit.cg_run = Some(SchedRun {
+            unit: position,
+            graph_index: unit.graph_index,
+            package: unit.package.clone(),
+            name: unit.name.clone(),
+            phase: Phase::Cg,
+            class: unit.fe_run.as_ref().map_or(Class::P, |run| run.class),
+            start_us: unit.fe_run.as_ref().map_or(now_us, |run| run.start_us),
+            commit_us: now_us,
+            dispatched: true,
+            joint: true,
+            speculated: false,
+        });
+        unit.record = Some(record);
+        unit.outcome = Some(outcome);
+        unit.rlib_key = Some(rlib_key);
+        unit.stage = Stage::Done;
+        return Ok(());
+    }
+    if in_flight.fe_committed {
+        return Ok(());
+    }
+    commit_fe_at_outcome(harvest.arena, pass, slice, position, state)?;
+    // The R1 ruling's joint-harvest guard: the FE gate is the
+    // metadata edge alone (§2.3.6), so a plugin-success session
+    // can complete while its dependencies' rlibs are still in
+    // codegen — a harvest NOW would record a `deps` read-list the
+    // next generation can never explain (§3.6 invariant 1: a key
+    // missing an input is a bug). The stage is FeCommitted (the
+    // metadata boundary closed above), so the CG gate takes over:
+    // when the dependencies' rlibs land, the CG re-invocation
+    // completes the unit with the full read-list — the same
+    // re-invocation flow a recorded fallback drives.
+    let cg_open = slice[position]
+        .cg_deps
+        .iter()
+        .all(|&dep| slice[dep].rlib_key.is_some());
+    if !cg_open {
+        return Ok(());
+    }
+    let (outcome, record, rlib_key) = harvest_unit(
+        pass,
+        harvest.records,
+        slice,
+        position,
+        &report.reads,
+        &report.outputs,
+        &state.base,
+    )?;
+    let now_us = u64::try_from(state.base.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let unit = &mut slice[position];
+    unit.cg_run = Some(SchedRun {
+        unit: position,
+        graph_index: unit.graph_index,
+        package: unit.package.clone(),
+        name: unit.name.clone(),
+        phase: Phase::Cg,
+        class: unit.fe_run.as_ref().map_or(Class::P, |run| run.class),
+        start_us: unit.fe_run.as_ref().map_or(now_us, |run| run.start_us),
+        commit_us: now_us,
+        dispatched: true,
+        joint: true,
+        speculated: false,
+    });
+    unit.record = Some(record);
+    unit.outcome = Some(outcome);
+    unit.rlib_key = Some(rlib_key);
+    unit.stage = Stage::Done;
+    Ok(())
+}
+
 fn process_outcome(
     pass: &BuildPass<'_>,
     records: &mut FileStore,
@@ -1919,125 +2033,15 @@ fn process_outcome(
             // opens on the next advance pass.
             Ok(())
         }
-        (NodePhase::Fe, Outcome::Ok(report)) => {
-            // The plugin produced the whole unit: FE and CG close on this
-            // one session (a future Forge's success path, §2.4.4). The CG
-            // run is joint — one process drove both halves, so the audit's
-            // FE-then-CG edge is exempt, as in the no-plugin mode.
-            //
-            // The W09 fold-transient root cause (the "spurious same-layer
-            // reds"): when `try_commit_metadata` already advanced this unit
-            // to FeCommitted and queued the CG, harvesting here too would
-            // record the FE's `--emit=link,metadata` rlib key, then the CG's
-            // `--emit=link` re-emission (non-deterministic under
-            // `-Cincremental`) would overwrite it — a dependent that read
-            // the FE's key between the two harvests then mismatches the
-            // recorded one and rebuilds though its inputs never moved. When
-            // the CG is queued, the CG harvest is the artifact of record;
-            // close the FE window here and let the CG harvest stand, so a
-            // unit's recorded rlib key is the one its dependents read.
-            // The JOINT build's harvest (§5 W39's fixes): the one
-            // session's own outputs (rlib + rmeta — one artifact pair, one
-            // SVH) are the unit's record, and no CG node exists to
-            // overwrite them. The session read its dependencies' rlibs
-            // from disk (the joint FE gate waited for them), so its
-            // read-list is the complete record the reuse gate vouches
-            // (§3.6 invariant 1). The plugin-success session (the forge's
-            // whole-unit emit, §2.4.4) keeps its own CG-gated harvest
-            // below — its dependencies' rlibs may still be in flight.
-            if pass.plugin.is_none() {
-                let rmeta = slice[position].rmeta_path(pass.out_dir);
-                if !in_flight.fe_committed {
-                    commit_attempt_metadata(arena, pass, &mut slice[position], &state.base)?;
-                }
-                record_poll_commit(
-                    &mut state.trace,
-                    slice,
-                    position,
-                    &rmeta,
-                    PollBoundary::Harvest,
-                );
-                let (outcome, record, rlib_key) = harvest_unit(
-                    pass,
-                    records,
-                    slice,
-                    position,
-                    &report.reads,
-                    &report.outputs,
-                    &state.base,
-                )?;
-                let now_us = u64::try_from(state.base.elapsed().as_micros()).unwrap_or(u64::MAX);
-                let unit = &mut slice[position];
-                unit.cg_run = Some(SchedRun {
-                    unit: position,
-                    graph_index: unit.graph_index,
-                    package: unit.package.clone(),
-                    name: unit.name.clone(),
-                    phase: Phase::Cg,
-                    class: unit.fe_run.as_ref().map_or(Class::P, |run| run.class),
-                    start_us: unit.fe_run.as_ref().map_or(now_us, |run| run.start_us),
-                    commit_us: now_us,
-                    dispatched: true,
-                    joint: true,
-                    speculated: false,
-                });
-                unit.record = Some(record);
-                unit.outcome = Some(outcome);
-                unit.rlib_key = Some(rlib_key);
-                unit.stage = Stage::Done;
-                return Ok(());
-            }
-            if in_flight.fe_committed {
-                return Ok(());
-            }
-            commit_fe_at_outcome(arena, pass, slice, position, state)?;
-            // The R1 ruling's joint-harvest guard: the FE gate is the
-            // metadata edge alone (§2.3.6), so a plugin-success session
-            // can complete while its dependencies' rlibs are still in
-            // codegen — a harvest NOW would record a `deps` read-list the
-            // next generation can never explain (§3.6 invariant 1: a key
-            // missing an input is a bug). The stage is FeCommitted (the
-            // metadata boundary closed above), so the CG gate takes over:
-            // when the dependencies' rlibs land, the CG re-invocation
-            // completes the unit with the full read-list — the same
-            // re-invocation flow a recorded fallback drives.
-            let cg_open = slice[position]
-                .cg_deps
-                .iter()
-                .all(|&dep| slice[dep].rlib_key.is_some());
-            if !cg_open {
-                return Ok(());
-            }
-            let (outcome, record, rlib_key) = harvest_unit(
-                pass,
-                records,
-                slice,
-                position,
-                &report.reads,
-                &report.outputs,
-                &state.base,
-            )?;
-            let now_us = u64::try_from(state.base.elapsed().as_micros()).unwrap_or(u64::MAX);
-            let unit = &mut slice[position];
-            unit.cg_run = Some(SchedRun {
-                unit: position,
-                graph_index: unit.graph_index,
-                package: unit.package.clone(),
-                name: unit.name.clone(),
-                phase: Phase::Cg,
-                class: unit.fe_run.as_ref().map_or(Class::P, |run| run.class),
-                start_us: unit.fe_run.as_ref().map_or(now_us, |run| run.start_us),
-                commit_us: now_us,
-                dispatched: true,
-                joint: true,
-                speculated: false,
-            });
-            unit.record = Some(record);
-            unit.outcome = Some(outcome);
-            unit.rlib_key = Some(rlib_key);
-            unit.stage = Stage::Done;
-            Ok(())
-        }
+        (NodePhase::Fe, Outcome::Ok(report)) => finish_fe_ok(
+            pass,
+            &mut FeHarvest { records, arena },
+            slice,
+            position,
+            &in_flight,
+            state,
+            &report,
+        ),
         (NodePhase::Cg, Outcome::Ok(report)) => {
             let (outcome, record, rlib_key) = harvest_unit(
                 pass,
@@ -2201,4 +2205,77 @@ fn harvest_unit(
         },
         output_key,
     ))
+}
+
+/// The container's exclusivity, at the exact bug surface (the cold
+/// bin-slice bench's link lost `corelib::value` to the truncating
+/// rewrite): a path that already holds bytes — a landed real rlib, or the
+/// partial archive of rustc's write still in flight — is never
+/// overwritten by the mid-flight commit.
+#[cfg(test)]
+mod container_guard_tests {
+    use super::*;
+
+    /// A scratch path this test alone owns (pid + nanos).
+    fn scratch_rlib(name: &str) -> std::path::PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "smelt-m9-container-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("the scratch dir creates");
+        dir.join("libdep.rlib")
+    }
+
+    #[test]
+    fn the_container_never_writes_over_an_existing_file() {
+        let rlib = scratch_rlib("held");
+        // The partial-write shape the mid-flight window serves: the FE
+        // session holds the file open, the archive magic is on disk, the
+        // members are not yet flushed. The old guard read exactly this as
+        // container-shaped and rewrote it after the session's link.
+        let existing: &[u8] = b"!<arch>\n";
+        fs::write(&rlib, existing).expect("the rlib path pre-holds bytes");
+        let committed: &[u8] = b"rust\0\0\0the committed attempt metadata";
+        materialize_metadata_container(&rlib, committed).expect("the materialize answers");
+        let after = fs::read(&rlib).expect("the rlib reads");
+        assert_eq!(
+            after, existing,
+            "the container never overwrites the session's own bytes"
+        );
+        let _ = fs::remove_dir_all(rlib.parent().expect("the scratch dir"));
+    }
+
+    #[test]
+    fn an_absent_path_still_receives_the_container() {
+        let rlib = scratch_rlib("absent");
+        let committed: &[u8] = b"rust\0\0\0the committed attempt metadata";
+        materialize_metadata_container(&rlib, committed).expect("the materialize answers");
+        let after = fs::read(&rlib).expect("the container reads");
+        assert!(
+            after.starts_with(b"!<arch>\n"),
+            "the container is an archive the extern stat+sniff resolves"
+        );
+        let header = &after["!<arch>\n".len().."!<arch>\n".len() + 60];
+        assert!(
+            header.starts_with(b"lib.rmeta"),
+            "the container's single member is the metadata"
+        );
+        // The member payload is the committed attempt bytes plus the ar
+        // even-size pad (this fixture's length is odd, so one `\n`).
+        let mut payload = committed.to_vec();
+        if payload.len() % 2 == 1 {
+            payload.push(b'\n');
+        }
+        assert_eq!(
+            &after[8 + 60..],
+            payload.as_slice(),
+            "the member payload is the committed attempt bytes"
+        );
+        let _ = fs::remove_dir_all(rlib.parent().expect("the scratch dir"));
+    }
 }
