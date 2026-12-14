@@ -318,7 +318,12 @@ fn run_session(env: &WorkerEnv, job: &Job) -> Result<Outcome, String> {
     // only CAS edge this compile reads. The store drops after
     // materialization — the mapping's write side belongs to the
     // coordinator alone, and the session holds only its own RAM arena.
+    // The cost is one of the per-cycle breakdown's worker-side rows
+    // (§5 W45): the phase rides the wire in the session's report, and the
+    // probe's per-cycle row renders it.
+    let materialize_started = std::time::Instant::now();
     let vfs = materialize_session_vfs(&env.arena, &job.sources)?;
+    let vfs_materialize_us = smelt_cas::stats::elapsed_us(materialize_started.elapsed());
 
     // §2.3.5 (W09): the session's incremental store — the coordinator's
     // per-root RAM directory, subdivided per config kind so the stock
@@ -345,9 +350,19 @@ fn run_session(env: &WorkerEnv, job: &Job) -> Result<Outcome, String> {
     args.push(format!("-Cincremental={}", incremental.display()));
 
     let mut callbacks = SessionCallbacks { vfs: vfs.clone() };
+    // The session wall (§5 W45's second worker-side row): the whole
+    // `compiler_entrypoint` call — the front-end, the incremental
+    // dep-graph load, and the backend work the session drove — timed
+    // exactly as the session spans it.
+    let session_started = std::time::Instant::now();
     let ran = catch_fatal_errors(|| {
         rustc_driver_impl::compiler_entrypoint(&args, &mut callbacks);
     });
+    let session_wall_us = smelt_cas::stats::elapsed_us(session_started.elapsed());
+    let timings = vec![
+        ("vfs_materialize".to_owned(), vfs_materialize_us),
+        ("session_wall".to_owned(), session_wall_us),
+    ];
     let fatal = ran
         .as_ref()
         .err()
@@ -365,6 +380,7 @@ fn run_session(env: &WorkerEnv, job: &Job) -> Result<Outcome, String> {
         return Ok(Outcome::Ok(Report {
             outputs,
             reads: vfs.read_list(),
+            timings,
         }));
     }
 
