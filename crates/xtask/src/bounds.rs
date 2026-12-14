@@ -1613,7 +1613,7 @@ pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError
         let wall = started.elapsed();
         let measured = cycle >= opts.warmups;
         if measured {
-            last_phases = report.phases.clone();
+            last_phases.clone_from(&report.phases);
             last_poll = poll_latency_row(&report.trace);
         }
         match assert_rebuilt_exactly(&report, &opts.leaf) {
@@ -1641,19 +1641,7 @@ pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError
     // The plugin-path row's evidence clause (§5 W39's S1): the plugin's
     // own records must be in the corpus's records store before the row
     // records — a plugin:None row relabeled "plugin" is forbidden.
-    let (variant, evidence) = if plugin_path.is_some() {
-        let evidence = plugin_ran_evidence(&opts.root, &opts.leaf)?;
-        (
-            "plugin",
-            Some(format!(
-                "plugin ran: {} records for {} in target/smelt/fallbacks.cas",
-                evidence_summary(&evidence),
-                opts.leaf
-            )),
-        )
-    } else {
-        ("stock", None)
-    };
+    let (variant, evidence) = warm_edit_variant(&opts.root, &opts.leaf, plugin_path.as_ref())?;
     Ok(CorpusReading {
         corpus: opts.corpus.clone(),
         p50_us: p50,
@@ -1680,6 +1668,37 @@ pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError
         phases: last_phases,
         poll: last_poll,
     })
+}
+
+/// The row's variant and evidence clause (§5 W39's S1): a plugin run must
+/// show its own records in the corpus's records store before the row
+/// records — the plugin's fallback/identity/ingot records, summarized by
+/// [`evidence_summary`]; a `plugin:None` row relabeled "plugin" is
+/// forbidden, so the stock variant carries no evidence at all. Extracted
+/// from [`probe_warm_edit`] so the probe stays under the `too_many_lines`
+/// threshold (the allow-scan gate forbids inline allows).
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when the plugin ran but its records are
+/// missing from the corpus's store (the probe refuses, never fabricates).
+fn warm_edit_variant(
+    root: &Path,
+    leaf: &str,
+    plugin: Option<&PathBuf>,
+) -> Result<(&'static str, Option<String>), BoundsError> {
+    if plugin.is_none() {
+        return Ok(("stock", None));
+    }
+    let evidence = plugin_ran_evidence(root, leaf)?;
+    Ok((
+        "plugin",
+        Some(format!(
+            "plugin ran: {} records for {} in target/smelt/fallbacks.cas",
+            evidence_summary(&evidence),
+            leaf
+        )),
+    ))
 }
 
 /// The corpus-tier cascade probe (§4.1's "50-crate cascade" row): one
