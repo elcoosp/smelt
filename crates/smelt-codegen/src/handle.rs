@@ -31,8 +31,8 @@ use std::sync::OnceLock;
 
 use smelt_cas::{
     CrateIngotIndex, Error, FallbackRecord, FileStore, IdentityRecord, Ingot, Key, SelectionRecord,
-    Store, Tag, crate_identity_key, crate_ingot_index_key, metadata_serve_key, plugin_fallback_key,
-    selection_key,
+    Store, Tag, crate_identity_key, crate_ingot_index_key, harness_selection_key,
+    metadata_serve_key, plugin_fallback_key, selection_key,
 };
 
 use crate::forge::CrateIngots;
@@ -251,7 +251,11 @@ pub fn record_identity(crate_name: &str, record: &IdentityRecord) -> Result<(), 
 
 /// Write the crate's behaviour-selection record into `store` (§2.4.2,
 /// W26): the per-body compile-key→`CodeId` bindings and the per-`#[test]`
-/// entered-code sets under [`selection_key`], no item names in the
+/// entered-code sets under the session kind's key — the lib sessions'
+/// records under [`selection_key`] (the changed set's current side) and a
+/// `--test` harness session's record under [`harness_selection_key`] (its
+/// bindings fold the `cfg(test)` items, so it must never ride the lib
+/// record's key the next run diffs against). No item names in the
 /// identities and no item order (INV-04) — a rename or a reorder must
 /// read as unchanged, and a behaviour edit shows as exactly the changed
 /// bindings. A new derivation replaces the old one: the address is
@@ -264,16 +268,18 @@ pub fn record_selection_at(
     store: &mut FileStore,
     crate_name: &str,
     record: &SelectionRecord,
+    harness: bool,
 ) -> Result<(), String> {
     let encoded = record
         .encode()
         .map_err(|error| format!("the selection record failed to encode: {error}"))?;
+    let key = if harness {
+        harness_selection_key(crate_name)
+    } else {
+        selection_key(crate_name)
+    };
     store
-        .insert(
-            selection_key(crate_name),
-            Tag::Selection.pack(false),
-            &encoded,
-        )
+        .insert(key, Tag::Selection.pack(false), &encoded)
         .map_err(|error| format!("the selection record failed to insert: {error}"))?;
     store
         .commit()
@@ -286,18 +292,24 @@ pub fn record_selection_at(
 /// The env-edge wrapper the backend's `codegen_crate` calls: resolve
 /// `SMELT_FALLBACKS`, open or recreate the store (the same torn-file
 /// recovery `record_fallback` applies, §3.6 invariant 5), and write the
-/// crate's selection record.
+/// crate's selection record under the session kind's key.
 ///
 /// # Errors
 ///
 /// Returns a diagnostic naming the missing variable or the store's
 /// failure.
-pub fn record_selection(crate_name: &str, record: &SelectionRecord) -> Result<(), String> {
+pub fn record_selection(
+    crate_name: &str,
+    record: &SelectionRecord,
+    harness: bool,
+) -> Result<(), String> {
     let path = fallbacks_path().ok_or_else(|| {
         "smelt-codegen: SMELT_FALLBACKS is not set; the coordinator names the records store"
             .to_owned()
     })?;
-    commit_locked(path, |store| record_selection_at(store, crate_name, record))
+    commit_locked(path, |store| {
+        record_selection_at(store, crate_name, record, harness)
+    })
 }
 
 /// The selection record the plugin last derived for `crate_name` from
