@@ -54,6 +54,14 @@ pub type ExpandRoots = dyn Fn(Key, Option<(u16, Vec<u8>)>) -> Vec<Key>;
 pub struct FileStore {
     engine: Engine,
     path: PathBuf,
+    /// Whether the engine holds anything the file does not (§5 W43): a
+    /// flush with nothing staged since the last persist is a no-op —
+    /// writing nothing never erases a concurrent writer's records, and
+    /// the BEFORE row's flush re-read the whole file twice (1.36 GB at
+    /// CORPUS-50) to conclude "already persisted" after the commit had
+    /// just written it. Set by every staging mutation; cleared by every
+    /// whole-file persist.
+    dirty: bool,
 }
 
 impl FileStore {
@@ -69,6 +77,7 @@ impl FileStore {
         Ok(Self {
             engine: Engine::new(true),
             path: path.to_path_buf(),
+            dirty: false,
         })
     }
 
@@ -79,10 +88,19 @@ impl FileStore {
     /// Returns [`Error::Io`] when the file cannot be read, and [`Error::Torn`]
     /// when a head slot decodes but no segment matches.
     pub fn open(path: &Path) -> Result<Self, Error> {
+        let started = std::time::Instant::now();
         let arena = fs::read(path)?;
+        crate::stats::add_bytes(crate::stats::STORE_OPEN, arena.len() as u64);
+        let engine = Engine::from_bytes(arena, true);
+        crate::stats::add_us(
+            crate::stats::STORE_OPEN,
+            crate::stats::elapsed_us(started.elapsed()),
+        );
+        crate::stats::bump(crate::stats::STORE_OPEN);
         Ok(Self {
-            engine: Engine::from_bytes(arena, true)?,
+            engine: engine?,
             path: path.to_path_buf(),
+            dirty: false,
         })
     }
 
@@ -97,6 +115,22 @@ impl FileStore {
     ///
     /// Returns [`Error::Io`] when the write fails.
     pub fn flush(&mut self) -> Result<(), Error> {
+        // The no-op flush (§5 W43): nothing staged since the last persist
+        // — nothing to merge (a concurrent writer's records live in the
+        // file and stay there; writing nothing erases nothing), nothing
+        // to write, no whole-file re-read to decide it.
+        let started = std::time::Instant::now();
+        if !self.dirty {
+            // The no-op still counts as the flush edge it is: the row
+            // shows the phase ran and returned instantly (us ≈ 0), so
+            // the breakdown never hides a phase the plan names.
+            crate::stats::add_us(
+                crate::stats::STORE_FLUSH,
+                crate::stats::elapsed_us(started.elapsed()),
+            );
+            crate::stats::bump(crate::stats::STORE_FLUSH);
+            return Ok(());
+        }
         let _lock = StoreLock::hold(&self.path)?;
         // Only a tip carrying records this writer lacks turns the flush
         // into a merge-commit; an up-to-date writer's flush is the plain
@@ -111,9 +145,26 @@ impl FileStore {
             self.engine.commit()?;
         }
         if self.path.exists() && fs::read(&self.path)? == self.engine.arena.as_slice() {
+            crate::stats::add_us(
+                crate::stats::STORE_FLUSH,
+                crate::stats::elapsed_us(started.elapsed()),
+            );
+            crate::stats::bump(crate::stats::STORE_FLUSH);
+            self.dirty = false;
             return Ok(());
         }
+        crate::stats::add_bytes(
+            crate::stats::STORE_PERSIST,
+            self.engine.arena.as_slice().len() as u64,
+        );
+        crate::stats::bump(crate::stats::STORE_PERSIST);
         fs::write(&self.path, self.engine.arena.as_slice())?;
+        self.dirty = false;
+        crate::stats::add_us(
+            crate::stats::STORE_FLUSH,
+            crate::stats::elapsed_us(started.elapsed()),
+        );
+        crate::stats::bump(crate::stats::STORE_FLUSH);
         Ok(())
     }
 
@@ -181,6 +232,7 @@ impl StoreLock {
     ///
     /// Returns [`Error::Io`] when the file cannot open or `flock` refuses.
     fn hold(path: &Path) -> Result<Self, Error> {
+        let wait_started = std::time::Instant::now();
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -190,6 +242,11 @@ impl StoreLock {
         // SAFETY: `flock` operates on the file descriptor the `File` owns
         // for this call's lifetime; no other invariants are involved.
         let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        crate::stats::add_us(
+            crate::stats::STORE_FLOCK_WAIT,
+            crate::stats::elapsed_us(wait_started.elapsed()),
+        );
+        crate::stats::bump(crate::stats::STORE_FLOCK_WAIT);
         if held != 0 {
             return Err(Error::Io(std::io::Error::last_os_error().to_string()));
         }
@@ -228,8 +285,16 @@ fn committed_tip(path: &Path) -> Result<Option<Engine>, Error> {
     if !path.exists() {
         return Ok(None);
     }
+    let started = std::time::Instant::now();
     let bytes = fs::read(path)?;
-    match Engine::from_bytes(bytes, true) {
+    crate::stats::add_bytes(crate::stats::STORE_TIP_READ, bytes.len() as u64);
+    let parsed = Engine::from_bytes(bytes, true);
+    crate::stats::add_us(
+        crate::stats::STORE_TIP_READ,
+        crate::stats::elapsed_us(started.elapsed()),
+    );
+    crate::stats::bump(crate::stats::STORE_TIP_READ);
+    match parsed {
         Ok(engine) if engine.generation > 0 => Ok(Some(engine)),
         // A valid-but-empty engine (generation 0) and a torn file read as
         // absence alike (§2.2.1: the newest whole slot whose segment
@@ -242,9 +307,22 @@ fn committed_tip(path: &Path) -> Result<Option<Engine>, Error> {
 /// this writer has not itself inserted joins the live set, so both
 /// writers' segments survive. On a key collision this writer's record
 /// wins — its intent is the newer one (the certificate rewrite case).
+/// Every joined record also stages as new (§5 W43): the tip's segment
+/// bytes are the FILE's, not this writer's arena — the merged set must
+/// be re-committed into a segment this writer's arena actually carries,
+/// or the next whole-file write would erase the concurrent writer's
+/// segment while its records live only in RAM.
 fn merge_tip(engine: &mut Engine, tip: &Engine) {
+    let joined = tip
+        .live
+        .keys()
+        .filter(|key| !engine.live.contains_key(key))
+        .count() as u64;
     for (key, record) in &tip.live {
         engine.live.entry(*key).or_insert_with(|| record.clone());
+    }
+    if joined > 0 {
+        engine.staged_new += joined;
     }
 }
 
@@ -253,6 +331,7 @@ impl Store for FileStore {
         self.engine.generation
     }
     fn insert(&mut self, key: Key, tag: u16, bytes: &[u8]) -> Result<(), Error> {
+        self.dirty = true;
         self.engine.insert(key, tag, bytes)
     }
     /// §2.2.1's two-slot flip under concurrent writers: hold the file's
@@ -265,7 +344,13 @@ impl Store for FileStore {
             merge_tip(&mut self.engine, &tip);
         }
         let generation = self.engine.commit()?;
+        crate::stats::add_bytes(
+            crate::stats::STORE_PERSIST,
+            self.engine.arena.as_slice().len() as u64,
+        );
+        crate::stats::bump(crate::stats::STORE_PERSIST);
         fs::write(&self.path, self.engine.arena.as_slice())?;
+        self.dirty = false;
         Ok(generation)
     }
     fn seal(&mut self) -> Result<(), Error> {
@@ -278,9 +363,11 @@ impl Store for FileStore {
         self.engine.get(key)
     }
     fn compact(&mut self) -> Result<usize, Error> {
+        self.dirty = true;
         self.engine.compact()
     }
     fn collect(&mut self, keep: &std::collections::BTreeSet<Key>) -> Result<usize, Error> {
+        self.dirty = true;
         self.engine.collect(keep)
     }
     fn len(&self) -> usize {
