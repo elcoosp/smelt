@@ -38,6 +38,7 @@ use xtask::gate::{
     G3_STAGES, G4_STAGES, STAGES, StageAudit, audit_g3_stages, audit_g4_stages, audit_stages,
     gate_verdict, render_stages, run_stages,
 };
+use xtask::refkit::run_ref_kit;
 
 /// The default seed: the plan's own name, `SMELT`, as its bytes.
 const DEFAULT_SEED: u64 = 0x0053_4D45_4C54;
@@ -75,12 +76,94 @@ fn dispatch(argv: &[String]) -> Result<(), Failure> {
         "corpus" => corpus_command(&rest[1..]),
         "bounds" => bounds_command(&rest[1..]),
         "gate" => gate_command(&rest[1..]),
+        "ref-kit" => refkit_command(&rest[1..]),
         "--help" | "-h" => {
             print!("{}", usage());
             Ok(())
         }
         other => Err(Failure::Usage(format!("unknown command `{other}`"))),
     }
+}
+
+/// `xtask ref-kit [--root DIR] [--out DIR] [--crates N] [--loc N]
+/// [--warmups N] [--reps N] [--no-benches]`: the one-command measurement
+/// kit (§5 W39) — the full §4.3 battery, the runner class detected (never
+/// claimed), the INV-12 bundle written beside the §4.3 report.
+fn refkit_command(args: &[&str]) -> Result<(), Failure> {
+    let mut root = workspace_root();
+    let mut out = PathBuf::from("perf");
+    let mut crates = 50_usize;
+    let mut loc = 10_000_usize;
+    let mut warmups = CORPUS_WARMUPS;
+    let mut reps = CORPUS_REPS;
+    let mut benches = true;
+    let mut flags = args.iter();
+    while let Some(flag) = flags.next() {
+        let mut value = |flag: &str| -> Result<String, Failure> {
+            flags
+                .next()
+                .copied()
+                .map(str::to_owned)
+                .ok_or_else(|| Failure::Usage(format!("`{flag}` needs a value")))
+        };
+        match *flag {
+            "--root" => root = PathBuf::from(value("--root")?),
+            "--out" => out = PathBuf::from(value("--out")?),
+            "--crates" => crates = parse_count(&value("--crates")?, "--crates")?,
+            "--loc" => loc = parse_count(&value("--loc")?, "--loc")?,
+            "--warmups" => warmups = parse_count(&value("--warmups")?, "--warmups")?,
+            "--reps" => reps = parse_count(&value("--reps")?, "--reps")?,
+            "--no-benches" => benches = false,
+            other => return Err(Failure::Usage(format!("unknown ref-kit flag `{other}`"))),
+        }
+    }
+    let opts = xtask::refkit::RefKitOpts {
+        root,
+        out,
+        crates,
+        loc,
+        warmups,
+        reps,
+        benches,
+    };
+    let report = run_ref_kit(&opts).map_err(|error| Failure::Run(error.to_string()))?;
+    println!(
+        "ref-kit: runner class {} (detected, never claimed) — commit {} — corpus {}",
+        report.runner_class, report.commit, report.corpus
+    );
+    for leg in &report.legs {
+        println!(
+            "  leg {}: {} — {}",
+            leg.name,
+            leg.status.label(),
+            leg.detail
+        );
+    }
+    println!(
+        "bundle: {}/{} — the INV-12 tuple per leg",
+        opts.out.display(),
+        xtask::refkit::REFKIT_JSON
+            .rsplit('/')
+            .next()
+            .unwrap_or("ref-kit.json")
+    );
+    println!(
+        "the maintainer's one Mac command: {}",
+        xtask::refkit::MAC_COMMAND
+    );
+    let red_legs: Vec<&str> = report
+        .legs
+        .iter()
+        .filter(|leg| leg.status == xtask::refkit::LegStatus::Red)
+        .map(|leg| leg.name.as_str())
+        .collect();
+    if !red_legs.is_empty() {
+        return Err(Failure::Run(format!(
+            "ref-kit legs red: {}",
+            red_legs.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 /// `xtask corpus gen --crates N --loc L --fanin F [--seed S] [--out DIR]`:
@@ -217,18 +300,9 @@ struct BoundsArgs {
     root: Option<PathBuf>,
     /// `--perf DIR`: where `bounds.json` lands.
     perf: Option<PathBuf>,
-    /// `--warm-edit`: run the corpus-tier warm-edit probe.
-    warm_edit: bool,
-    /// `--warm-crates N`: the generated corpus's crate count.
-    warm_crates: Option<usize>,
-    /// `--warm-loc N`: the generated corpus's lines per crate.
-    warm_loc: Option<usize>,
-    /// `--warm-warmups N`: discarded warmup cycles (§4.3: 3).
-    warm_warmups: Option<usize>,
-    /// `--warm-reps N`: measured reps (§4.3: 20).
-    warm_reps: Option<usize>,
-    /// `--warm-corpus-dir DIR`: probe this corpus instead of generating.
-    warm_corpus_dir: Option<PathBuf>,
+    /// The warm-edit probe's flags (§5 W31's corpus-tier row and §5
+    /// W39's S1 plugin-path variant).
+    warm: WarmProbeArgs,
     /// `--rg-dir DIR`: record a materialized CORPUS-RG's status.
     rg_dir: Option<PathBuf>,
     /// `--cascade`: run the corpus-tier cascade probe.
@@ -241,6 +315,34 @@ struct BoundsArgs {
     cascade_reps: Option<usize>,
 }
 
+/// The `--warm-*` flags the corpus-tier warm-edit probe reads, grouped so
+/// the argv struct stays under its bool budget.
+#[derive(Clone)]
+struct WarmProbeArgs {
+    /// `--warm-edit`: run the corpus-tier warm-edit probe.
+    edit: bool,
+    /// `--plugin`: run the warm-edit probe's plugin-path variant after
+    /// the stock row (§5 W39's S1) — the dylib located through the CLI's
+    /// own locator, the plugin-run evidence named in the row.
+    plugin: bool,
+    /// `--warm-crates N`: the generated corpus's crate count.
+    crates: Option<usize>,
+    /// `--warm-loc N`: the generated corpus's lines per crate.
+    loc: Option<usize>,
+    /// `--warm-warmups N`: discarded warmup cycles (§4.3: 3).
+    warmups: Option<usize>,
+    /// `--warm-reps N`: measured reps (§4.3: 20).
+    reps: Option<usize>,
+    /// `--warm-corpus-dir DIR`: probe this corpus instead of generating.
+    corpus_dir: Option<PathBuf>,
+    /// The plugin variant's PRISTINE corpus snapshot, prepared before the
+    /// stock probe edits the caller's corpus (§5 W39's S1: both variants
+    /// measure the same bytes; the plugin cycles append their own probe
+    /// functions, so a post-probe copy would carry duplicate names).
+    /// `None` when the corpus is generated fresh instead.
+    plugin_corpus_dir: Option<PathBuf>,
+}
+
 /// Parse the `bounds` argv: the flag loop only, so the command's run
 /// logic stays under its lint line budget.
 fn parse_bounds_args(args: &[&str]) -> Result<BoundsArgs, Failure> {
@@ -250,12 +352,16 @@ fn parse_bounds_args(args: &[&str]) -> Result<BoundsArgs, Failure> {
         corpus: None,
         root: None,
         perf: None,
-        warm_edit: false,
-        warm_crates: None,
-        warm_loc: None,
-        warm_warmups: None,
-        warm_reps: None,
-        warm_corpus_dir: None,
+        warm: WarmProbeArgs {
+            edit: false,
+            plugin: false,
+            crates: None,
+            loc: None,
+            warmups: None,
+            reps: None,
+            corpus_dir: None,
+            plugin_corpus_dir: None,
+        },
         rg_dir: None,
         cascade: false,
         cascade_crates: None,
@@ -277,23 +383,24 @@ fn parse_bounds_args(args: &[&str]) -> Result<BoundsArgs, Failure> {
             "--corpus" => parsed.corpus = Some(value("--corpus")?),
             "--root" => parsed.root = Some(PathBuf::from(value("--root")?)),
             "--perf" => parsed.perf = Some(PathBuf::from(value("--perf")?)),
-            "--warm-edit" => parsed.warm_edit = true,
+            "--warm-edit" => parsed.warm.edit = true,
             "--warm-crates" => {
-                parsed.warm_crates = Some(parse_count(&value("--warm-crates")?, "--warm-crates")?);
+                parsed.warm.crates = Some(parse_count(&value("--warm-crates")?, "--warm-crates")?);
             }
             "--warm-loc" => {
-                parsed.warm_loc = Some(parse_count(&value("--warm-loc")?, "--warm-loc")?);
+                parsed.warm.loc = Some(parse_count(&value("--warm-loc")?, "--warm-loc")?);
             }
             "--warm-warmups" => {
-                parsed.warm_warmups =
+                parsed.warm.warmups =
                     Some(parse_count(&value("--warm-warmups")?, "--warm-warmups")?);
             }
             "--warm-reps" => {
-                parsed.warm_reps = Some(parse_count(&value("--warm-reps")?, "--warm-reps")?);
+                parsed.warm.reps = Some(parse_count(&value("--warm-reps")?, "--warm-reps")?);
             }
             "--warm-corpus-dir" => {
-                parsed.warm_corpus_dir = Some(PathBuf::from(value("--warm-corpus-dir")?));
+                parsed.warm.corpus_dir = Some(PathBuf::from(value("--warm-corpus-dir")?));
             }
+            "--plugin" => parsed.warm.plugin = true,
             "--rg-dir" => parsed.rg_dir = Some(PathBuf::from(value("--rg-dir")?)),
             "--cascade" => parsed.cascade = true,
             "--cascade-crates" => {
@@ -329,8 +436,6 @@ fn bounds_command(args: &[&str]) -> Result<(), Failure> {
     let corpus = parsed_args.corpus.clone();
     let root_opt = parsed_args.root.clone();
     let perf = parsed_args.perf.clone();
-    let warm_edit = parsed_args.warm_edit;
-    let cascade = parsed_args.cascade;
     let rg_dir = parsed_args.rg_dir.clone();
     let root = root_opt.unwrap_or_else(workspace_root);
     let bench_dir = root.join("crates/smelt-cas/benches");
@@ -382,7 +487,7 @@ fn bounds_command(args: &[&str]) -> Result<(), Failure> {
     // CORPUS-RG/CORPUS-300…"): the warm-edit probe over a real driver
     // build of a materialized corpus, the cascade probe, and the
     // CORPUS-RG status row.
-    let corpus_probe = run_corpus_tier(&root, warm_edit, cascade, rg_dir.as_ref(), &parsed_args)?;
+    let corpus_probe = run_corpus_tier(&root, &parsed_args, rg_dir.as_ref())?;
     let launch = launch_section_with_corpus(&root, probe.as_ref(), &corpus_probe, benches_green);
     for note in &launch.corpus_notes {
         println!("corpus note: {note}");
@@ -410,16 +515,17 @@ fn bounds_command(args: &[&str]) -> Result<(), Failure> {
 /// The corpus-tier warm-edit probe's command edge: generate (or locate)
 /// the corpus, build the driver, run the §4.3 protocol, and record the
 /// outcome — a reading, or the honest refusal naming the reran set.
+/// The corpus-tier warm-edit probe's command edge (§5 W31): generate (or
+/// locate) the corpus, build the driver, run the §4.3 protocol, and
+/// record the outcome — a reading, or the honest refusal naming the
+/// reran set. The stock variant measures the plugin-free path through a
+/// driver copy with no dylib beside it (§5 W39's S1 determinism).
 fn run_warm_edit_probe(
     root: &Path,
     probe: &mut xtask::bounds::CorpusProbe,
-    warm_crates: Option<usize>,
-    warm_loc: Option<usize>,
-    warm_warmups: Option<usize>,
-    warm_reps: Option<usize>,
-    warm_corpus_dir: Option<PathBuf>,
+    warm: &WarmProbeArgs,
 ) -> Result<(), Failure> {
-    let (corpus_root, leaf, label) = if let Some(dir) = warm_corpus_dir {
+    let (corpus_root, leaf, label) = if let Some(dir) = &warm.corpus_dir {
         let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).map_err(|error| {
             Failure::Run(format!("{}: {error}", dir.join("Cargo.toml").display()))
         })?;
@@ -429,11 +535,11 @@ fn run_warm_edit_probe(
             .cloned()
             .ok_or_else(|| Failure::Run("the corpus names no workspace members".to_owned()))?;
         let label = format!("CORPUS-{}", members.len());
-        (dir, leaf, label)
+        (dir.clone(), leaf, label)
     } else {
         let spec = CorpusSpec::new(
-            warm_crates.unwrap_or(9),
-            warm_loc.unwrap_or(300),
+            warm.crates.unwrap_or(9),
+            warm.loc.unwrap_or(300),
             3,
             DEFAULT_SEED,
         )
@@ -463,9 +569,10 @@ fn run_warm_edit_probe(
         leaf,
         driver: Some(driver),
         workers: 1,
-        warmups: warm_warmups.unwrap_or(CORPUS_WARMUPS),
-        reps: warm_reps.unwrap_or(CORPUS_REPS),
+        warmups: warm.warmups.unwrap_or(CORPUS_WARMUPS),
+        reps: warm.reps.unwrap_or(CORPUS_REPS),
         corpus: label,
+        plugin: None,
     };
     match probe_warm_edit(&opts) {
         Ok(reading) => {
@@ -488,6 +595,119 @@ fn run_warm_edit_probe(
         }
     }
     Ok(())
+}
+
+fn run_warm_edit_plugin_probe(
+    root: &Path,
+    probe: &mut xtask::bounds::CorpusProbe,
+    warm: &WarmProbeArgs,
+) -> Result<(), Failure> {
+    let (corpus_root, leaf, label) = if let Some(dir) = &warm.plugin_corpus_dir {
+        // The pristine snapshot `run_corpus_tier` prepared: the same
+        // bytes the stock variant measured, unedited.
+        let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).map_err(|error| {
+            Failure::Run(format!("{}: {error}", dir.join("Cargo.toml").display()))
+        })?;
+        let members = xtask::corpus::workspace_members(&manifest);
+        let leaf = members
+            .last()
+            .cloned()
+            .ok_or_else(|| Failure::Run("the corpus names no workspace members".to_owned()))?;
+        let label = format!("CORPUS-{}", members.len());
+        (dir.clone(), leaf, label)
+    } else {
+        fresh_plugin_corpus(warm.crates, warm.loc)?
+    };
+    let driver = ensure_driver(root).map_err(|error| Failure::Run(error.to_string()))?;
+    let dylib =
+        xtask::bounds::ensure_plugin(root).map_err(|error| Failure::Run(error.to_string()))?;
+    println!(
+        "probe: plugin dylib {} (the CLI's locator)",
+        dylib.display()
+    );
+    let opts = WarmEditOpts {
+        root: corpus_root,
+        leaf,
+        driver: Some(driver),
+        workers: 1,
+        warmups: warm.warmups.unwrap_or(CORPUS_WARMUPS),
+        reps: warm.reps.unwrap_or(CORPUS_REPS),
+        corpus: label,
+        plugin: Some(dylib),
+    };
+    match probe_warm_edit(&opts) {
+        Ok(reading) => {
+            println!(
+                "probe: warm edit [plugin] p50 {} µs / p99 {} µs over {} reps ({} warmups \
+                 discarded, {} units rebuilt) — {}{}",
+                reading.p50_us,
+                reading.p99_us,
+                reading.reps,
+                reading.warmups_discarded,
+                reading.units_rebuilt,
+                reading.command,
+                reading
+                    .evidence
+                    .as_deref()
+                    .map(|text| format!(" [{text}]"))
+                    .unwrap_or_default()
+            );
+            probe.warm_edit_plugin = Some(reading);
+        }
+        Err(error) => {
+            let note = error.to_string();
+            println!("probe: warm edit [plugin] refused — {note}");
+            probe.corpus_notes.push(note);
+        }
+    }
+    Ok(())
+}
+
+/// The plugin variant's fresh generated corpus (§5 W39's S2): the same
+/// §4.3 shape the stock probe generates, in its own scratch dir — the
+/// probe refuses an already-built corpus, and the plugin path's stores
+/// are the plugin path's own. Returns the root, the leaf, and the INV-12
+/// corpus label.
+fn fresh_plugin_corpus(
+    crates: Option<usize>,
+    loc: Option<usize>,
+) -> Result<(PathBuf, String, String), Failure> {
+    let spec = CorpusSpec::new(crates.unwrap_or(9), loc.unwrap_or(300), 3, DEFAULT_SEED)
+        .map_err(|error| Failure::Run(error.to_string()))?;
+    let dir = std::env::temp_dir().join(format!("smelt-bounds-warm-plugin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write(&generate(&spec), &dir).map_err(|error| Failure::Run(error.to_string()))?;
+    let lock = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(&dir)
+        .status()
+        .map_err(|error| Failure::Run(format!("generate-lockfile: {error}")))?;
+    if !lock.success() {
+        return Err(Failure::Run(
+            "the corpus lockfile did not resolve".to_owned(),
+        ));
+    }
+    let leaf = Package::dag(&spec)
+        .last()
+        .map(|package| package.name.clone())
+        .ok_or_else(|| Failure::Run("the corpus has no leaf".to_owned()))?;
+    Ok((dir, leaf, format!("CORPUS-{}", spec.crates)))
+}
+
+/// Recursively copy one directory tree (the plugin variant's fresh corpus
+/// dir, copied from the stock probe's so both variants measure the same
+/// bytes).
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("the copy target creates");
+    for entry in std::fs::read_dir(from).expect("the source reads") {
+        let entry = entry.expect("the entry reads");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("the entry type reads").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("the file copies");
+        }
+    }
 }
 
 /// The corpus-tier cascade probe's command edge (§4.1's "50-crate
@@ -565,10 +785,8 @@ fn run_cascade_probe(
 /// probe's honest refusal is a corpus note, never a number.
 fn run_corpus_tier(
     root: &Path,
-    warm_edit: bool,
-    cascade: bool,
-    rg_dir: Option<&PathBuf>,
     parsed_args: &BoundsArgs,
+    rg_dir: Option<&PathBuf>,
 ) -> Result<xtask::bounds::CorpusProbe, Failure> {
     let mut corpus_probe = xtask::bounds::CorpusProbe::default();
     if let Some(rg_dir) = rg_dir {
@@ -583,18 +801,57 @@ fn run_corpus_tier(
             Err(error) => return Err(Failure::Run(error.to_string())),
         }
     }
-    if warm_edit {
-        run_warm_edit_probe(
-            root,
-            &mut corpus_probe,
-            parsed_args.warm_crates,
-            parsed_args.warm_loc,
-            parsed_args.warm_warmups,
-            parsed_args.warm_reps,
-            parsed_args.warm_corpus_dir.clone(),
-        )?;
+    let mut warm = parsed_args.warm.clone();
+    // §5 W39's S1: `--plugin` adds the plugin-path variant row after the
+    // stock row. The variant's corpus is a PRISTINE snapshot of the
+    // caller's, taken BEFORE the stock probe's cycles edit it (the plugin
+    // cycles append their own probe functions; a post-probe copy would
+    // carry duplicate names).
+    if warm.edit
+        && warm.plugin
+        && let Some(dir) = &warm.corpus_dir
+    {
+        let plugin_dir = dir.parent().unwrap_or(dir).join(format!(
+            "{}-plugin-path",
+            dir.file_name().map_or_else(
+                || "corpus".to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        ));
+        let _ = std::fs::remove_dir_all(&plugin_dir);
+        std::fs::create_dir_all(&plugin_dir)
+            .map_err(|error| Failure::Run(format!("{}: {error}", plugin_dir.display())))?;
+        for entry in std::fs::read_dir(dir).map_err(|error| Failure::Run(error.to_string()))? {
+            let entry = entry.map_err(|error| Failure::Run(error.to_string()))?;
+            let target = plugin_dir.join(entry.file_name());
+            if entry
+                .file_type()
+                .map_err(|error| Failure::Run(error.to_string()))?
+                .is_dir()
+            {
+                copy_tree(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target)
+                    .map_err(|error| Failure::Run(error.to_string()))?;
+            }
+        }
+        warm.plugin_corpus_dir = Some(plugin_dir);
     }
-    if cascade {
+    if warm.edit {
+        run_warm_edit_probe(root, &mut corpus_probe, &warm)?;
+        // §5 W39's S1: `--plugin` adds the plugin-path variant row after
+        // the stock row — the CLI's own locator, the plugin-run evidence
+        // named in the row, the stock variant untouched.
+        if warm.plugin {
+            run_warm_edit_plugin_probe(root, &mut corpus_probe, &warm)?;
+        }
+    } else if warm.plugin {
+        return Err(Failure::Usage(
+            "`--plugin` needs `--warm-edit`: the plugin-path variant extends the warm-edit probe"
+                .to_owned(),
+        ));
+    }
+    if parsed_args.cascade {
         run_cascade_probe(
             root,
             &mut corpus_probe,
@@ -695,7 +952,7 @@ fn usage() -> String {
     );
     let _ = writeln!(
         text,
-        "commands: corpus gen|rg, bounds [--check], gate g2|g3|g4"
+        "commands: corpus gen|rg, bounds [--check] [--plugin], gate g2|g3|g4, ref-kit"
     );
     let _ = writeln!(
         text,
@@ -716,12 +973,20 @@ fn usage() -> String {
     let _ = writeln!(
         text,
         "  bounds [--check] [--bench NAME]… [--corpus NAME] [--root DIR] [--perf DIR] \
-         [--warm-edit] [--warm-crates N] [--warm-loc N] [--warm-warmups N] [--warm-reps N] \
+         [--warm-edit] [--plugin] [--warm-crates N] [--warm-loc N] [--warm-warmups N] [--warm-reps N] \
          [--warm-corpus-dir DIR] [--rg-dir DIR] [--cascade] [--cascade-crates N] [--cascade-warmups N] [--cascade-reps N]"
     );
     let _ = writeln!(
         text,
-        "      run the cas benches, probe the real no-op seam, record {PERF_JSON} with the INV-12 tuple, the measured µs rows, the §4.3 launch verdict, and the W31 checklist; --warm-edit runs the corpus-tier warm-edit probe, --cascade the cascade probe, --rg-dir records a materialized CORPUS-RG; exit nonzero on a budget breach"
+        "      run the cas benches, probe the real no-op seam, record {PERF_JSON} with the INV-12 tuple, the measured µs rows, the §4.3 launch verdict, and the W31 checklist; --warm-edit runs the corpus-tier warm-edit probe, --plugin adds the plugin-path variant (§5 W39 S1, the dylib through the CLI's locator, the plugin-run evidence required), --cascade the cascade probe, --rg-dir records a materialized CORPUS-RG; exit nonzero on a budget breach"
+    );
+    let _ = writeln!(
+        text,
+        "  ref-kit [--root DIR] [--out DIR] [--crates N] [--loc N] [--warmups N] [--reps N] [--no-benches]"
+    );
+    let _ = writeln!(
+        text,
+        "      the one-command measurement kit (§5 W39): the full §4.3 battery — benches, no-op probe, warm-edit both variants on the plan's corpus, cascade, gate g4, the FE-boundary poll row — the runner class detected (REF-MAC only on the reference macOS arm64 host), the bundle at perf/ref-kit.json with the INV-12 tuple per leg; on a Mac run it plain: cargo run -p xtask -- ref-kit --out perf"
     );
     let _ = writeln!(text, "  gate g2 | gate g3 | gate g4");
     let _ = writeln!(
