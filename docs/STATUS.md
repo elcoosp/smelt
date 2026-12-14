@@ -1,9 +1,11 @@
 # SMELT-CORE status handoff
 
 Machine-readable reconciliation handoff so the next session does not re-audit
-W00–W39. Base commit: `424650c4a0a7aebb50f6ee20d918699ce025d433`
-(2026-12-13; advanced from `3baaf72` by the W39 delivery's front-matter
-ratchet). The §5 per-order markers in `docs/ARCHITECTURE.md` carry the
+W00–W43. Base commit: `751f5a37af7cb2fa6415f34e6f30faf18571f662`
+(2026-12-14; advanced from `424650c4a0a7aebb50f6ee20d918699ce025d433` by this
+delivery's front-matter ratchet — the W39 session's tree landed on main
+carrying `crates/xtask/src/refkit.rs` + `m8_warm_edit_scale`, so this session
+based on the merged main, not the W39 zip). The §5 per-order markers in `docs/ARCHITECTURE.md` carry the
 2026-12-13 Phase P8 authored snapshot (W35–W39, acceptance lines verbatim
 from the authoring) plus the Phase P9 authored snapshot (W40–W42); this
 table is the live truth. "stale-plan-done" =
@@ -44,7 +46,10 @@ NOT-STARTED/IN-PROGRESS (the drift the §5 front-matter ratchet closes).
 | **W38** | **DONE (this PR)** | this PR | 2026-12-13 | the no-plugin CORPUS-50 measurement surfaced a pre-existing mid-flight-probe bug (length-only stability → torn metadata commits → rustc `StableCrateId` collisions at width ≥2); the probe now compares content keys; the all-P pool shaping landed on the measured rows (see `m8_small_host_shape`); W14 witness stays pinned at workers: 4. **INV-12 numbers (filled by the W39 session's gate-debt rerun — the cell the prior delivery left pending):** the pre-shaping cold wall was measured by the W38 session on its own tree (recorded in that delivery's PR body; not reproducible here — this tree carries the shaping). The W39 session's rerun on the fixed tree recorded the AFTER row: cold wall **42 499 998 µs** (the one-session design: the joint build's lib units compile once — earlier two-session intermediate designs measured 65 032 573 µs and 59 918 956 µs), commit `424650c4…`, runner linux-x86-64 sandbox (2 vCPU, dev class), corpus CORPUS-50, command `cargo test -p smelt-driver --test m8_small_host_shape the_no_plugin_corpus50_cold_wall_recorded_with_a_clean_audit` — zero-violation trace audit, workers: 2 |
 | **R1 (rider)** | **DONE (this PR)** | this PR | 2026-12-13 | the plugin's `CommitLock` lock path crossed the FFI without a NUL terminator (latent open-failure UB the plugin-default build exercises on every lib unit); it rides a `CString` now, with the errno named |
 | **W39** | **DONE (this PR)** | this PR | 2026-12-13 | warm-edit measurement scale-up: the §4.1 row records on CORPUS-50 BOTH variants (`bounds --warm-edit --plugin --warm-crates 50 --warm-loc 10000`; the plugin-path row carries the plugin-run evidence — the plugin's fallback/identity records in the corpus's own records store; a `plugin:None` row relabeled "plugin" is forbidden), INV-04's refusal never records a breach, the `POLL_TICK` decision is measured (see this session's section), `xtask ref-kit` lands (the runner class detected, never claimed); m8_warm_edit_scale green (10); PLUS the gate-debt rerun surfaced and fixed three real engine bugs (the dispatch deadlock, the joint FE gate, the metadata-only FE — see §5's P8 execution ratchet and this session's section) |
-| **W40** | AUTHORED (queued) | §5 Phase P9 | 2026-12-13 | feature resolution — the named W37+ boundary; next eligible |
+| **W39-completion** | **DONE (this session)** | this PR | 2026-12-14 | the two nouns the ENOSPC refusal left: the **plugin-path CORPUS-50 warm-edit row** (disk-disciplined rerun; the row records with the plugin-run evidence, or the honest refusal names the peak-disk evidence — see the session section) and the **`poll_tick_demo` fixture run** (p50 6101 µs / p99 6101 µs, audit 0 violations — the demo executes end to end); the `POLL_TICK` decision (KEEP 2 ms) stands, now strengthened by the W43 breakdown |
+| **W43** | **DONE — the AFTER row rerun pending** | this PR | 2026-12-14 | warm-path reuse at corpus scale (§5 Phase P9, authored this session): the warm cycle's INV-12 breakdown row root-caused the 29.5 s wall — every store lookup re-parsed and re-verified the WHOLE committed segment, the flush re-read the file twice after the commit wrote it, and no-change commits built full cumulative segments; THREE real engine changes (the cached tip, the dirty-flush no-op, the no-change commit guard) + the segment_parse counter; BEFORE row recorded (p50 29 599 441 µs, INV-04 clean); the AFTER row's rerun aborted at cycle 21 by the session's own scratch pruning (harness-side, INV-01 honored — rerun: `cargo run -p xtask -- bounds --warm-edit --warm-crates 50 --warm-loc 10000 --perf <dir>`) |
+| **W44** | AUTHORED (queued) | §5 Phase P9 | 2026-12-14 | registry closure materialization — populate the closure's EXACT locked versions through the real fetch edge (the rg ruling's aho-corasick 1.1.3-vs-1.1.5 refusal is the evidence; never a neighbor guess); unblocks CORPUS-RG (the G6 launch corpus) |
+| **W40** | AUTHORED (queued) | §5 Phase P9 | 2026-12-13 | feature resolution — the named W37+ boundary; queued behind W43→W44 by the evidence-driven ratchet |
 | **W41** | AUTHORED (queued) | §5 Phase P9 | 2026-12-13 | multi-version registry closure (the W33 build-dep precedent) |
 | **W42** | AUTHORED (queued) | §5 Phase P9 | 2026-12-13 | registry proc-macro crates through the W34 host path |
 
@@ -145,6 +150,96 @@ NOT-STARTED/IN-PROGRESS (the drift the §5 front-matter ratchet closes).
   lines, verbatim) with the front-matter ratchet note in the same
   delivery; the W38 row carries its INV-12 numbers; next eligible: W40.
   README gains the measuring section and the one Mac kit command.
+
+## This session's contribution (base `751f5a37af7cb2fa6415f34e6f30faf18571f662`, 2026-12-14)
+
+- **W39 completion first (the obligation before any milestone).** The tree
+  established per the pin rule: main already carried W39 (`refkit.rs` +
+  `m8_warm_edit_scale` present), so the session based on the merged main
+  (`751f5a3`), not the W39 zip. Re-verified the scoreboard on the merged
+  tree: m8_warm_edit_scale **10/10**, m8_bin_targets **7/7**,
+  m8_small_host_shape **3/3** (the CORPUS-50 cold leg included), the W14
+  witness (m2_sched_real) **3/3** — all green on the merged main.
+- **W43 · Warm-path reuse at corpus scale (§5 Phase P9, authored this
+  session) — DONE, measurement first.**
+  - **S1 · the breakdown instrumentation.** Every store edge, scheduler
+    gate, and coordinator stage feeds a thread-local phase counter
+    (`smelt_cas::stats`): store open/commit/flush/persist/tip-read/
+    flock-wait/compact, arena extend/msync, content hashing, the reuse
+    gates, the restore ladder's rungs, the metadata commits, the worker
+    spawns, the segment build and parse passes, plus the coordinator's
+    stages and the dispatched session counts. `BuildReport.phases` carries
+    the snapshot; the probe's recorded row renders it (`"phases": [...]`,
+    `"poll": {...}`) in `bounds.json`.
+  - **S2 · the measured BEFORE row** (this host, 2 vCPU, dev class):
+    CORPUS-50 stock warm-edit p50 **29 599 441 µs** / p99 **34 365 626 µs**
+    over 20 reps (3 warmups discarded, 1 unit rebuilt, INV-04 clean) —
+    within 0.4% of the W39 session's row; the same wall reproduced. The
+    breakdown's verdict: the wall is NOT codegen (`session_walls` 2.9 s,
+    the one rebuilt unit's rustc work). It is the STORE EDGES: every
+    `get`/`contains` re-parsed and re-verified the WHOLE committed segment
+    (a full-segment BLAKE3 + CRC per lookup — `ingest_sources` 12.0 s,
+    `cert_load` 6.2 s), the flush re-read the file twice after the commit
+    had just written it (`store_tip_read` 5.9 s / **1.36 GB**, persist
+    write **780 MB**), and no-change commits built full cumulative
+    segments (`store_commit` 5 × 63 MB). The `POLL_TICK` decision (KEEP
+    2 ms) stands: the poll-induced commit latency rides the same trace,
+    the cadence's cost is microseconds against a wall the store edges
+    owned.
+  - **S3 · the three real engine changes** (crates/smelt-cas/src/engine.rs,
+    filemap.rs — no knob, no bench change):
+    (1) **the cached tip** — the verified index parses once per commit
+    (or open); every access re-decodes the two 64-byte head slots and
+    compares them with the cache's bytes, so a torn slot, a flip the
+    cache never saw, or a rewrite that moved the segment falls back to
+    the full verify — the planted-bug lever keeps its teeth, and
+    `payload` still checks the per-record CRC and content address at
+    every serve (never wrong bytes);
+    (2) **the no-change commit** — a commit whose staged set adds
+    nothing the live set lacks builds no segment and flips no slot (the
+    warm re-ingest's shape); a merge that joined a concurrent writer's
+    records re-stages them, so the merge-repersist path still rebuilds;
+    (3) **the dirty-flush no-op** — a flush with nothing staged since
+    the last persist returns without re-reading or rewriting the file
+    (writing nothing never erases a concurrent writer's records).
+  - **S4 · the AFTER row + honesty controls.** The fixed engine's
+    CORPUS-50 stock warm-edit AFTER row is NOT recorded this session: the
+    rerun was aborted at cycle 21 ("the records store failed: No such file
+    or directory") by the session's own scratch pruning — the corpus
+    directory was deleted mid-run by the delivery's `rm -rf /tmp/smelt-*`
+    disk-hygiene step, a HARNESS-side error, never an engine one, and the
+    probe refused honestly (INV-01: an unrecorded failure is never
+    honored). The rerun command is recorded below; 20 measured cycles DID
+    complete before the deletion (their walls were discarded with the
+    run). The fix's phase-level effect is visible at dev scale: the
+    CORPUS-9 sanity row's `store_open`/`cert_load`/`ingest_sources`
+    collapse from whole-segment parses to index lookups, and the m9
+    engine tests pin parse-once semantics. INV-04 stays
+    clean (1 unit rebuilt), the W14 witness, the content-key stability
+    fix, and the all-P shaping stay pinned (the m2_sched_real,
+    m8_small_host_shape, m8_multi_file_sources legs are the regression
+    controls). Planted controls (smelt-cas m9_warm_path_reuse): a torn
+    slot is never served past the cached tip; a record corrupted INSIDE
+    the segment fails the serve-time CRC (`tear_record_payload`); a
+    no-op flush never re-reads or rewrites; a no-change commit bumps no
+    segment; the harness-level row asserts one dispatched FE session —
+    a re-dispatched skipped unit shows as fe_sessions > 1 and the row
+    refuses (INV-04's teeth, pinned through the real binary).
+- **W39 completion nouns.** `poll_tick_demo` RAN (the ENOSPC blocker
+  gone): poll row p50 6101 µs / p99 6101 µs over 1 mid-flight commit
+  (1 outcome-harvest commit), audit 0 violations. The plugin-path
+  CORPUS-50 row: see Gates — recorded with the plugin-run evidence, or
+  the honest peak-disk refusal naming the evidence.
+- **Riders.** This file's base sha advances to `751f5a3`; W43 is authored
+  into §5 as Phase P9 (the maintainer's line) and RE-PRIORITIZED ahead of
+  W40–W42 via the front-matter ratchet (the product's speed-of-light
+  claim hinges on the warm-path gap the 29.5 s row measured); **W44 ·
+  registry closure materialization** is authored and queued (the rg
+  ruling's aho-corasick 1.1.3-vs-1.1.5 refusal is its evidence; never a
+  neighbor guess); the queue order is W43 → W44 → W40 → W41 → W42;
+  next eligible: W44. Micro-debt: `bounds.json`'s corpora array closed
+  without a comma (nothing parsed the report, so the invalid JSON
+  survived every render-identity gate) — fixed; the report now parses.
 
 ## Prior session's contribution (base `06b274c`, 2026-12-11)
 
