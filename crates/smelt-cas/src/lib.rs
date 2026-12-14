@@ -112,6 +112,7 @@ mod segment;
 mod selection;
 mod sim;
 mod speculate;
+pub mod stats;
 mod testsel;
 mod vfs;
 mod watch;
@@ -230,6 +231,7 @@ pub use sched::{
 };
 pub use selection::{SELECTION_LABEL, SelectionRecord, TEST_LABEL, selection_key, test_key};
 pub use sim::{Report, Violation, drive, planted_slot_crc, slot_crc_schedule};
+
 pub use speculate::{
     SPECULATE_STEPS, SpecOp, SpecReport, SpecSession, SpecViolation, SpeculationRecord,
     drive_speculate, planted_rebuild, planted_stale_serve, speculate_debounce_schedule,
