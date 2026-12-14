@@ -137,7 +137,7 @@ fn the_warm_cycle_breakdown_records_the_named_phases() {
         .find(|phase| phase.phase == "units_reused")
         .expect("the reused count rides the row");
     assert!(reused.count > 0, "the warm cycle resolved units by reuse");
-    let poll = row.poll.clone().expect("the poll row rides the breakdown");
+    let poll = row.poll.expect("the poll row rides the breakdown");
     assert!(
         poll.samples + poll.harvest_commits > 0,
         "a metadata commit happened"
@@ -251,7 +251,7 @@ fn the_plugin_path_warm_edit_row_records_at_corpus_scale() {
 }
 
 /// A minimal JSON reader for the two shapes this file asserts (the
-/// corpus_rows' phases/poll and the render's validity): xtask has no
+/// `corpus_rows` phases/poll and the render's validity): xtask has no
 /// JSON dependency, and the report is the harness's own wire format —
 /// the parser here is the reader the acceptance needs, deliberately
 /// narrower than the format.
@@ -284,7 +284,7 @@ mod json_min {
 
 use json_min::{CorpusRow, PhaseRow, PollRow, Report};
 
-/// Parse the report's corpus_rows the acceptance asserts on: a narrow
+/// Parse the report's `corpus_rows` the acceptance asserts on: a narrow
 /// scanner over the rendered JSON (the renderer is byte-checked by the
 /// W39 file's identity test; this reader only needs the fields above).
 fn serde_json_parse(text: &str) -> Report {
@@ -321,9 +321,11 @@ fn serde_json_parse(text: &str) -> Report {
     // array and lift the fields the acceptance reads.
     for window in text.match_indices("{\"corpus\":") {
         let start = window.0;
-        let Some(end_rel) = text[start..].find("}], \"poll\":") else {
+        // The guard the reader walks by: a row without the poll close is
+        // not a row this narrow scanner lifts.
+        if text[start..].find("}], \"poll\":").is_none() {
             continue;
-        };
+        }
         // The phases array sits between "phases": [ and the row's close.
         let head = &text[start..];
         let Some(phases_at) = head.find("\"phases\": [") else {
@@ -334,24 +336,7 @@ fn serde_json_parse(text: &str) -> Report {
             continue;
         };
         let phases_text = &phases_text[..phases_end];
-        let mut phases = Vec::new();
-        for piece in phases_text.split("},{") {
-            let Some(name_at) = piece.find("\"phase\": \"") else {
-                continue;
-            };
-            let after = &piece[name_at + "\"phase\": \"".len()..];
-            let Some(name_end) = after.find('"') else {
-                continue;
-            };
-            let name = after[..name_end].to_owned();
-            let count = piece
-                .split("\"count\": ")
-                .nth(1)
-                .and_then(|rest| rest.split(['}', ',']).next())
-                .and_then(|digits| digits.parse::<u64>().ok())
-                .unwrap_or(0);
-            phases.push(PhaseRow { phase: name, count });
-        }
+        let phases = parse_phase_rows(phases_text);
         let variant = head
             .find("\"variant\": \"")
             .map(|at| {
@@ -369,30 +354,8 @@ fn serde_json_parse(text: &str) -> Report {
             .unwrap_or(0);
         let poll = if head[phases_at..].starts_with("\"phases\": [") {
             let tail = &head[phases_at + "\"phases\": [".len()..];
-            let poll_at = tail
-                .find("\"poll\": ")
-                .map(|at| &tail[at + "\"poll\": ".len()..]);
-            poll_at.and_then(|rest| {
-                if rest.starts_with("null") {
-                    return None;
-                }
-                let samples = rest
-                    .split("\"samples\": ")
-                    .nth(1)
-                    .and_then(|piece| piece.split([',', '}']).next())
-                    .and_then(|digits| digits.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let harvest = rest
-                    .split("\"harvest_commits\": ")
-                    .nth(1)
-                    .and_then(|piece| piece.split(['}', ',']).next())
-                    .and_then(|digits| digits.parse::<u64>().ok())
-                    .unwrap_or(0);
-                Some(PollRow {
-                    samples,
-                    harvest_commits: harvest,
-                })
-            })
+            tail.find("\"poll\": ")
+                .and_then(|at| parse_poll_row(&tail[at + "\"poll\": ".len()..]))
         } else {
             None
         };
@@ -404,4 +367,54 @@ fn serde_json_parse(text: &str) -> Report {
         });
     }
     report
+}
+
+/// Parse a row's phases-array text into the phase rows the acceptance
+/// reads (the narrow scanner's piece [`serde_json_parse`] lifts out of
+/// each `{"corpus": ...}` object).
+fn parse_phase_rows(phases_text: &str) -> Vec<PhaseRow> {
+    let mut phases = Vec::new();
+    for piece in phases_text.split("},{") {
+        let Some(name_at) = piece.find("\"phase\": \"") else {
+            continue;
+        };
+        let after = &piece[name_at + "\"phase\": \"".len()..];
+        let Some(name_end) = after.find('"') else {
+            continue;
+        };
+        let name = after[..name_end].to_owned();
+        let count = piece
+            .split("\"count\": ")
+            .nth(1)
+            .and_then(|rest| rest.split(['}', ',']).next())
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .unwrap_or(0);
+        phases.push(PhaseRow { phase: name, count });
+    }
+    phases
+}
+
+/// Parse a row's poll object (`null` when the row carries none) into the
+/// poll row the acceptance reads (the narrow scanner's piece
+/// [`serde_json_parse`] lifts out of each row).
+fn parse_poll_row(tail: &str) -> Option<PollRow> {
+    if tail.starts_with("null") {
+        return None;
+    }
+    let samples = tail
+        .split("\"samples\": ")
+        .nth(1)
+        .and_then(|piece| piece.split([',', '}']).next())
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .unwrap_or(0);
+    let harvest = tail
+        .split("\"harvest_commits\": ")
+        .nth(1)
+        .and_then(|piece| piece.split([',', '}']).next())
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some(PollRow {
+        samples,
+        harvest_commits: harvest,
+    })
 }
