@@ -43,17 +43,19 @@
 //! any re-invocation.
 
 use std::any::Any;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_data_structures::owned_slice::{OwnedSlice, slice_owned};
 use rustc_metadata::creader::{MetadataLoader as RustcMetadataLoader, MetadataLoaderDyn};
+use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
 use rustc_span::def_id::LOCAL_CRATE;
 use rustc_target::spec::Target as RustcTarget;
-use smelt_cas::{Group, Key, MappedStore, Store, Tag};
+use smelt_cas::{Group, IdentityRecord, Key, MappedStore, Store, Tag};
 
 use crate::handle;
 
@@ -94,30 +96,9 @@ impl CodegenBackend for SmeltBackend {
         // evidence store. A derivation miss is honest: the reason names
         // itself in the fallback diagnostic's shadow, the record is
         // absent, and the crate still falls back (§2.4.5) — never a wrong
-        // key.
-        match crate::identity::crate_identity(tcx) {
-            Ok(record) => {
-                if let Err(error) = handle::record_identity(&crate_name, &record) {
-                    tcx.sess
-                        .dcx()
-                        .struct_err(format!(
-                            "smelt-codegen: the identity record for `{crate_name}` failed to \
-                             write: {error}"
-                        ))
-                        .emit();
-                    tcx.sess.dcx().abort_if_errors();
-                }
-            }
-            Err(reason) => {
-                tcx.sess
-                    .dcx()
-                    .struct_warn(format!(
-                        "smelt-codegen: the compile identity for `{crate_name}` was not derived \
-                         (W10b honest miss): {reason}"
-                    ))
-                    .emit();
-            }
-        }
+        // key. The record is kept: the covered-emit write (W46) keys the
+        // full-coverage index against this derivation.
+        let identity_record = derive_identity_record(tcx, &crate_name);
         // §2.4.2 (W26): the behaviour selection is derived from the same
         // live MIR — per-body compile-key→`CodeId` bindings and the
         // `#[test]` items' entered-code sets — and the per-crate record
@@ -166,13 +147,29 @@ impl CodegenBackend for SmeltBackend {
         // crate's ingots join the evidence store (one `Tag::Ingot` per
         // body under its compile key, one `Tag::IngotIndex` for the set);
         // an unsupported body records its reason through the fallback.
-        // Either way the stock rlib remains the artifact of record until
-        // W16's image links ingots (§1.4's slice reality) — the fallback
-        // diagnostic names which class fired.
-        match crate::forge::crate_ingots(tcx) {
+        // The derivation is the LAST query work of the session: everything
+        // after this point is evidence-store writes, diagnostics, and the
+        // abort — the incremental save (below) forbids further queries.
+        // Either way the stock re-invocation follows (§2.4.5) unless the
+        // build path consumes the linked ingots as the artifact of record
+        // (W46's gate) — the fallback diagnostic names which class fired.
+        let ingots_result = crate::forge::crate_ingots(tcx);
+        let tier = crate::identity::tier_of(tcx);
+        // §2.3.5 (W46 NOUN B): the front-end attempt's incremental
+        // dep-graph outlives the session. rustc's own end-of-session save
+        // (`TyCtxt::finish`, the call `rustc_interface` makes after a
+        // completed codegen) writes the dep-graph and the query cache into
+        // the session's `-Cincremental` directory — but the §2.4.5 attempt
+        // aborts here, before that call, so the graph died with every
+        // session and a warm FE attempt re-typecked the whole crate. The
+        // save runs now, after the queries and before any diagnostic: the
+        // save refuses a session that carries errors, and the warm cycle's
+        // next attempt re-opens the graph its predecessor saved, so only
+        // the edited body's queries re-execute (the §4.1 red-green order).
+        save_and_publish_dep_graph(tcx);
+        match ingots_result {
             Ok(ingots) => {
                 let count = ingots.ingots().len();
-                let tier = crate::identity::tier_of(tcx);
                 if let Err(error) = handle::record_ingots(&crate_name, &ingots) {
                     tcx.sess
                         .dcx()
@@ -183,12 +180,31 @@ impl CodegenBackend for SmeltBackend {
                         .emit();
                     tcx.sess.dcx().abort_if_errors();
                 }
+                // §5 W46's coverage telemetry: the full-coverage emit is
+                // vouched against THIS attempt's identity derivation, so
+                // the build path's gate can tell this attempt's index from
+                // a stale one (the identity record re-encodes
+                // deterministically; its content key moves when the source
+                // moved).
+                if let Some(record) = &identity_record
+                    && let Err(error) = handle::record_covered_emit(&crate_name, record)
+                {
+                    tcx.sess
+                        .dcx()
+                        .struct_err(format!(
+                            "smelt-codegen: the covered-emit record for `{crate_name}` failed \
+                             to write: {error}"
+                        ))
+                        .emit();
+                    tcx.sess.dcx().abort_if_errors();
+                }
                 tcx.sess
                     .dcx()
                     .struct_err(format!(
                         "smelt-codegen: forge emitted {count} ingots for `{crate_name}` at \
                          the {tier:?} tier (§2.4.4); the stock rlib remains the artifact of \
-                         record until W16 links ingots, so the crate falls back (§2.4.5)"
+                         record unless the build path consumes the linked ingots (W46's \
+                         gate), so the crate falls back (§2.4.5)"
                     ))
                     .emit();
             }
@@ -223,6 +239,87 @@ impl CodegenBackend for SmeltBackend {
         _crate_info: &rustc_codegen_ssa::CrateInfo,
     ) -> rustc_codegen_ssa::CompiledModules {
         unreachable!("the empty forge subset aborts in codegen_crate (§2.4.5)");
+    }
+}
+
+/// The §2.4.2/W10b identity derivation and record write, extracted: the
+/// record is kept for the W46 covered-emit vouch (the full-coverage index
+/// keys against this derivation). `None` on the honest derivation miss
+/// (the reason names itself in the warn diagnostic's shadow).
+fn derive_identity_record(tcx: TyCtxt<'_>, crate_name: &str) -> Option<IdentityRecord> {
+    match crate::identity::crate_identity(tcx) {
+        Ok(record) => {
+            if let Err(error) = handle::record_identity(crate_name, &record) {
+                tcx.sess
+                    .dcx()
+                    .struct_err(format!(
+                        "smelt-codegen: the identity record for `{crate_name}` failed to \
+                         write: {error}"
+                    ))
+                    .emit();
+                tcx.sess.dcx().abort_if_errors();
+            }
+            Some(record)
+        }
+        Err(reason) => {
+            tcx.sess
+                .dcx()
+                .struct_warn(format!(
+                    "smelt-codegen: the compile identity for `{crate_name}` was not derived \
+                     (W10b honest miss): {reason}"
+                ))
+                .emit();
+            None
+        }
+    }
+}
+
+/// The W46 NOUN B save: the attempt's dep-graph and query cache outlive
+/// the session (`tcx.finish()`, the end-of-session call the §2.4.5 abort
+/// skips), and the session directory publishes (`-working`→`-final`, the
+/// rename a successor's `find_source_directory` requires — an unpublished
+/// save is invisible). A failed rename degrades honestly: the graph is
+/// absent, the next attempt re-typecks, nothing serves stale bytes.
+fn save_and_publish_dep_graph(tcx: TyCtxt<'_>) {
+    tcx.finish();
+    if let Some(session) = tcx.incr_comp_session {
+        finalize_incremental_session(session);
+    }
+}
+
+/// Publish the attempt's incremental session directory: the
+/// `-working` → `-final` rename a completed session performs and an
+/// aborted one skips (§5 W46 NOUN B). The successor's dep-graph load
+/// reads `-final` directories alone, so without the rename the saved
+/// graph — dep-graph and query cache both — never serves a warm cycle.
+/// The rename is the whole Linux-side contract of
+/// `rustc_incremental::persist::fs::finalize_session_directory` (the
+/// session-directory lock rides the inode; the timestamp alphabet names
+/// the suffix `-working` exactly once).
+fn finalize_incremental_session(session: &IncrCompSession) {
+    let working: &Path = &session.new_session_directory;
+    let Some(name) = working.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    if !name.ends_with("-working") {
+        return;
+    }
+    let Some(parent) = working.parent() else {
+        return;
+    };
+    // The exact rule `finalize_session_directory` applies: keep the
+    // `s-{timestamp}-{random}-` prefix (the trailing dash included) and
+    // replace the `working` marker — the successor's session-directory
+    // shape check counts three dashes.
+    let truncated = &name[..name.len() - "working".len()];
+    debug_assert!(truncated.ends_with('-'), "{truncated:?}");
+    let finalized = parent.join(format!("{truncated}final"));
+    if let Err(error) = fs::rename(working, &finalized) {
+        eprintln!(
+            "smelt-codegen: the incremental session directory failed to publish              ({} -> {}): {error}",
+            working.display(),
+            finalized.display()
+        );
     }
 }
 
