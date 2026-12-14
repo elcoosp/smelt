@@ -56,7 +56,14 @@ fn at_budget() -> Vec<Measurement> {
 /// A fixture workspace root carrying the launch checklist's real probes:
 /// the release workflow and the plan's command demos.
 fn fixture_root() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("smelt-xtask-w31-{}", std::process::id()));
+    // A per-call unique root: this file's tests run as parallel threads of
+    // one process, and a shared pid-only name made every call
+    // `remove_dir_all` the others' fixture mid-test — the report
+    // write/read race `write_report_lands_the_full_report_at_perf_bounds_json`
+    // flaked on. Each call lays out and owns its own tree.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("smelt-xtask-w31-{}-{call}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join(".github/workflows")).expect("fixture root lays out");
     fs::write(
