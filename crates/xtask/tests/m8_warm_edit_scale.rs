@@ -184,6 +184,8 @@ fn a_granularity_breach_refuses_to_record_a_number() {
     let members = warm_corpus(&dir);
     let driver = ensure_driver(&workspace_root()).expect("the driver builds");
     let opts = WarmEditOpts {
+        flags: Vec::new(),
+        resident: false,
         root: dir.clone(),
         leaf: members.first().expect("the corpus has a root").clone(),
         driver: Some(driver),
@@ -440,6 +442,8 @@ fn a_missing_plugin_dylib_refuses_the_plugin_row() {
     // attempt fails without a recorded fallback (INV-01), the build
     // refuses, and the probe records the refusal, never a row.
     let opts = WarmEditOpts {
+        flags: Vec::new(),
+        resident: false,
         root: dir.clone(),
         leaf: members.last().expect("the corpus has a leaf").clone(),
         driver: Some(driver),
@@ -482,6 +486,9 @@ fn the_report_renders_the_corpus_rows_byte_identically() {
             .to_owned(),
         phases: Vec::new(),
         poll: None,
+        cycles: Vec::new(),
+        resident: false,
+        forge_coverage: None,
     };
     let probe = CorpusProbe {
         warm_edit: None,
