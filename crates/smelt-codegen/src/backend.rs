@@ -121,13 +121,17 @@ impl CodegenBackend for SmeltBackend {
         // §2.4.2 (W26): the behaviour selection is derived from the same
         // live MIR — per-body compile-key→`CodeId` bindings and the
         // `#[test]` items' entered-code sets — and the per-crate record
-        // joins the evidence store for the §1.4 postings intersection. A
-        // derivation miss is honest: the reason names itself, the record
-        // is absent, and the crate still falls back (§2.4.5) — never a
-        // wrong identity.
+        // joins the evidence store for the §1.4 postings intersection. The
+        // record lands under the session kind's key (the M1 warm-verdict
+        // fix): a `--test` session's bindings fold the `cfg(test)` items,
+        // so its record rides the harness domain and the lib record stays
+        // the changed set's stable current side. A derivation miss is
+        // honest: the reason names itself, the record is absent, and the
+        // crate still falls back (§2.4.5) — never a wrong identity.
+        let harness = tcx.sess.is_test_crate();
         match crate::selection::crate_selection(tcx) {
             Ok(record) => {
-                if let Err(error) = handle::record_selection(&crate_name, &record) {
+                if let Err(error) = handle::record_selection(&crate_name, &record, harness) {
                     tcx.sess
                         .dcx()
                         .struct_err(format!(
