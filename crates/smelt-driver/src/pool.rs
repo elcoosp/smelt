@@ -847,28 +847,13 @@ impl BuildSession {
             &lib_slice,
             &mut *arena,
         )?;
-        // §3.1 W34: graph ingestion recognizes a `[lib] proc-macro = true` crate
-        // — discover the proc-macro crates the workspace carries and ingest each
-        // crate's source into the shared arena alongside the lib sources, so the
-        // worker that compiles a crate to a host proc-macro dylib serves it from
-        // the CAS, never the disk.
+        // §3.1 W34/W42: graph ingestion recognizes every `[lib]
+        // proc-macro = true` crate the closure carries (checkout-local or
+        // registry-sourced) and the proc-macro packages leave the compiled
+        // slice — see `proc_macro_slice`.
         let prepass_started = Instant::now();
-        let proc_macro_plans =
-            proc_macro::discover(&request.root, fixture.graph.units(), &slice, &mut *arena)?;
-        // §3.1 W34: the proc-macro crates the workspace carries are built as host
-        // dylibs by the pre-pass below, not as rlibs by the main build pass. Exclude
-        // their packages from the slice the scheduler compiles, so no phantom rlib
-        // is emitted and the consumer's `--extern` binds the host dylib alone
-        // (the proc-macro package's source is still ingested into the arena by
-        // `proc_macro::discover`, so the worker that compiles the dylib serves it
-        // from the CAS).
-        let proc_macro_packages: std::collections::BTreeSet<String> =
-            proc_macro_plans.keys().cloned().collect();
-        let build_slice: Vec<usize> = slice
-            .iter()
-            .copied()
-            .filter(|index| !proc_macro_packages.contains(&fixture.graph.units()[*index].package))
-            .collect();
+        let discovery = proc_macro_slice(&request.root, &fixture, &slice, &mut *arena)?;
+        let (proc_macro_plans, build_slice) = (discovery.plans, discovery.build_slice);
         stage_row(&mut stages, "discover_prepass", prepass_started);
         let arena_stage = Instant::now();
         arena.commit()?;
@@ -914,48 +899,9 @@ impl BuildSession {
         )?;
 
         // W41: the crate-name collision map — two scheduled lib units under
-        // one crate name (semver-incompatible duplicates of one package, or
-        // two dash-normalizing names) disambiguate their artifacts with a
-        // stable per-unit suffix over (package, version, features). Every
-        // non-collided unit stays unsuffixed, so no existing record moves.
-        let mut name_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for &index in build_slice
-            .iter()
-            .filter(|&&index| fixture.graph.units()[index].kind == TargetKind::Lib)
-        {
-            let unit = &fixture.graph.units()[index];
-            *name_counts.entry(unit.name.as_str()).or_default() += 1;
-        }
-        let mut unit_disambiguators: BTreeMap<usize, String> = BTreeMap::new();
-        for &index in build_slice.iter().filter(|&&index| {
-            fixture.graph.units()[index].kind == TargetKind::Lib
-                && name_counts
-                    .get(fixture.graph.units()[index].name.as_str())
-                    .copied()
-                    .unwrap_or_default()
-                    > 1
-        }) {
-            let unit = &fixture.graph.units()[index];
-            let features = unit
-                .features
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\u{1f}");
-            let hash = smelt_cas::Key::domain(
-                "smelt unit metadata 1",
-                &[
-                    unit.package.as_bytes(),
-                    unit.version.as_bytes(),
-                    features.as_bytes(),
-                ],
-            );
-            let hex = hash.as_bytes()[..4]
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
-            unit_disambiguators.insert(index, format!("-{hex}"));
-        }
+        // one crate name disambiguate their artifacts with a stable per-unit
+        // suffix (see `unit_disambiguators_of`).
+        let unit_disambiguators = unit_disambiguators_of(&fixture.graph, &build_slice);
 
         let pass = BuildPass {
             request,
@@ -1189,7 +1135,7 @@ struct PrePassCtx<'a> {
 /// Propagates both pre-passes' execution and ledger failures.
 fn run_prepasses(
     build_script_plans: &BTreeMap<usize, build_script::BuildScriptPlan>,
-    proc_macro_plans: &BTreeMap<String, proc_macro::ProcMacroPlan>,
+    proc_macro_plans: &BTreeMap<(String, String), proc_macro::ProcMacroPlan>,
     graph: &Graph,
     slice: &[usize],
     ctx: &mut PrePassCtx<'_>,
@@ -1288,10 +1234,15 @@ struct ProcMacroCtx<'a> {
 ///
 /// Propagates the proc-macro execution and ledger failures.
 fn run_proc_macros(
-    plans: &BTreeMap<String, proc_macro::ProcMacroPlan>,
+    plans: &BTreeMap<(String, String), proc_macro::ProcMacroPlan>,
     ctx: &mut ProcMacroCtx<'_>,
 ) -> Result<ProcMacroPass, DriverError> {
-    let mut dylib_by_package: BTreeMap<String, (PathBuf, Key)> = BTreeMap::new();
+    // W42: the dylib table keys (package, version) — a registry closure
+    // carrying two versions of one proc-macro package carries two host
+    // dylibs, and the consumer fold binds each dep edge's OWN resolved
+    // version (the W41 edge rule), never the first plan answering to the
+    // name.
+    let mut dylib_by_version: BTreeMap<(String, String), (PathBuf, Key, String)> = BTreeMap::new();
     let mut outcomes: Vec<ProcMacroOutcome> = Vec::new();
     // The checkout identity is derived once per build (§3.1 checkout-local
     // keying folds it into a manifest-reading macro's expansion key), not
@@ -1299,7 +1250,7 @@ fn run_proc_macros(
     // checkout.
     let checkout = proc_macro::checkout_key(ctx.root)?;
     for plan in plans.values() {
-        let prior_record = proc_macro::load_prior(ctx.records, &plan.package)?;
+        let prior_record = proc_macro::load_prior(ctx.records, &plan.package, &plan.version)?;
         let exec = proc_macro::ProcMacroExec {
             arena_path: ctx.arena_path,
             driver: ctx.driver,
@@ -1309,17 +1260,21 @@ fn run_proc_macros(
             checkout,
         };
         let run = proc_macro::execute(plan, prior_record.as_ref(), &exec, ctx.arena)?;
-        proc_macro::store_prior(ctx.records, &plan.package, &run.prior)?;
-        dylib_by_package.insert(
-            plan.package.clone(),
-            (run.dylib_path.clone(), run.outcome.dylib),
+        proc_macro::store_prior(ctx.records, &plan.package, &plan.version, &run.prior)?;
+        dylib_by_version.insert(
+            (plan.package.clone(), plan.version.clone()),
+            (
+                run.dylib_path.clone(),
+                run.outcome.dylib,
+                plan.crate_name.clone(),
+            ),
         );
         outcomes.push(run.outcome);
     }
     ctx.arena.commit()?;
     ctx.arena.flush()?;
     let (unit_externs, unit_macro_reads) =
-        fold_consumer_externs(&dylib_by_package, ctx.graph, ctx.slice);
+        fold_consumer_externs(&dylib_by_version, ctx.graph, ctx.slice);
     Ok(ProcMacroPass {
         unit_externs,
         unit_macro_reads,
@@ -1333,13 +1288,16 @@ fn run_proc_macros(
 /// `Source` read-list group so the consumer's result key folds the macro it
 /// expands (§3.1 "every read ... becomes part of the result's key"). A
 /// consumer is any scheduled lib unit whose package declares the proc-macro
-/// crate as a dependency: the graph's dep edges record the dependency by
-/// package index, resolved by package name here — the same name-based join
-/// the cargo manifest expresses. W37: a bin unit consumes its proc-macros
-/// through the same fold — its `--extern` table binds the host dylib and
-/// its read-list folds the dylib's key.
+/// crate as a dependency: the graph's dep edges bind the dependency by its
+/// resolved (package, version) (W41), so the join is the edge's OWN resolved
+/// version — two versions of one proc-macro package never alias one dylib.
+/// The `--extern` name is the crate name the dylib compiled under (the lib
+/// target's name, dashes normalized — W36's name-keyed precedent), which is
+/// exactly the name the consumer's source binds. W37: a bin unit consumes
+/// its proc-macros through the same fold — its `--extern` table binds the
+/// host dylib and its read-list folds the dylib's key.
 fn fold_consumer_externs(
-    dylib_by_package: &BTreeMap<String, (PathBuf, Key)>,
+    dylib_by_version: &BTreeMap<(String, String), (PathBuf, Key, String)>,
     graph: &Graph,
     slice: &[usize],
 ) -> (ExternPairs, BTreeMap<usize, Vec<Key>>) {
@@ -1349,8 +1307,10 @@ fn fold_consumer_externs(
         let unit = &graph.units()[index];
         for dep in &unit.deps {
             let dep_unit = &graph.units()[*dep];
-            if let Some((dylib_path, dylib_key)) = dylib_by_package.get(&dep_unit.package) {
-                let (name, path) = proc_macro::consumer_extern(&dep_unit.package, dylib_path);
+            if let Some((dylib_path, dylib_key, crate_name)) =
+                dylib_by_version.get(&(dep_unit.package.clone(), dep_unit.version.clone()))
+            {
+                let (name, path) = proc_macro::consumer_extern(crate_name, dylib_path);
                 unit_externs.entry(index).or_default().push((name, path));
                 unit_macro_reads.entry(index).or_default().push(*dylib_key);
             }
@@ -1526,6 +1486,103 @@ pub(crate) fn prior_by_unit_of(prior: Option<&GenerationRecord>) -> BTreeMap<Key
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The §3.1 pre-pass's discovery answer: one plan per recognized proc-macro
+/// crate keyed (package, version), plus the slice the scheduler compiles
+/// with the proc-macro packages excluded.
+struct ProcMacroDiscovery {
+    /// One plan per recognized proc-macro crate, keyed (package, version).
+    plans: BTreeMap<(String, String), proc_macro::ProcMacroPlan>,
+    /// The scheduled lib units whose packages are NOT proc-macro crates —
+    /// the units the main build pass compiles as rlibs.
+    build_slice: Vec<usize>,
+}
+
+/// §3.1 W34/W42: graph ingestion recognizes every `[lib] proc-macro = true`
+/// crate the closure carries — checkout-local members from the checkout
+/// manifest, registry-sourced packages from the pinned cache tree the lock
+/// resolves (`proc_macro::discover`) — ingesting each crate's source into
+/// the shared arena, so the worker that compiles a crate to a host
+/// proc-macro dylib serves it from the CAS, never the disk. The proc-macro
+/// packages then leave the slice the scheduler compiles: the pre-pass owns
+/// their compile, so no phantom rlib is emitted and the consumer's
+/// `--extern` binds the host dylib alone. The plans key (package, version) —
+/// a registry closure carrying two versions of one proc-macro package
+/// excludes both resolved units, never a name guess. Extracted from
+/// [`BuildSession::build`] so the coordinator stays under the
+/// `too_many_lines` threshold (the allow-scan gate forbids inline allows).
+fn proc_macro_slice(
+    root: &Path,
+    fixture: &Fixture,
+    slice: &[usize],
+    arena: &mut MappedStore,
+) -> Result<ProcMacroDiscovery, DriverError> {
+    let plans = proc_macro::discover(root, fixture.graph.units(), slice, &fixture.lock, arena)?;
+    let proc_macro_packages: std::collections::BTreeSet<(String, String)> =
+        plans.keys().cloned().collect();
+    let build_slice: Vec<usize> = slice
+        .iter()
+        .copied()
+        .filter(|index| {
+            let unit = &fixture.graph.units()[*index];
+            !proc_macro_packages.contains(&(unit.package.clone(), unit.version.clone()))
+        })
+        .collect();
+    Ok(ProcMacroDiscovery { plans, build_slice })
+}
+
+/// W41: the crate-name collision map — two scheduled lib units under one
+/// crate name (semver-incompatible duplicates of one package, or two
+/// dash-normalizing names) disambiguate their artifacts with a stable
+/// per-unit suffix over (package, version, features). Every non-collided
+/// unit stays unsuffixed, so no existing record moves. Extracted from
+/// [`BuildSession::build`] so the coordinator stays under the
+/// `too_many_lines` threshold (the allow-scan gate forbids inline allows).
+fn unit_disambiguators_of(graph: &Graph, build_slice: &[usize]) -> BTreeMap<usize, String> {
+    let mut name_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for &index in build_slice
+        .iter()
+        .filter(|&&index| graph.units()[index].kind == TargetKind::Lib)
+    {
+        let unit = &graph.units()[index];
+        *name_counts.entry(unit.name.as_str()).or_default() += 1;
+    }
+    let mut unit_disambiguators: BTreeMap<usize, String> = BTreeMap::new();
+    for &index in build_slice.iter().filter(|&&index| {
+        graph.units()[index].kind == TargetKind::Lib
+            && name_counts
+                .get(graph.units()[index].name.as_str())
+                .copied()
+                .unwrap_or_default()
+                > 1
+    }) {
+        let unit = &graph.units()[index];
+        let features = unit
+            .features
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\u{1f}");
+        let hash = smelt_cas::Key::domain(
+            "smelt unit metadata 1",
+            &[
+                unit.package.as_bytes(),
+                unit.version.as_bytes(),
+                features.as_bytes(),
+            ],
+        );
+        // The first four digest bytes spell the suffix — one hex pair per
+        // byte, written straight from the slice (the format!-collect loop
+        // the pedantic gate refused).
+        let digest = hash.as_bytes();
+        let hex = format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        );
+        unit_disambiguators.insert(index, format!("-{hex}"));
+    }
+    unit_disambiguators
 }
 
 /// Drive the pass over the pool through the two-phase FE/CG scheduler
@@ -2324,8 +2381,7 @@ pub(crate) fn ingest_fixture(root: &Path) -> Result<Fixture, DriverError> {
             // through `..` spellings.
             let member_dir = member_dir_of
                 .get(&manifest.package)
-                .map(|member| root.join(member))
-                .unwrap_or_else(|| root.to_path_buf());
+                .map_or_else(|| root.to_path_buf(), |member| root.join(member));
             let dir = member_dir.join(path);
             let dir = fs::canonicalize(&dir).unwrap_or(dir);
             match path_of.entry((dep.name.clone(), row.version.clone())) {
