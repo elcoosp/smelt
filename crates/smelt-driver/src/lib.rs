@@ -83,9 +83,9 @@ pub use native::{
     NativeOutcome, NativePrior, ShimRoute, ShimRun, parse_cc_argv, route_cc_argv, shim_env,
 };
 pub use pool::{
-    BuildReport, BuildRequest, Certificate, DriverError, GenerationRecord, Pool, UnitOutcome,
-    UnitRecord, UnitWhy, WhySummary, generation_certificate, generation_certificate_key,
-    incremental_root, run_build, run_why,
+    BuildReport, BuildRequest, BuildSession, Certificate, DriverError, GenerationRecord, Pool,
+    UnitOutcome, UnitRecord, UnitWhy, WhySummary, generation_certificate,
+    generation_certificate_key, incremental_root, run_build, run_why,
 };
 pub use proc_macro::{ProcMacroOutcome, ProcMacroPlan, ProcMacroPrior};
 pub use sched::{
