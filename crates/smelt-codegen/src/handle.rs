@@ -415,6 +415,62 @@ pub fn record_ingots(crate_name: &str, ingots: &CrateIngots) -> Result<(), Strin
     commit_locked(path, |store| record_ingots_at(store, crate_name, ingots))
 }
 
+/// Write the crate's covered-emit record (§5 W46's coverage telemetry)
+/// into `store`: the 32-byte content key of the identity derivation this
+/// attempt's full-coverage ingot index belongs to, under
+/// [`smelt_cas::covered_emit_key`]. The record lands only when
+/// `record_ingots` committed a complete emit — a fallen-back crate never
+/// writes it, and a later refusing attempt leaves the previous one in
+/// place, which is exactly the staleness the driver's gate must detect:
+/// the live identity record re-encodes deterministically, so its content
+/// key moves when the source moved, and the gate's vouching fails.
+///
+/// # Errors
+///
+/// Returns the store's failure, rendered with its context.
+pub fn record_covered_emit_at(
+    store: &mut FileStore,
+    crate_name: &str,
+    record: &IdentityRecord,
+) -> Result<(), String> {
+    let encoded = record
+        .encode()
+        .map_err(|error| format!("the identity record failed to encode: {error}"))?;
+    let identity_key = smelt_cas::Key::of(&encoded);
+    store
+        .insert(
+            smelt_cas::covered_emit_key(crate_name),
+            Tag::CoveredEmit.pack(false),
+            identity_key.as_bytes(),
+        )
+        .map_err(|error| format!("the covered-emit record failed to insert: {error}"))?;
+    store
+        .commit()
+        .map_err(|error| format!("the covered-emit record failed to commit: {error}"))?;
+    store
+        .flush()
+        .map_err(|error| format!("the covered-emit record failed to flush: {error}"))
+}
+
+/// The env-edge wrapper the backend's `codegen_crate` calls: resolve
+/// `SMELT_FALLBACKS`, open or recreate the store (the same torn-file
+/// recovery `record_fallback` applies, §3.6 invariant 5), and write the
+/// crate's covered-emit record.
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the missing variable or the store's
+/// failure.
+pub fn record_covered_emit(crate_name: &str, record: &IdentityRecord) -> Result<(), String> {
+    let path = fallbacks_path().ok_or_else(|| {
+        "smelt-codegen: SMELT_FALLBACKS is not set; the coordinator names the records store"
+            .to_owned()
+    })?;
+    commit_locked(path, |store| {
+        record_covered_emit_at(store, crate_name, record)
+    })
+}
+
 /// The ingot index the plugin last emitted for `crate_name` from `store`,
 /// or `None` when the crate carries none (a fallen-back crate emits no
 /// ingots, §2.4.5).
