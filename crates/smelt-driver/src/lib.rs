@@ -88,5 +88,8 @@ pub use pool::{
     incremental_root, run_build, run_why,
 };
 pub use proc_macro::{ProcMacroOutcome, ProcMacroPlan, ProcMacroPrior};
-pub use sched::{SchedAudit, SchedRun, SchedTrace, SchedViolation, speculation_fresh};
+pub use sched::{
+    PollBoundary, PollCommit, PollLatencyRow, SchedAudit, SchedRun, SchedTrace, SchedViolation,
+    poll_latency_row, poll_tick_ms, speculation_fresh,
+};
 pub use speculate::{SpeculationOutcome, speculate_unit};
