@@ -29,11 +29,14 @@
 //!   `smelt_cas::drive_native` with a real `cc` delegation, a CAS-keyed
 //!   `.o`, and a copy-only restore for mutable objects (W33).
 //! * [`proc_macro`] — the §3.1 proc-macro honest host path: a `[lib]
-//!   proc-macro = true` crate recognized at graph ingestion, compiled to a
-//!   host proc-macro dylib through a real worker (stock rustc — the §3.1
-//!   "falls back to stock rustc" clause satisfied by construction), keyed by
-//!   content + the worker's recorded reads via `smelt_cas::drive_sandbox`,
-//!   and passed to dependent consumer sessions as `--extern` (W34).
+//!   proc-macro = true` crate recognized at graph ingestion (a workspace
+//!   member's manifest, or — W42 — a registry-sourced package's pinned cache
+//!   tree manifest), compiled to a host proc-macro dylib through a real
+//!   worker (stock rustc — the §3.1 "falls back to stock rustc" clause
+//!   satisfied by construction), keyed by content + the worker's recorded
+//!   reads via `smelt_cas::drive_sandbox`, and passed to dependent consumer
+//!   sessions as `--extern` (W34; W42 rides the W36 registry resolution for
+//!   the recognition, keyed (package, version)).
 //! * [`speculate`] — the idle-worker front-end session the §1.4 `smelt
 //!   watch` lifecycle speculates the edited item on (§1.4 2b, W30): one
 //!   real worker process, one stock FE attempt, the session's read-list
@@ -87,7 +90,9 @@ pub use pool::{
     UnitOutcome, UnitRecord, UnitWhy, WhySummary, generation_certificate,
     generation_certificate_key, incremental_root, run_build, run_why,
 };
-pub use proc_macro::{ProcMacroOutcome, ProcMacroPlan, ProcMacroPrior};
+pub use proc_macro::{
+    ProcMacroOutcome, ProcMacroPlan, ProcMacroPrior, checkout_key, proc_macro_prior_key,
+};
 pub use sched::{
     PollBoundary, PollCommit, PollLatencyRow, SchedAudit, SchedRun, SchedTrace, SchedViolation,
     poll_latency_row, poll_tick_ms, speculation_fresh,
