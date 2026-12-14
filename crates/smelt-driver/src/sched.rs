@@ -64,7 +64,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_deque::Steal;
 use smelt_cas::{
@@ -153,6 +153,134 @@ pub struct SchedTrace {
     /// Each unit's FE gates: the slice positions whose metadata must
     /// commit first (§2.3.6's edge rule), indexed like [`SchedRun::unit`].
     pub fe_deps: Vec<Vec<usize>>,
+    /// The FE-boundary metadata commits' observed latencies (W39's S3
+    /// instrumentation): the `.rmeta`'s last write → the coordinator's
+    /// commit, with the boundary that closed it. Empty on traces that
+    /// never built (the fixtures).
+    pub poll_commits: Vec<PollCommit>,
+}
+
+/// Which boundary committed a front-end's metadata (§2.3.6): the
+/// mid-flight stability probe's poll, or the outcome harvest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollBoundary {
+    /// The mid-flight stability probe committed it — the poll cadence's
+    /// path: the `POLL_TICK` cadence gates when the dependent's gate
+    /// opens.
+    Poll,
+    /// The outcome harvest committed it — the worker's own tail end
+    /// delivered the attempt before the probe saw the bytes stable twice.
+    Harvest,
+}
+
+/// One front-end metadata commit's observed latency (W39's S3
+/// instrumentation): the microseconds between the `.rmeta` file's last
+/// write (the FE session's final metadata bytes landing on disk) and the
+/// coordinator's commit — the moment a dependent's gate may open
+/// (§2.3.6). The poll-boundary commits are the ones the `POLL_TICK`
+/// cadence gates: their latency is the cadence's cost, measured BEFORE
+/// the cadence changes (§5 W39: "measure `POLL_TICK` (sched.rs:88, 2 ms)
+/// against the FE-boundary commit latency before changing it").
+#[derive(Clone, Debug)]
+pub struct PollCommit {
+    /// The unit's position in the scheduled slice.
+    pub unit: usize,
+    /// The unit's package name.
+    pub package: String,
+    /// The unit's lib target name.
+    pub name: String,
+    /// Microseconds from the `.rmeta`'s last write to the commit.
+    pub latency_us: u64,
+    /// Which boundary committed the metadata.
+    pub boundary: PollBoundary,
+}
+
+/// The §4.3-style summary over the poll-boundary commits: the p50/p99 of
+/// the poll-induced FE-boundary latency, the sample count, and the
+/// commits the outcome harvest closed instead — a different mechanism,
+/// counted but never mixed into the cadence's percentiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollLatencyRow {
+    /// The p50 poll-induced commit latency, in microseconds.
+    pub p50_us: u64,
+    /// The p99 poll-induced commit latency, in microseconds.
+    pub p99_us: u64,
+    /// The mid-flight (poll-boundary) commits summarized.
+    pub samples: usize,
+    /// The commits the outcome harvest closed instead.
+    pub harvest_commits: usize,
+}
+
+/// The poll row over a trace's FE-boundary commits: the nearest-rank
+/// p50/p99 across the poll-boundary commits, the sample count, and the
+/// harvest-boundary count. `None` when no metadata committed mid-flight —
+/// an honest absence (the build resolved every front-end at its outcome
+/// harvest, so the cadence never gated a dependent).
+#[must_use]
+pub fn poll_latency_row(trace: &SchedTrace) -> Option<PollLatencyRow> {
+    let mut poll_us: Vec<u64> = trace
+        .poll_commits
+        .iter()
+        .filter(|commit| commit.boundary == PollBoundary::Poll)
+        .map(|commit| commit.latency_us)
+        .collect();
+    let harvest_commits = trace
+        .poll_commits
+        .iter()
+        .filter(|commit| commit.boundary == PollBoundary::Harvest)
+        .count();
+    poll_us.sort_unstable();
+    let p50 = *poll_us.get(poll_us.len() / 2)?;
+    let p99 = poll_us.last().copied().unwrap_or(p50);
+    Some(PollLatencyRow {
+        p50_us: p50,
+        p99_us: p99,
+        samples: poll_us.len(),
+        harvest_commits,
+    })
+}
+
+/// The mid-flight poll cadence, in whole milliseconds, as the INV-12
+/// rows record it (`POLL_TICK`, sched.rs:88 — the plan names the 2 ms
+/// default).
+#[must_use]
+pub fn poll_tick_ms() -> u64 {
+    u64::try_from(POLL_TICK.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Record one FE-boundary commit's latency (W39's S3): the age of the
+/// `.rmeta` file's final bytes at the commit instant — how long the
+/// metadata sat on disk before the coordinator observed it stable twice
+/// and opened the dependents' gates. A clock skew that puts the write
+/// "in the future" saturates at 1 µs; a file that cannot be stat'd
+/// records nothing (the commit's evidence is the arena's record, not
+/// this row).
+fn record_poll_commit(
+    trace: &mut SchedTrace,
+    slice: &[SliceUnit],
+    position: usize,
+    rmeta: &Path,
+    boundary: PollBoundary,
+) {
+    let Ok(meta) = fs::metadata(rmeta) else {
+        return;
+    };
+    let Ok(written) = meta.modified() else {
+        return;
+    };
+    let latency = SystemTime::now()
+        .duration_since(written)
+        .unwrap_or(Duration::from_micros(1));
+    let unit = &slice[position];
+    trace.poll_commits.push(PollCommit {
+        unit: position,
+        package: unit.package.clone(),
+        name: unit.name.clone(),
+        latency_us: u64::try_from(latency.as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1),
+        boundary,
+    });
 }
 
 /// One edge the audit found broken against the observed trace.
@@ -494,6 +622,7 @@ pub(crate) fn drive_two_phase(
             runs: Vec::new(),
             fe_cap,
             fe_deps: slice.iter().map(|unit| unit.fe_deps.clone()).collect(),
+            poll_commits: Vec::new(),
         },
     };
 
@@ -605,10 +734,18 @@ fn harvest(
             continue;
         }
         let position = in_flight.pending.position;
+        let rmeta_path = in_flight.pending.rmeta_of_job().to_path_buf();
         if try_commit_metadata(arena, pass, &mut slice[position], in_flight, &state.base)? {
             in_flight.fe_committed = true;
             // The FE window closes: the grant releases (§2.1).
             in_flight.grant = None;
+            record_poll_commit(
+                &mut state.trace,
+                slice,
+                position,
+                &rmeta_path,
+                PollBoundary::Poll,
+            );
         }
     }
     Ok(())
@@ -617,6 +754,15 @@ fn harvest(
 /// Place ready nodes into slot deques (FE only on P; CG prefers E), then
 /// dispatch: an idle slot pops its own deque, else steals from another
 /// slot's tail (§2.3.6, D-10).
+/// Return a dispatchable node to its slot's deque top and end the
+/// dispatch round: the cap-honoring yield the drive loop needs (see the
+/// dispatch site's §2.1 comment). The node rides again once a harvest
+/// frees a token.
+fn requeue_pending(state: &mut RunState, slot: usize, pending: Pending) {
+    state.slots[slot].queue.push(pending);
+    state.slots[slot].parked += 1;
+}
+
 fn dispatch_ready(
     pass: &BuildPass<'_>,
     pool: &mut Pool,
@@ -643,9 +789,29 @@ fn dispatch_ready(
             let Some(pending) = take_work(&mut state.slots, slot) else {
                 break;
             };
+            // §2.1: the FE-token budget is a hard cap on concurrent
+            // front-ends, and this loop's caller harvests the FE windows
+            // whose commits free tokens — a dispatch that would block on
+            // the budget yields the node back to its deque and returns
+            // to the harvest, instead of deadlocking the pool against
+            // its own cap. The all-P pool at workers past the core
+            // budget (the W14 witness shape: four P slots, a two-token
+            // budget on a 2-core host, three layer-0 front-ends ready at
+            // once) wedged here on the blocking acquire: the drive loop
+            // never reached its harvest, the in-flight windows never
+            // released their grants, and the third acquire slept
+            // forever.
+            let grant = if pending.phase == NodePhase::Fe {
+                if let Some(grant) = jobserver.try_acquire(1) {
+                    Some(grant)
+                } else {
+                    requeue_pending(state, slot, pending);
+                    return Ok(());
+                }
+            } else {
+                None
+            };
             state.dispatched_any = true;
-            let grant = (pending.phase == NodePhase::Fe)
-                .then(|| jobserver.acquire(1).expect("one token always fits the cap"));
             let position = pending.position;
             let phase = pending.phase;
             let class = state.slots[slot].class;
@@ -761,10 +927,6 @@ fn advance_unit(
     position: usize,
     state: &mut RunState,
 ) -> Result<bool, DriverError> {
-    let fe_open = slice[position]
-        .fe_deps
-        .iter()
-        .all(|&dep| slice[dep].stage == Stage::FeCommitted || slice[dep].stage == Stage::Done);
     let prior = pass.prior_by_unit.get(&slice[position].unit_key).copied();
     // Every unit's CG waits for its dependencies' CG harvests: the
     // record's `deps` read-list folds each dependency's rlib key
@@ -772,15 +934,43 @@ fn advance_unit(
     // ran ahead of a dependency's would record a read-list the next
     // generation can never explain — the spurious-rerun shape the reuse
     // decision exists to prevent (§3.6 invariant 1: a key missing an
-    // input is a bug). The FE gate is `fe_deps` alone — the R1 ruling:
-    // the Waiting arm's former `fe_open && cg_open` conjunction made the
-    // FE wait for its dependency's CODEGEN, the exact over-synchronization
-    // §2.3.6 forbids, and the reason the overlap witness could never fire
-    // (the trace recorded fully serialized cascades). The joint-harvest
-    // hazard the conjunction guarded — a `(Fe, Ok)` session completing
-    // while its dependencies' rlibs are still in flight — is answered at
-    // the harvest, not the gate: that arm defers to the CG re-invocation
-    // when `cg_open` does not hold (see `process_outcome`).
+    // input is a bug). The FE gate is `fe_deps` alone for the PLUGIN
+    // build — the R1 ruling: the Waiting arm's former `fe_open && cg_open`
+    // conjunction made the FE wait for its dependency's CODEGEN, the exact
+    // over-synchronization §2.3.6 forbids, and the reason the overlap
+    // witness could never fire (the trace recorded fully serialized
+    // cascades). The joint-harvest hazard the conjunction guarded — a
+    // `(Fe, Ok)` session completing while its dependencies' rlibs are
+    // still in flight — is answered at the harvest, not the gate: that arm
+    // defers to the CG re-invocation when `cg_open` does not hold (see
+    // `process_outcome`).
+    //
+    // The NO-PLUGIN build's FE gate keeps the dependency CG wait, and the
+    // W39 debt rerun proved why it must: a joint session reads dep rlibs
+    // from DISK, and the same stock session emits two metadata artifacts
+    // whose SVHs differ — the standalone `.rmeta` (emitted before codegen
+    // finalizes the symbol CRCs) and the rlib's embedded metadata (after).
+    // The c000 pair `…3bba12c` vs `…2894992c` came from ONE session. A
+    // dependent dispatched on the mid-flight commit resolved the dep from
+    // the metadata container (`…a12c`-class bytes) while a later sibling,
+    // dispatched after the real rlib landed, resolved `…992c`-class bytes
+    // — rustc's `found crates c000 and c000 with colliding StableCrateId
+    // values` at width ≥ 2, and the cross-checkout byte-identity rows
+    // failing on which race each checkout won. The plugin build's early
+    // start is unharmed: its FE attempt resolves through the §2.3.4
+    // bridge (arena-served bytes; the attempt falls back and leaves no
+    // artifact) and its CG re-invocation already gates on the
+    // dependencies' rlibs (`cg_open`).
+    let joint = pass.plugin.is_none();
+    let fe_open = slice[position]
+        .fe_deps
+        .iter()
+        .all(|&dep| slice[dep].stage == Stage::FeCommitted || slice[dep].stage == Stage::Done)
+        && (!joint
+            || slice[position]
+                .fe_deps
+                .iter()
+                .all(|&dep| slice[dep].rlib_key.is_some()));
     let cg_open = slice[position]
         .cg_deps
         .iter()
@@ -864,6 +1054,15 @@ fn advance_unit(
         }
         Stage::FeCommitted => {
             if !cg_open || slice[position].cg_queued {
+                return Ok(false);
+            }
+            // The joint build's lib units never run a CG node: their one
+            // FE session is the whole compile, harvested at its own
+            // outcome (the `(Fe, Ok)` joint arm in `process_outcome`). A
+            // CG re-invocation would compile the unit a second time and
+            // write a second artifact over the first at the same path —
+            // the race the W39 debt rerun proved (see `fe_job`'s doc).
+            if joint {
                 return Ok(false);
             }
             slice[position].cg_queued = true;
@@ -1054,6 +1253,19 @@ impl SliceUnit {
 /// unit's primary source under its canonical name (W35), and the whole
 /// source table rides the job so `mod` resolution reads the CAS. Lib units
 /// only: a bin never dispatches an FE (it is CG-only, W37).
+///
+/// The NO-PLUGIN build's FE session is the unit's WHOLE compile: one
+/// session, one rlib, one metadata — harvested at its own outcome (see
+/// `process_outcome`'s `(Fe, Ok)` joint arm), with NO CG node at all. The
+/// W39 debt rerun proved why the two-session shape cannot stand: the FE-era
+/// and CG-era artifacts of one unit carry DIFFERENT SVHs (codegen's symbol
+/// CRCs enter the hash), two sessions wrote the same artifact path, and the
+/// SVH a dependent embedded depended on which wrote last — rustc's
+/// `colliding StableCrateId values` at width ≥ 2, and the cross-checkout
+/// byte-identity rows failing on which race each checkout won. One session
+/// per joint unit closes it by construction; the plugin build keeps its
+/// two-phase split (the attempt falls back, the CG re-invocation is the
+/// artifact of record).
 fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
     let unit = &pass.graph.units()[pass.slice_units[position]];
     let sources = &pass.unit_sources[&pass.slice_units[position]];
@@ -1605,6 +1817,30 @@ fn requeue_node(
 /// Handle one delivered outcome (§2.3.2, §2.4.5). The FE window's grant
 /// releases whichever way the attempt ends; a crashed worker's node
 /// requeues for another slot until its attempts run out.
+/// Commit the attempt's metadata at the outcome boundary and record the
+/// harvest-boundary commit's latency (W39's S3 instrumentation): the FE
+/// session's tail end delivered the attempt before the mid-flight probe
+/// saw the bytes stable twice. Used by the recorded fallback's mandate
+/// (§2.4.5) and the joint session's defer-to-CG tail.
+fn commit_fe_at_outcome(
+    arena: &mut MappedStore,
+    pass: &BuildPass<'_>,
+    slice: &mut [SliceUnit],
+    position: usize,
+    state: &mut RunState,
+) -> Result<(), DriverError> {
+    let rmeta = slice[position].rmeta_path(pass.out_dir);
+    commit_attempt_metadata(arena, pass, &mut slice[position], &state.base)?;
+    record_poll_commit(
+        &mut state.trace,
+        slice,
+        position,
+        &rmeta,
+        PollBoundary::Harvest,
+    );
+    Ok(())
+}
+
 fn process_outcome(
     pass: &BuildPass<'_>,
     records: &mut FileStore,
@@ -1644,9 +1880,8 @@ fn process_outcome(
             // The worker exits after reporting; retire the slot so the CG
             // lands on a fresh process.
             pool.retire(slot);
-            let unit = &mut slice[position];
             if !in_flight.fe_committed {
-                commit_attempt_metadata(arena, pass, unit, &state.base)?;
+                commit_fe_at_outcome(arena, pass, slice, position, state)?;
             }
             // The FE boundary is closed (mid-flight or here); the CG gate
             // opens on the next advance pass.
@@ -1669,11 +1904,62 @@ fn process_outcome(
             // the CG is queued, the CG harvest is the artifact of record;
             // close the FE window here and let the CG harvest stand, so a
             // unit's recorded rlib key is the one its dependents read.
+            // The JOINT build's harvest (§5 W39's fixes): the one
+            // session's own outputs (rlib + rmeta — one artifact pair, one
+            // SVH) are the unit's record, and no CG node exists to
+            // overwrite them. The session read its dependencies' rlibs
+            // from disk (the joint FE gate waited for them), so its
+            // read-list is the complete record the reuse gate vouches
+            // (§3.6 invariant 1). The plugin-success session (the forge's
+            // whole-unit emit, §2.4.4) keeps its own CG-gated harvest
+            // below — its dependencies' rlibs may still be in flight.
+            if pass.plugin.is_none() {
+                let rmeta = slice[position].rmeta_path(pass.out_dir);
+                if !in_flight.fe_committed {
+                    commit_attempt_metadata(arena, pass, &mut slice[position], &state.base)?;
+                }
+                record_poll_commit(
+                    &mut state.trace,
+                    slice,
+                    position,
+                    &rmeta,
+                    PollBoundary::Harvest,
+                );
+                let (outcome, record, rlib_key) = harvest_unit(
+                    pass,
+                    records,
+                    slice,
+                    position,
+                    &report.reads,
+                    &report.outputs,
+                    &state.base,
+                )?;
+                let now_us =
+                    u64::try_from(state.base.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let unit = &mut slice[position];
+                unit.cg_run = Some(SchedRun {
+                    unit: position,
+                    graph_index: unit.graph_index,
+                    package: unit.package.clone(),
+                    name: unit.name.clone(),
+                    phase: Phase::Cg,
+                    class: unit.fe_run.as_ref().map_or(Class::P, |run| run.class),
+                    start_us: unit.fe_run.as_ref().map_or(now_us, |run| run.start_us),
+                    commit_us: now_us,
+                    dispatched: true,
+                    joint: true,
+                    speculated: false,
+                });
+                unit.record = Some(record);
+                unit.outcome = Some(outcome);
+                unit.rlib_key = Some(rlib_key);
+                unit.stage = Stage::Done;
+                return Ok(());
+            }
             if in_flight.fe_committed {
                 return Ok(());
             }
-            let unit = &mut slice[position];
-            commit_attempt_metadata(arena, pass, unit, &state.base)?;
+            commit_fe_at_outcome(arena, pass, slice, position, state)?;
             // The R1 ruling's joint-harvest guard: the FE gate is the
             // metadata edge alone (§2.3.6), so a plugin-success session
             // can complete while its dependencies' rlibs are still in
