@@ -480,6 +480,8 @@ fn the_report_renders_the_corpus_rows_byte_identically() {
         command: "xtask bounds --warm-edit --plugin --corpus CORPUS-50 --workers 1 \
                   --plugin-dylib target/debug/libsmelt_codegen.so"
             .to_owned(),
+        phases: Vec::new(),
+        poll: None,
     };
     let probe = CorpusProbe {
         warm_edit: None,
