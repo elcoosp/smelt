@@ -9,6 +9,7 @@ description = "SMELT-CORE's resident compile driver (§2.3): N persistent worker
 
 [dependencies]
 smelt-cas = { path = "../smelt-cas" }
+smelt-image = { path = "../smelt-image" }
 toml.workspace = true
 crossbeam-deque.workspace = true
 libc.workspace = true
@@ -42,6 +43,10 @@ harness = false
 
 [[bench]]
 name = "bin_targets"
+harness = false
+
+[[bench]]
+name = "covered_unit"
 harness = false
 
 [lints]
