@@ -173,8 +173,9 @@ pub use ingest::{
     Profile, TargetKind, TargetSpec, UNIT_KEY_LABEL, Unit,
 };
 pub use ingot::{
-    CrateIngotIndex, INGOT_INDEX_LABEL, Ingot, IngotBuilder, IngotHeader, Reloc, RelocKind,
-    VERSION, aarch64, crate_ingot_index_key, crate_ingot_write_count_key, x86_64,
+    COVERED_EMIT_LABEL, CrateIngotIndex, INGOT_INDEX_LABEL, Ingot, IngotBuilder, IngotHeader,
+    Reloc, RelocKind, VERSION, aarch64, covered_emit_key, crate_ingot_index_key,
+    crate_ingot_write_count_key, x86_64,
 };
 pub use jobserver::{
     Grant, JobOp, JobReport, JobViolation, Jobserver, drive_jobs, jobserver_schedule,
