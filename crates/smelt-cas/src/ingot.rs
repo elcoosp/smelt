@@ -607,6 +607,19 @@ pub fn crate_ingot_index_key(crate_name: &str) -> Key {
     Key::domain(INGOT_INDEX_LABEL, &[crate_name.as_bytes()])
 }
 
+/// The domain label a crate's ingot EMIT COUNT keys itself under (§5
+/// W45's per-cycle evidence): the index record is latest-wins, so the
+/// running little-endian u64 count under this domain — +1 per
+/// `record_ingots` write — is the per-cycle Forge-emit attempt tally the
+/// coverage fraction reads.
+pub const INGOT_WRITE_COUNT_LABEL: &str = "smelt ingot write count 1";
+
+/// The CAS key of one crate's running ingot-emit count (§5 W45).
+#[must_use]
+pub fn crate_ingot_write_count_key(crate_name: &str) -> Key {
+    Key::domain(INGOT_WRITE_COUNT_LABEL, &[crate_name.as_bytes()])
+}
+
 /// A crate's ingot index: the sorted, deduplicated set of compile keys the
 /// backend's W12 emit produced for the crate's forge-covered bodies
 /// (§2.4.4 "Emit `IngotHeader + code + Reloc[] + rodata + unwind +
