@@ -271,6 +271,14 @@ pub(crate) struct Engine {
     /// the file's prefix). Cleared by the persist that lands the
     /// rewritten arena.
     pub(crate) arena_rewritten: std::cell::Cell<bool>,
+    /// The byte range of the LAST commit's delta inside the arena (§2.2.1's
+    /// "append manifest" step): the file store's persist appends exactly
+    /// these bytes and writes the flipped slot in place — never a
+    /// truncating whole-file write, so a partial write costs only the
+    /// tail's bytes (the head's previous claim still verifies and the
+    /// walk rolls back, §2.2.1) instead of tearing the head and resetting
+    /// the store. Cleared by every arena rewrite and reopen.
+    last_delta: std::cell::Cell<Option<(usize, usize)>>,
     /// The parsed chain cache; `None` before the first walk and after every
     /// arena rewrite or slot flip this engine did not itself cache.
     tip_cache: std::cell::RefCell<Option<TipCache>>,
@@ -287,6 +295,7 @@ impl Engine {
             sealed: false,
             verify,
             arena_rewritten: std::cell::Cell::new(false),
+            last_delta: std::cell::Cell::new(None),
             tip_cache: std::cell::RefCell::new(None),
         }
     }
@@ -325,6 +334,7 @@ impl Engine {
             sealed: false,
             verify,
             arena_rewritten: std::cell::Cell::new(false),
+            last_delta: std::cell::Cell::new(None),
             tip_cache: std::cell::RefCell::new(None),
         };
         if let Some((links, slot)) = engine.committed_chain()? {
@@ -358,6 +368,13 @@ impl Engine {
             *engine.tip_cache.borrow_mut() = Some(cache);
         }
         Ok(engine)
+    }
+
+    /// The byte range of the last commit's delta inside the arena (the
+    /// bytes the file store's persist appends): `None` before the first
+    /// commit and after every arena rewrite or reopen.
+    pub(crate) fn last_delta_range(&self) -> Option<(usize, usize)> {
+        self.last_delta.get()
     }
 
     /// The serialized mapping. Re-feeding it to [`Engine::from_bytes`] is
@@ -418,6 +435,9 @@ impl Engine {
         // measured. Uncommitted work was never durable (§2.3.2) — there is
         // none here by construction.
         if self.staged.is_empty() {
+            // The persist must not re-append a PREVIOUS commit's delta: the
+            // durable tip is already the answer.
+            self.last_delta.set(None);
             return Ok(self.generation);
         }
         let started = std::time::Instant::now();
@@ -456,7 +476,10 @@ impl Engine {
         crate::stats::add_bytes(crate::stats::SEGMENT_BUILD, built.bytes.len() as u64);
         crate::stats::bump(crate::stats::SEGMENT_BUILD);
         let extend_started = std::time::Instant::now();
+        let delta_start = self.arena.as_slice().len();
         self.arena.extend(&built.bytes)?;
+        self.last_delta
+            .set(Some((delta_start, delta_start + built.bytes.len())));
         crate::stats::add_us(
             crate::stats::ARENA_EXTEND,
             crate::stats::elapsed_us(extend_started.elapsed()),
@@ -481,10 +504,21 @@ impl Engine {
         let arena = self.arena.as_mut_slice();
         arena[slot_off..slot_off + encoded.len()].copy_from_slice(&encoded);
         self.generation = new_gen;
-        // The delta's link joins the chain cache (§5 W43's residual fix):
-        // the commit hands the cache the index it just built — no re-walk,
-        // no re-parse. A cache a tear or a rewrite invalidated rebuilds
-        // through the structural walk on the next access.
+        {
+            let arena = self.arena.as_slice();
+            self.refresh_tip_cache_after_commit(built, arena);
+        }
+        // The delta landed: its staged records are durable in the segment —
+        // the next commit stages only what arrives from here.
+        self.staged.clear();
+        Ok(new_gen)
+    }
+
+    /// The delta's link joins the chain cache (§5 W43's residual fix): the
+    /// commit hands the cache the index it just built — no re-walk, no
+    /// re-parse. A cache a tear or a rewrite invalidated rebuilds through
+    /// the structural walk on the next access.
+    fn refresh_tip_cache_after_commit(&self, built: segment::Built, arena: &[u8]) {
         let slot0: [u8; SLOT_LEN] = arena[SLOT0_OFF..SLOT0_OFF + SLOT_LEN]
             .try_into()
             .expect("the slot is SLOT_LEN bytes");
@@ -527,10 +561,6 @@ impl Engine {
             // serves a stale chain.
             *self.tip_cache.borrow_mut() = None;
         }
-        // The delta landed: its staged records are durable in the segment —
-        // the next commit stages only what arrives from here.
-        self.staged.clear();
-        Ok(new_gen)
     }
 
     pub(crate) fn seal(&mut self) -> Result<(), Error> {
@@ -705,6 +735,7 @@ impl Engine {
     /// dropped — the next access walks the flattened arena.
     fn compact_inner(&mut self) -> Result<usize, Error> {
         self.tip_cache.borrow_mut().take();
+        self.last_delta.set(None);
         if self.generation == 0 || self.live.is_empty() {
             return Ok(0);
         }
@@ -739,6 +770,7 @@ impl Engine {
         // Collection acts on committed generations; a staged-only store keeps
         // its staged set (filtered) and its (empty) arena.
         self.tip_cache.borrow_mut().take();
+        self.last_delta.set(None);
         self.live.retain(|key, _| keep.contains(key));
         self.staged.retain(|key, _| keep.contains(key));
         if self.generation == 0 {
@@ -818,8 +850,16 @@ impl Engine {
             decoded_any = true;
             // The claim: a walked segment of the claimed length whose CRC32C
             // is the slot's — the claim covers every byte, so a rotted
-            // segment never matches and the slot rolls back.
-            let claimed = walked.iter().enumerate().find(|(_, link)| {
+            // segment never matches and the slot rolls back. The match
+            // resolves to the NEWEST walked segment with those bytes (the
+            // M1 newest-first fix): a concurrent writer whose snapshot
+            // predates a predecessor's commit re-appends byte-identical
+            // segments (the deterministic build re-serializes the same
+            // records), and the first-match resolution truncated the chain
+            // at the OLDER duplicate — every later commit went blind and
+            // the lookups served stale records. A commit appends, so the
+            // slot names the segment it just appended: the last match.
+            let claimed = walked.iter().enumerate().rev().find(|(_, link)| {
                 u64::try_from(link.seg_len).is_ok_and(|len| len == slot.seg_len)
                     && crc32c(&arena[link.offset..link.offset + link.seg_len]) == slot.seg_crc
             });
@@ -875,9 +915,18 @@ impl Engine {
                 let segment_bytes = &self.arena.as_slice()[link.offset..link.offset + link.seg_len];
                 for entry in &link.index {
                     let (tag, bytes) = segment::payload(segment_bytes, entry)?;
-                    self.live
-                        .entry(Key::from_bytes(entry.key))
-                        .or_insert((tag, bytes.to_vec()));
+                    let key = Key::from_bytes(entry.key);
+                    // The adopted tail is the file's committed newest (the
+                    // M1 newest-first fix): it OVERWRITES this writer's
+                    // stale live copy for a restated key — the old
+                    // `or_insert` kept the stale value and the next merge
+                    // or collection read it as the answer. The writer's own
+                    // staged intent is the one exception: its delta lands
+                    // after the adopted tail, so the staged value is the
+                    // newest and stays.
+                    if !self.staged.contains_key(&key) {
+                        self.live.insert(key, (tag, bytes.to_vec()));
+                    }
                 }
             }
         }
@@ -961,6 +1010,91 @@ mod delta_commit_tests {
             .expect("the record is present");
         assert_eq!(tag, Tag::Certificate.pack(false));
         assert_eq!(served, v2, "the newest copy wins the lookup");
+    }
+
+    /// The M1 newest-first planted control, at the claim resolution: a
+    /// concurrent writer whose snapshot predates a predecessor's commit
+    /// re-appends a byte-identical segment (the deterministic build
+    /// re-serializes the same records — the m5 selection flow's shape), so
+    /// the chain carries a duplicate and the newest slot claims the LATER
+    /// copy. The claim must resolve to the newest matching segment: the
+    /// first-match resolution truncated the chain at the OLDER duplicate
+    /// and every record committed between the original and the duplicate
+    /// went blind — the lookups served stale records (serving absence or
+    /// an older record when a newer exists is the violation). The record
+    /// between the two copies must serve; the tear lever keeps its teeth
+    /// because the CRC claim still verifies the claimed bytes.
+    #[test]
+    fn a_duplicate_segment_never_blinds_records_committed_after_the_original() {
+        use crate::format::{SLOT_LEN, SLOT1_OFF, Slot};
+        let mut engine = Engine::new(true);
+        let first = b"the identity record".to_vec();
+        let key_first = Key::of(&first);
+        engine
+            .insert(key_first, Tag::Blob.pack(false), &first)
+            .expect("the first record inserts");
+        engine.commit().expect("the first commit lands");
+        let (first_off, first_len, first_crc, first_id) = {
+            let arena = engine.arena.as_slice();
+            let slot = Slot::decode(&arena[SLOT1_OFF..SLOT1_OFF + SLOT_LEN], false)
+                .expect("the gen-1 slot decodes");
+            (
+                crate::format::ARENA_OFF,
+                slot.seg_len,
+                slot.seg_crc,
+                slot.seg_id,
+            )
+        };
+        let second = b"the selection record, committed between the copies".to_vec();
+        let key_second = Key::of(&second);
+        engine
+            .insert(key_second, Tag::Selection.pack(false), &second)
+            .expect("the second record inserts");
+        engine.commit().expect("the second commit lands");
+
+        // Plant the duplicate: the first segment's bytes append again and
+        // gen 3's slot claims the LATER copy (a concurrent writer's
+        // byte-identical re-commit that committed last; the two-slot flip
+        // overwrites the gen-1 claim the same way).
+        {
+            let duplicate_len = first_len;
+            let first_len = usize::try_from(first_len).expect("the segment length fits");
+            let duplicate = engine.arena.as_slice()[first_off..first_off + first_len].to_vec();
+            engine
+                .arena
+                .extend(&duplicate)
+                .expect("the duplicate appends");
+            let slot = Slot {
+                generation: 3,
+                seg_id: first_id,
+                seg_len: duplicate_len,
+                seg_crc: first_crc,
+            };
+            let encoded = slot.encode();
+            let arena = engine.arena.as_mut_slice();
+            arena[SLOT1_OFF..SLOT1_OFF + SLOT_LEN].copy_from_slice(&encoded);
+        }
+        let reopened = Engine::from_bytes(engine.arena.to_vec(), true).expect("the file reopens");
+        assert_eq!(
+            reopened.generation, 3,
+            "the newest slot's generation is committed"
+        );
+        let (tag, served) = reopened
+            .get(&key_second)
+            .expect("the store probes")
+            .expect("the record committed between the duplicate copies serves");
+        assert_eq!(tag, Tag::Selection.pack(false));
+        assert_eq!(
+            served, second,
+            "the newest-first lookup serves the record the duplicate's \
+             first-match truncation blinded"
+        );
+        assert_eq!(
+            reopened.len(),
+            2,
+            "the chain's distinct-key count carries both records (the \
+             duplicate counts once), never the truncated prefix's count"
+        );
     }
 
     #[test]
