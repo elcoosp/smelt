@@ -68,9 +68,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_deque::Steal;
 use smelt_cas::{
-    Class, FileStore, Grant, Group, Jobserver, Key, MappedStore, Phase, Profile, ReadList,
-    SpeculationRecord, Store, Tag, TargetKind, explain, metadata_key, speculation_head_decode,
-    speculation_head_key,
+    Class, FileStore, Grant, Group, Image, Jobserver, Key, MappedStore, Phase, Profile, ReadList,
+    SpeculationRecord, Store, Tag, TargetKind, covered_emit_key, crate_identity_key,
+    crate_ingot_index_key, explain, metadata_key, speculation_head_decode, speculation_head_key,
 };
 
 use crate::pool::{
@@ -519,12 +519,27 @@ struct SliceUnit {
     record: Option<UnitRecord>,
     /// The unit's report answer.
     outcome: Option<UnitOutcome>,
+    /// §5 W46's coverage telemetry, resolved at the attempt's outcome:
+    /// `Some(true)` when this attempt's full-coverage emit vouched (the
+    /// covered-emit record names the live identity derivation and the
+    /// ingot index stands), `Some(false)` when the crate refused or the
+    /// telemetry is absent or stale. The covered unit's stock-CG decision
+    /// resolves at the FE wave's end (`resolve_covered_pending`).
+    covered: Option<bool>,
     /// Trace windows, closed at the phase boundaries.
     fe_run: Option<SchedRun>,
     cg_run: Option<SchedRun>,
 }
 
 impl SliceUnit {
+    /// The covered unit's artifact of record: the linked-ingot binding
+    /// table the gate exports beside where the stock rlib would have
+    /// landed (§5 W46). W41's per-unit suffix rides, exactly like the
+    /// rlib's.
+    fn ingot_link_path(&self, out_dir: &Path) -> PathBuf {
+        out_dir.join(format!("lib{}{}.ingot-link", self.name, self.disambiguator))
+    }
+
     /// The artifact path the record keeps: the out dir's canonical name —
     /// `lib<name>.rlib` for a lib, the extension-free executable named
     /// after the crate name for a bin (rustc's `--crate-type=bin
@@ -618,6 +633,12 @@ pub(crate) fn drive_two_phase(
     )
     .unwrap_or(u32::MAX);
     let jobserver = Jobserver::new(fe_cap);
+    // §5 W46: the build cycle's shared dev image, mapped lazily at the
+    // first covered close (the link that makes the ingots the artifact of
+    // record). Fresh per cycle: the binding tables the gate exports derive
+    // from a clean layout, so a cold build and a warm cycle export
+    // byte-identical artifacts.
+    let mut image: Option<Image> = None;
     let mut state = RunState {
         slots: pool
             .classes()
@@ -659,6 +680,15 @@ pub(crate) fn drive_two_phase(
             break;
         }
         if state.is_idle() {
+            // §5 W46: the FE wave may end with covered units still parked
+            // (the FeCommitted arm refused their CG). Every attempt has
+            // landed — resolve each parked unit's decision now: the linked
+            // ingots close it, or the stock-bound downstream queues its
+            // measured re-invocation. `false` here means a real stall, and
+            // the refusal below names it.
+            if resolve_covered_pending(pass, records, &mut slice, &mut state, &mut image) {
+                continue;
+            }
             let stuck: Vec<String> = slice
                 .iter()
                 .filter(|unit| unit.stage != Stage::Done)
@@ -930,6 +960,7 @@ fn build_slice(pass: &BuildPass<'_>) -> Vec<SliceUnit> {
                 rlib_key: None,
                 record: None,
                 outcome: None,
+                covered: None,
                 fe_run: None,
                 cg_run: None,
             }
@@ -1077,6 +1108,12 @@ fn advance_unit(
             let rmeta = rmeta_of(&rlib);
             let _ = fs::remove_file(&rlib);
             let _ = fs::remove_file(&rmeta);
+            // §5 W46: a stale covered unit's old ingot-link artifact must
+            // never survive into the new generation — the attempt re-emits
+            // and the gate re-links, or the stock fallback takes the path
+            // back. An absent file is a no-op (a stock-only history).
+            let ingot_link = slice[position].ingot_link_path(pass.out_dir);
+            let _ = fs::remove_file(&ingot_link);
             slice[position].fe_queued = true;
             state.ready_fe.push_back(position);
             Ok(true)
@@ -1092,6 +1129,31 @@ fn advance_unit(
             // write a second artifact over the first at the same path —
             // the race the W39 debt rerun proved (see `fe_job`'s doc).
             if joint {
+                return Ok(false);
+            }
+            // §5 W46: a fully covered unit parks instead of queuing the
+            // stock re-invocation. Its CG decision resolves at the FE
+            // wave's end (`resolve_covered_pending`): covered units whose
+            // downstream carries no stock-bound consumer close as
+            // covered-done — the linked ingots are their artifact of
+            // record (the W16 gate) — and the rest queue the measured
+            // §2.4.5 re-invocation their consumers demand. The telemetry
+            // lands with the attempt's OUTCOME (the backend's evidence
+            // writes run at the codegen boundary, after the mid-flight
+            // metadata commit this stage may already ride), so a unit
+            // whose attempt is still in flight waits here rather than
+            // queueing a CG its coverage would have skipped.
+            if slice[position].covered.is_none()
+                && state.inflight.iter().any(|slot| {
+                    slot.as_ref().is_some_and(|in_flight| {
+                        in_flight.pending.position == position
+                            && in_flight.pending.phase == NodePhase::Fe
+                    })
+                })
+            {
+                return Ok(false);
+            }
+            if slice[position].covered == Some(true) {
                 return Ok(false);
             }
             slice[position].cg_queued = true;
@@ -1197,19 +1259,18 @@ fn restore_rlib_from_cas(
     out_dir: &Path,
 ) -> Result<(), DriverError> {
     let started = std::time::Instant::now();
-    let rlib = unit.rlib_path(out_dir);
-    let Some(prior_key) = prior
-        .outputs
-        .iter()
-        .find(|(path, _)| path.as_path() == rlib)
-        .map(|(_, key)| *key)
-    else {
+    // §5 W46: the vouched artifact is the record's own primary output —
+    // the stock rlib when one exists, the ingot-link binding table for a
+    // covered unit. An absent entry restores nothing (a covered unit's
+    // first cycle has no rlib by design).
+    let Some((artifact, prior_key)) = primary_artifact_of(prior, unit, out_dir) else {
         return Ok(());
     };
     let needs_restore =
-        rlib.is_file() && fs::read(&rlib).is_ok_and(|bytes| Key::of(&bytes) != prior_key);
+        artifact.is_file() && fs::read(&artifact).is_ok_and(|bytes| Key::of(&bytes) != prior_key);
     if needs_restore && let Some((_, bytes)) = records.get(&prior_key).map_err(DriverError::from)? {
-        fs::write(&rlib, &bytes).map_err(|error| io_error("the rlib restore failed", &error))?;
+        fs::write(&artifact, &bytes)
+            .map_err(|error| io_error("the rlib restore failed", &error))?;
         smelt_cas::stats::add_bytes(smelt_cas::stats::RLIB_RESTORE, bytes.len() as u64);
     }
     smelt_cas::stats::add_us(
@@ -1218,6 +1279,339 @@ fn restore_rlib_from_cas(
     );
     smelt_cas::stats::bump(smelt_cas::stats::RLIB_RESTORE);
     Ok(())
+}
+
+/// The covered unit's primary artifact of record, from its own record's
+/// outputs: the stock rlib entry when one exists, else the ingot-link
+/// entry the W46 gate exported. The reuse machinery vouches whichever one
+/// the unit's record carries — both are content-addressed at harvest.
+fn primary_artifact_of(
+    prior: &UnitRecord,
+    unit: &SliceUnit,
+    out_dir: &Path,
+) -> Option<(PathBuf, Key)> {
+    let rlib = unit.rlib_path(out_dir);
+    let from_outputs = |path: &Path| {
+        prior
+            .outputs
+            .iter()
+            .find(|(recorded, _)| recorded.as_path() == path)
+            .map(|(path, key)| (path.clone(), *key))
+    };
+    from_outputs(&rlib).or_else(|| from_outputs(&unit.ingot_link_path(out_dir)))
+}
+
+/// The §5 W46 coverage telemetry, vouched (INV-01): the unit's attempt is
+/// fully covered only when the plugin's evidence store carries, for THIS
+/// attempt,
+///
+/// 1. the covered-emit record (`Tag::CoveredEmit`) naming the identity
+///    derivation the emit was derived alongside,
+/// 2. the live identity record (`Tag::Identity`) whose content key
+///    matches it — the identity re-encodes deterministically, so its key
+///    moves when the source moved, and a stale index (an emit from an
+///    older derivation) fails this vouch,
+/// 3. the ingot index (`Tag::IngotIndex`) itself.
+///
+/// The store opens fresh per probe: the pool's sessions commit to the
+/// evidence store while the build runs (the same grown-file discipline
+/// the worker's fallback probe applies).
+fn covered_vouch(pass: &BuildPass<'_>, crate_name: &str) -> Result<bool, DriverError> {
+    let Ok(store) = FileStore::open(pass.evidence_path) else {
+        return Ok(false);
+    };
+    let Some((emit_tag, emit_bytes)) = store
+        .get(&covered_emit_key(crate_name))
+        .map_err(DriverError::from)?
+    else {
+        return Ok(false);
+    };
+    if !matches!(Tag::unpack(emit_tag), Some((Tag::CoveredEmit, _))) || emit_bytes.len() != 32 {
+        return Ok(false);
+    }
+    let Some((identity_tag, identity_bytes)) = store
+        .get(&crate_identity_key(crate_name))
+        .map_err(DriverError::from)?
+    else {
+        return Ok(false);
+    };
+    if !matches!(Tag::unpack(identity_tag), Some((Tag::Identity, _))) {
+        return Ok(false);
+    }
+    let identity_key = Key::of(&identity_bytes);
+    if identity_key.as_bytes().as_slice() != emit_bytes.as_slice() {
+        return Ok(false);
+    }
+    let Some((index_tag, _)) = store
+        .get(&crate_ingot_index_key(crate_name))
+        .map_err(DriverError::from)?
+    else {
+        return Ok(false);
+    };
+    Ok(matches!(Tag::unpack(index_tag), Some((Tag::IngotIndex, _))))
+}
+
+/// Close one covered unit as covered-done (§5 W46): link the attempt's
+/// emitted ingots through the REAL W16 seam
+/// ([`smelt_image::link_crate_ingots`] over a fresh dev image — the same
+/// edge the run session consumes), export the binding table as the
+/// unit's artifact of record beside the rlib's would-be path, and close
+/// the unit on that record. No stock CG node ever dispatches for it.
+fn harvest_covered_unit(
+    pass: &BuildPass<'_>,
+    records: &mut FileStore,
+    slice: &mut [SliceUnit],
+    position: usize,
+    base: &Instant,
+    image: &mut Image,
+) -> Result<(), DriverError> {
+    let started = std::time::Instant::now();
+    let (package, name, unit_key, kind, profile) = {
+        let unit = &slice[position];
+        (
+            unit.package.clone(),
+            unit.name.clone(),
+            unit.unit_key,
+            unit.kind,
+            unit.profile,
+        )
+    };
+    // The REAL image link over the plugin's evidence store: the index the
+    // gate vouched names the emitted set; every ingot is fetched, vouched
+    // against its key, and linked callees-first into the CYCLE'S SHARED
+    // dev image — one reservation per build cycle, crates closing in
+    // schedule order (deps first), so a cross-crate call's relocation
+    // patches against the dependency's already-published GOT entry (the
+    // run session's crate-order discipline, now the build path's).
+    let evidence = FileStore::open(pass.evidence_path).map_err(DriverError::from)?;
+    let link = smelt_image::link_crate_ingots(&evidence, image, &name).map_err(|error| {
+        DriverError::Io(format!(
+            "the covered unit {package}::{name}'s ingot link failed: {error}"
+        ))
+    })?;
+    smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
+    let bytes = smelt_image::encode_crate_link(&link);
+    let artifact = slice[position].ingot_link_path(pass.out_dir);
+    fs::write(&artifact, &bytes)
+        .map_err(|error| io_error("the ingot-link artifact failed to write", &error))?;
+    let output_key = Key::of(&bytes);
+    records
+        .insert(output_key, Tag::IngotLink.pack(false), &bytes)
+        .map_err(DriverError::from)?;
+    // The read-list is the coordinator's own assembly — the sources, the
+    // deps' metadata keys, the flags and link groups. The unit's own
+    // committed `.rmeta` pair rides the record's OUTPUTS (the attempt's
+    // canonical metadata at the §2.3.4 address), never its read-list: the
+    // read-list explains the unit's inputs, and the warm gate's fresh
+    // assembly must reproduce it exactly for the no-op to answer.
+    let current = assemble_current(pass, slice, position);
+    let metadata = slice[position]
+        .metadata
+        .clone()
+        .expect("the covered unit's attempt committed its metadata");
+    let now_us = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let unit = &mut slice[position];
+    if let Some(run) = &mut unit.fe_run {
+        run.commit_us = run.commit_us.max(now_us);
+    }
+    let rmeta = (unit.rmeta_path(pass.out_dir), metadata.1);
+    unit.record = Some(UnitRecord {
+        package,
+        name,
+        unit_key,
+        read_list: current,
+        outputs: vec![(artifact.clone(), output_key), rmeta],
+    });
+    unit.outcome = Some(UnitOutcome {
+        package: unit.package.clone(),
+        name: unit.name.clone(),
+        profile,
+        kind,
+        rlib: artifact,
+        output_key,
+        rebuilt: true,
+    });
+    // rlib_key stays None: it names a real stock rlib a stock CG session
+    // binds from disk, and the covered unit's artifact of record is the
+    // ingot link — a stock consumer's cg_open must NOT open on it (the
+    // demand propagation flips this unit to the stock path instead).
+    unit.stage = Stage::Done;
+    smelt_cas::stats::add_us(
+        smelt_cas::stats::INGOT_LINK,
+        smelt_cas::stats::elapsed_us(started.elapsed()),
+    );
+    Ok(())
+}
+
+/// The stock demand, propagated over the reverse schedule order (the
+/// schedule is topo: deps sit at lower positions, so iterating from the
+/// end resolves every dependent's demand before its dependency reads it).
+/// A unit DEMANDS stock CG of its dependencies when it will run — or is
+/// still going to run — its own: a bin, an uncovered attempt not yet
+/// harvested, or a unit whose own demand is live.
+fn propagate_stock_demand(slice: &[SliceUnit], children: &[Vec<usize>]) -> Vec<bool> {
+    let mut demand = vec![false; slice.len()];
+    for position in (0..slice.len()).rev() {
+        let runs_stock =
+            slice[position].kind == TargetKind::Bin || slice[position].covered == Some(false);
+        let pending_stock_run = runs_stock && slice[position].stage != Stage::Done;
+        demand[position] =
+            pending_stock_run || children[position].iter().any(|&child| demand[child]);
+    }
+    demand
+}
+
+/// Resolve every covered unit's stock-CG decision at the FE wave's end
+/// (§5 W46): when no front-end is in flight, every attempt has landed, so
+/// each unit's downstream stock demand is finally known. A covered unit
+/// closes as covered-done (the linked ingots are its artifact of record)
+/// only when NO transitive consumer needs a stock artifact — any bin or
+/// uncovered lib downstream keeps the unit's measured stock
+/// re-invocation (its rlib is a live demand). The demand propagates over
+/// the graph's reverse schedule order (deps first), so a chain of covered
+/// units feeding one stock-bound consumer all re-invoke together. A
+/// covered unit a PRIOR generation closed (the reuse resolution carried
+/// its ingot-link record into this one) flips back to the stock path the
+/// same way: its stale ingot-link artifact is removed, the stage resets,
+/// and the CG re-invocation replaces the artifact of record. Returns
+/// whether anything resolved: `false` means the stall is real.
+fn resolve_covered_pending(
+    pass: &BuildPass<'_>,
+    records: &mut FileStore,
+    slice: &mut [SliceUnit],
+    state: &mut RunState,
+    image: &mut Option<Image>,
+) -> bool {
+    // The covered units this cycle owes a decision: the parked attempts
+    // (FeCommitted, covered) and the prior generations' covered closes the
+    // reuse resolution carried in (Done, their record's primary artifact
+    // is the ingot link — a stock rlib never landed for them here).
+    let parked: Vec<usize> = (0..slice.len())
+        .filter(|&position| {
+            slice[position].stage == Stage::FeCommitted && slice[position].covered == Some(true)
+        })
+        .collect();
+    let inherited: Vec<usize> = (0..slice.len())
+        .filter(|&position| {
+            slice[position].stage == Stage::Done
+                && slice[position].outcome.as_ref().is_some_and(|outcome| {
+                    outcome.rlib == slice[position].ingot_link_path(pass.out_dir)
+                })
+        })
+        .collect();
+    if parked.is_empty() && inherited.is_empty() {
+        return false;
+    }
+    // The dependents per slice position: the graph's dep edges reversed.
+    let position_of: BTreeMap<usize, usize> = pass
+        .slice_units
+        .iter()
+        .enumerate()
+        .map(|(pos, &index)| (index, pos))
+        .collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); slice.len()];
+    for (position, unit) in slice.iter().enumerate() {
+        for &dep in &pass.graph.units()[unit.graph_index].deps {
+            if let Some(&dep_position) = position_of.get(&dep) {
+                children[dep_position].push(position);
+            }
+        }
+    }
+    let demand = propagate_stock_demand(slice, &children);
+    // The stock flip: the stale ingot-link artifact (an inherited close's)
+    // is removed and the CG re-invocation becomes this generation's
+    // record. Guarded: a flipped unit never queues twice. Returns whether
+    // the flip happened.
+    let mut resolved = false;
+    let flip_to_stock = |slice: &mut [SliceUnit], state: &mut RunState, position: usize| -> bool {
+        if slice[position].cg_queued {
+            return false;
+        }
+        if slice[position].stage == Stage::Done {
+            let ingot_link = slice[position].ingot_link_path(pass.out_dir);
+            let _ = fs::remove_file(&ingot_link);
+            slice[position].stage = Stage::FeCommitted;
+        }
+        slice[position].covered = Some(false);
+        slice[position].cg_queued = true;
+        state.ready_cg.push_back(position);
+        true
+    };
+    // The cycle's shared dev image, mapped once at the first covered
+    // close (held by the drive loop across this resolution's closes, so
+    // a cross-crate call's relocation patches against the dependency's
+    // already-published GOT entry). Where the image runtime cannot map
+    // (a non-Linux lane — §2.5.2 defers the dual map to W18), the
+    // degradation is the honest one the plan names for platform refusals
+    // (R3's shape): every covered unit takes the stock path instead —
+    // never a faked link, never a silent claim.
+    let need_image = parked
+        .iter()
+        .chain(inherited.iter())
+        .any(|&position| !demand[position] && slice[position].stage != Stage::Done);
+    if need_image
+        && image.is_none()
+        && let Ok(mapped) = smelt_image::dev_image_for(smelt_image::host_isa())
+    {
+        *image = Some(mapped);
+    }
+    if need_image && image.is_none() {
+        for &position in parked.iter().chain(inherited.iter()) {
+            resolved |= flip_to_stock(slice, state, position);
+        }
+        smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
+        return resolved;
+    }
+    // Decide every covered unit in schedule order (a dependent's
+    // read-list folds its deps' artifact keys, so a covered leaf closes
+    // before its covered parent). A failed close — the R5 boundary the
+    // v1 subset's long tail names: a body whose calls reach a symbol the
+    // emitted set does not bind (an extern-C native, an item the image
+    // link cannot carry) — degrades the unit to the measured stock path
+    // and re-opens the propagation: its dependencies' rlibs become live
+    // demands too, so the loop re-computes until stable. Correctness
+    // first, never a half-linked artifact of record.
+    loop {
+        let demand = propagate_stock_demand(slice, &children);
+        let mut flipped = false;
+        for position in parked.iter().copied().chain(inherited.iter().copied()) {
+            let unit = &slice[position];
+            let needs_decision = unit.covered == Some(true) && !unit.cg_queued;
+            if !needs_decision {
+                continue;
+            }
+            if demand[position] {
+                resolved |= flip_to_stock(slice, state, position);
+                continue;
+            }
+            if unit.stage == Stage::Done {
+                // The inherited close stands: the exported artifact
+                // verifies by content, no re-link needed.
+                continue;
+            }
+            let Some(mapped) = image.as_mut() else {
+                continue;
+            };
+            if let Err(error) =
+                harvest_covered_unit(pass, records, slice, position, &state.base, mapped)
+            {
+                // The link refused: the unit's CG reaches outside the
+                // emitted set. The stock path takes the unit back; the
+                // next iteration re-propagates the demand to its
+                // dependencies.
+                smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
+                let _ = error;
+                resolved |= flip_to_stock(slice, state, position);
+                flipped = true;
+                break;
+            }
+            resolved = true;
+        }
+        if !flipped {
+            break;
+        }
+    }
+    resolved
 }
 
 /// The reuse decision (§1.4 build step 1): the prior read-list still
@@ -1229,11 +1623,10 @@ fn reuse_is_clean(
     unit: &SliceUnit,
     current: &ReadList,
 ) -> bool {
-    let rlib = unit.rlib_path(pass.out_dir);
+    let vouched = primary_artifact_of(prior, unit, pass.out_dir);
     explain(&prior.read_list, current).is_clean()
-        && prior.outputs.iter().any(|(path, key)| {
-            *path == rlib && fs::read(path).is_ok_and(|bytes| Key::of(&bytes) == *key)
-        })
+        && vouched
+            .is_some_and(|(path, key)| fs::read(&path).is_ok_and(|bytes| Key::of(&bytes) == key))
 }
 
 /// Resolve a reusable unit from its prior record: both phases answer
@@ -1250,10 +1643,17 @@ fn resolve_reuse(
 ) {
     let now_us = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
     let graph_unit = &pass.graph.units()[slice[position].graph_index];
-    let rlib = slice[position].rlib_path(pass.out_dir);
-    let harvested: HarvestedUnit = reused_outcome(prior, &rlib, graph_unit, current)
+    let rmeta = rmeta_of(&slice[position].rlib_path(pass.out_dir));
+    // §5 W46: the vouched artifact is the record's primary output — the
+    // stock rlib when the record carries one, the ingot-link binding
+    // table for a covered unit. The metadata pair stays the attempt's
+    // committed `.rmeta` (the rlib spelling), whatever the artifact is.
+    let (artifact, _) = primary_artifact_of(prior, &slice[position], pass.out_dir)
+        .expect("the reuse gate vouched an artifact before resolving");
+    let harvested: HarvestedUnit = reused_outcome(prior, &artifact, &rmeta, graph_unit, current)
         .expect("the reusable unit keeps its outputs");
     let (outcome, record, metadata) = harvested;
+    let rlib = slice[position].rlib_path(pass.out_dir);
     let unit = &mut slice[position];
     unit.reused_set(&record, &outcome, metadata, &rlib);
     unit.fe_run = Some(SchedRun {
@@ -1286,7 +1686,9 @@ fn resolve_reuse(
 
 impl SliceUnit {
     /// Adopt a reuse resolution: the prior outputs, the fresh read-list,
-    /// and the prior metadata pair (what the arena still carries).
+    /// and the prior metadata pair (what the arena still carries). The
+    /// vouched key is the record's primary artifact — the stock rlib, or
+    /// the ingot-link binding table for a covered unit (§5 W46).
     fn reused_set(
         &mut self,
         record: &UnitRecord,
@@ -1295,14 +1697,15 @@ impl SliceUnit {
         rlib: &Path,
     ) {
         self.metadata = metadata;
-        self.rlib_key = Some(
-            record
-                .outputs
-                .iter()
-                .find(|(path, _)| path.as_path() == rlib)
-                .map(|(_, key)| *key)
-                .expect("the reusable record keeps its rlib"),
-        );
+        // §5 W46: rlib_key names a real stock rlib a stock CG session
+        // binds from disk. A reused covered unit's artifact of record is
+        // the ingot link — its key rides the record and the outcome,
+        // rlib_key stays None so a stock consumer's gate waits for the
+        // demand propagation instead of compiling against a missing rlib,
+        // and the unit carries the covered flag the wave-end resolution
+        // reads when a later generation turns a consumer stock-bound.
+        self.rlib_key = (outcome.rlib == rlib).then_some(outcome.output_key);
+        self.covered = Some(outcome.rlib != rlib);
         self.record = Some(record.clone());
         self.outcome = Some(outcome.clone());
         self.stage = Stage::Done;
@@ -2125,6 +2528,14 @@ fn process_outcome(
             if !in_flight.fe_committed {
                 commit_fe_at_outcome(arena, pass, slice, position, state)?;
             }
+            // §5 W46: the attempt's coverage telemetry vouches now — the
+            // covered-emit record, the identity derivation, and the index
+            // are all committed by the time the outcome lands. The covered
+            // unit parks (the FeCommitted arm refuses to queue its CG);
+            // the wave-end resolution closes it on the linked ingots or
+            // queues the stock fallback its consumers demand.
+            let crate_name = slice[position].name.clone();
+            slice[position].covered = Some(covered_vouch(pass, &crate_name)?);
             // The FE boundary is closed (mid-flight or here); the CG gate
             // opens on the next advance pass.
             Ok(())
