@@ -86,12 +86,15 @@ fn the_tip_is_parsed_once_per_commit_not_once_per_lookup() {
     let parses = rows
         .iter()
         .find(|row| row.phase == "segment_parse")
-        .map(|row| row.count)
-        .unwrap_or(0);
-    assert_eq!(
-        parses, 1,
+        .map_or(0, |row| row.count);
+    // The committed tip parses AT MOST once for 200 lookups, never per
+    // lookup (the BEFORE row's dominant cost) — zero when the commit
+    // itself handed the chain cache the index it built (§5 W43's residual
+    // fix: the delta commit carries its own link into the cache).
+    assert!(
+        parses <= 1,
         "the committed tip parses once for 200 lookups, not per lookup \
-         (the BEFORE row's dominant cost)"
+         (the BEFORE row's dominant cost): {parses}"
     );
 }
 
@@ -115,7 +118,7 @@ fn a_torn_slot_is_never_served_past_the_cached_tip() {
     // mmap_arena tests pin the rollback shape this lever exists for.
     let served = engine.get(&keys[0]);
     assert!(
-        served.as_ref().map_or(true, |record| record.is_none()),
+        served.as_ref().map_or(true, Option::is_none),
         "the torn slot's segment is never served from the cache: {served:?}"
     );
 }
@@ -138,7 +141,7 @@ fn a_torn_record_never_serves_bytes_even_with_the_cached_tip() {
     assert!(
         matches!(
             served,
-            Err(smelt_cas::Error::Integrity) | Err(smelt_cas::Error::WrongBytes)
+            Err(smelt_cas::Error::Integrity | smelt_cas::Error::WrongBytes)
         ),
         "the corrupted payload is refused by the record CRC: {served:?}"
     );
@@ -165,13 +168,11 @@ fn a_flush_without_staged_records_never_rereads_or_rewrites() {
     let tip_bytes = rows
         .iter()
         .find(|row| row.phase == "store_tip_read")
-        .map(|row| row.bytes)
-        .unwrap_or(0);
+        .map_or(0, |row| row.bytes);
     let persists = rows
         .iter()
         .find(|row| row.phase == "store_persist")
-        .map(|row| row.count)
-        .unwrap_or(0);
+        .map_or(0, |row| row.count);
     assert_eq!(tip_bytes, 0, "the no-op flush never re-reads the file");
     assert_eq!(persists, 0, "the no-op flush never rewrites the file");
 
@@ -187,8 +188,7 @@ fn a_flush_without_staged_records_never_rereads_or_rewrites() {
     let persists = rows
         .iter()
         .find(|row| row.phase == "store_persist")
-        .map(|row| row.count)
-        .unwrap_or(0);
+        .map_or(0, |row| row.count);
     assert_eq!(persists, 1, "the committed record persists once");
 
     // And a fresh reader sees the record — the durability contract holds.
@@ -233,13 +233,11 @@ fn a_commit_without_new_records_bumps_no_segment() {
     let commits = rows
         .iter()
         .find(|row| row.phase == "store_commit")
-        .map(|row| row.count)
-        .unwrap_or(0);
+        .map_or(0, |row| row.count);
     let builds = rows
         .iter()
         .find(|row| row.phase == "segment_build")
-        .map(|row| row.count)
-        .unwrap_or(0);
+        .map_or(0, |row| row.count);
     assert_eq!(commits, 0, "the no-change commit builds no segment");
     assert_eq!(builds, 0, "the no-change commit serializes nothing");
     assert_eq!(bumped, generation, "the generation does not move");
@@ -280,8 +278,7 @@ fn the_mapped_store_commits_nothing_when_nothing_changed() {
     let builds = rows
         .iter()
         .find(|row| row.phase == "segment_build")
-        .map(|row| row.count)
-        .unwrap_or(0);
+        .map_or(0, |row| row.count);
     assert_eq!(builds, 0, "the mapped no-change commit builds no segment");
     let after_len = std::fs::metadata(&path).expect("the file stats").len();
     assert_eq!(
@@ -304,8 +301,7 @@ fn the_memory_store_shares_the_commit_rules() {
     let builds = rows
         .iter()
         .find(|row| row.phase == "segment_build")
-        .map(|row| row.count)
-        .unwrap_or(0);
+        .map_or(0, |row| row.count);
     assert_eq!(builds, 0, "an empty commit builds no segment");
     assert_eq!(bumped, generation, "an empty commit does not bump");
 }
