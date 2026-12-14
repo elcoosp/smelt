@@ -372,6 +372,24 @@ pub fn selection_key(crate_name: &str) -> Key {
     Key::domain(SELECTION_LABEL, &[crate_name.as_bytes()])
 }
 
+/// The domain label under which a crate's HARNESS selection record lives
+/// (§2.4.2/W26, the M1 warm-verdict fix). A `--test` session's derivation
+/// carries the `cfg(test)` items' bindings beside the lib bodies', so a
+/// harness record riding the lib record's key made the next run's
+/// changed-set read — the lib sessions' records are the current side —
+/// diff the harness items as code that moved, and every warm run reran
+/// the whole suite. The harness record keeps its own domain; the lib
+/// record stays the changed set's stable current side.
+pub const HARNESS_SELECTION_LABEL: &str = "smelt selection harness 1";
+
+/// The CAS key of a crate's harness selection record (the `--test`
+/// session's derivation, whose bindings fold the `cfg(test)` items). See
+/// [`HARNESS_SELECTION_LABEL`].
+#[must_use]
+pub fn harness_selection_key(crate_name: &str) -> Key {
+    Key::domain(HARNESS_SELECTION_LABEL, &[crate_name.as_bytes()])
+}
+
 /// The report key of one test item (§1.4 "code→tests reverse index"): the
 /// crate and the item's def-path spelling, domain-separated. The postings
 /// answer with these keys; the code identities stay name-free (INV-04).
