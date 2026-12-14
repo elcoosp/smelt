@@ -236,6 +236,8 @@ pub fn run_ref_kit(opts: &RefKitOpts) -> Result<RefKitReport, BoundsError> {
     legs.push(warm_edit_leg(
         "warm-edit stock",
         &WarmEditOpts {
+            flags: Vec::new(),
+            resident: false,
             root: stock_corpus.root.clone(),
             leaf: stock_corpus.leaf.clone(),
             driver: Some(stock.clone()),
@@ -254,6 +256,8 @@ pub fn run_ref_kit(opts: &RefKitOpts) -> Result<RefKitReport, BoundsError> {
     legs.push(warm_edit_leg(
         "warm-edit plugin",
         &WarmEditOpts {
+            flags: Vec::new(),
+            resident: false,
             root: plugin_corpus.root.clone(),
             leaf: plugin_corpus.leaf.clone(),
             driver: Some(driver.clone()),
