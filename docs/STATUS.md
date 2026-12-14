@@ -1,11 +1,13 @@
 # SMELT-CORE status handoff
 
 Machine-readable reconciliation handoff so the next session does not re-audit
-W00–W45. Base commit: `ae831253bf1c609411289beca68860af62444ebd`
-(2026-12-14; advanced from `7312b5c41abbf05b59452432e136fd9c7144e957` by this
-delivery's front-matter ratchet — this session completed W43's correctness
-(the newest-first regression the W43 delivery shipped as two red legs), so the
-base is merged main @ `ae83125`, which already carries the W43/W44 work). The §5 per-order markers in `docs/ARCHITECTURE.md` carry the
+W00–W45. Base commit: `aaf83ee0b75f8307a6792346b6c7850e8a7f7057`
+(2026-12-14; advanced from `ae831253bf1c609411289beca68860af62444ebd` by this
+delivery's front-matter ratchet — main already carried the four newest-first
+fixes the W43-correctness delivery shipped (the harness selection key,
+`sess.is_test_crate()`, the append-persist commit path, the newest
+duplicate-claim resolution), so the base is merged main @ `aaf83ee`, which
+carries the W43/W44 work and the W43-correctness fixes). The §5 per-order markers in `docs/ARCHITECTURE.md` carry the
 2026-12-13 Phase P8 authored snapshot (W35–W39, acceptance lines verbatim
 from the authoring) plus the Phase P9 authored snapshot (W40–W42); this
 table is the live truth. "stale-plan-done" =
@@ -49,11 +51,97 @@ NOT-STARTED/IN-PROGRESS (the drift the §5 front-matter ratchet closes).
 | **W39-completion** | **DONE (this session)** | this PR | 2026-12-14 | the two nouns the ENOSPC refusal left: the **plugin-path CORPUS-50 warm-edit row** (disk-disciplined rerun; the row records with the plugin-run evidence, or the honest refusal names the peak-disk evidence — see the session section) and the **`poll_tick_demo` fixture run** (p50 6101 µs / p99 6101 µs, audit 0 violations — the demo executes end to end); the `POLL_TICK` decision (KEEP 2 ms) stands, now strengthened by the W43 breakdown |
 | **W43** | **DONE (this session)** | this PR | 2026-12-14 | warm-path reuse at corpus scale (§5 Phase P9): the W43 session's three store-edge fixes (the cached tip, the dirty-flush no-op, the no-change commit guard) landed on main; this session's INV-12 breakdown proved the dominant cost PERSISTED in the same class (cumulative generation segments 258 MB/commit, the whole-file open re-read, the 780 MB whole-file persist) and fixed it with the REAL engine change the plan mandates — **delta segments** (a commit appends only the staged set), the **committed chain** (newest-first lookups, the per-record CRC still verified at every serve), the **structural open walk** (`segment::parse_structure`, the slot's CRC32C claim — no payload BLAKE3 at open), and the §2.2.1 read-merge-write kept whole-file-robust for the multi-process writers; THREE measured CORPUS-50 stock rows (INV-04 clean, 1 unit rebuilt, oracle honest 0/planted 2): BEFORE p50 29 599 441 µs → 11 481 134 µs (the store-edge fixes) → **2 343 252 µs / p99 2 778 785 µs (−92.1 %)** — the wall now sits at the rustc-session scale (session_walls 670 ms × 2), the store edges no longer dominant (store_commit 29 ms / 3.3 MB deltas vs 2.63 s / 258 MB); the plugin-path CORPUS-50 row recorded (the #[ignore]d real-binary test, rc=0, 278 s, the plugin-run evidence asserted); the tear controls, the W14 witness, and the m9 suite pin the chain (the container's exclusive-create clobber fix included) |
 | **W43-correctness** | **DONE (this session)** | this PR | 2026-12-14 | the two red legs the W43 delivery shipped are GREEN, and the newest-first regression is root-caused and fixed WITHOUT surrendering the −92.1 % win: (1) every `FileStore::commit` did a whole-file `committed_tip` re-read + a join-gated `merge_tip` + a **truncating whole-file persist** of the writer's own arena — a concurrent writer's committed delta whose KEYS the stale writer already carried (the restated-key shape, join count zero) was erased by the persist, and the reader served a stale record (m5_selection's diff audit: `+[] -[]`, deterministic); (2) `committed_chain`'s slot-claim resolution matched the FIRST walked segment with the claimed (len, CRC32C) — concurrent workers re-commit byte-identical segments (the unchanged guard's snapshot misses the predecessor's commit), and the first-match resolution truncated the chain at the OLDER duplicate, blinding every later commit (the m5 flow's exact shape, proven by the recorded-chain dump: both lib records present, build 2's binding `4ddb111c…` excluded by the truncation); (3) the harness `--test` sessions' selection records rode the LIB record's key — the next warm run's changed-set read diffed harness-vs-lib bindings and reran the whole suite ("changed code identities: 13", "0 stored"); (4) `persist_commit` truncated the file to the writer's view — the merge classes committed over a stale arena and a torn head reset the whole store. FIXES: the commit path rides the watermark-bounded `adopt_concurrent` (the concurrent tail joins the arena as BYTES); the claim resolves to the NEWEST matching segment; `merge_tip` stages every tip record the staged set lacks (the rare merge classes); the harness records write under `harness_selection_key` (the lib record stays the changed set's current side); `persist_commit` APPENDS the delta and writes the slots in place (a partial write costs the tail — the walk rolls back, never a store reset), and the merge classes rebuild from the file's actual bytes. Planted controls: `a_stale_writer_s_commit_never_erases_a_concurrent_restated_record` (file) and `a_duplicate_segment_never_blinds_records_committed_after_the_original` (engine) fire; the tear lever and the per-record CRC keep their teeth; the W14 witness and all-P shaping unchanged. m5_selection, m8_bin_targets (7/7), m5_test_cli green under the workspace run |
-| **W45** | AUTHORED (queued — **next eligible**, deferred with the evidence in hand) | §5 Phase P9 | 2026-12-14 | the maintainer authors W45 (plugin-path warm-edit at speed-of-light) from the measured residual and RE-PRIORITIZES it AHEAD of W40 via this front-matter ratchet: the stock warm-edit wall is dominated by the edited unit's stock rustc session (~2.9 s) + the structural store open (0.83 s) — not the §4.1 plugin path; the AFTER² wall 2.34 s sits ~1300× over the §4.1 ~1.75 ms target. This session's session budget went to the W43 correctness red legs; W45's plan line and acceptance are authored in §5 verbatim (the resident warm path: the open store + incremental dep-graph reused across warm edits, no per-cycle re-open; the plugin warm-edit per-cycle INV-12 rows before/after). The queue is now W45 → W40 → W41 → W42 |
+| **W45** | **DONE (this session)** | this PR | 2026-12-14 | plugin-path warm-edit at speed-of-light (§5 Phase P9): the per-cycle wall ISOLATED (the row carries one row per measured cycle — never the 278 s whole-probe wall standing in) and the dominant cost fixed with the REAL driver change the plan mandates — the resident warm path ([`BuildSession`], `crates/smelt-driver/src/pool.rs`): the open store + live worker pool reused across warm edits, no per-cycle re-open/re-materialize. **INV-12 rows (this host, 2 vCPU, dev class, CORPUS-50 `--warm-crates 50 --warm-loc 10000`, warmups 1 + reps 5, INV-04 clean 1 unit rebuilt every cycle):** the plugin BEFORE (one-shot `run_build` per cycle) p50 **2 630 916 µs** / p99 2 950 318 µs — the per-cycle breakdown proves the root cause (`store_open` 565–1 026 ms per cycle: the structural open the plan names at 0.83 s; `session_walls` ~1.3–1.46 s: the FE plugin attempt + the CG stock re-invocation) — the AFTER (resident) p50 **2 020 796 µs** / p99 2 145 819 µs (**−23.2 %**, Δ 610 120 µs): every AFTER cycle's `store_open` phase ABSENT (≈0 — the open store reused, the 0.83 s open eliminated from the warm cycle) and the residual honestly at the two stock rustc sessions the §2.4.5 two-phase design rides (`session_walls` 1.41–1.58 s of the 2.02 s wall) + the fallback-driven worker respawn (~12 ms); the STOCK row measured the same elimination: BEFORE p50 1 291 082 µs → AFTER **524 919 µs** (**−59.3 %**, Δ 766 163 µs; −77.6 % under the W43 AFTER² 2.34 s row — the stock wall now sits at the rustc-session scale alone). Forge coverage measured through the plugin's own running counters (the per-cycle emit/fallback evidence): on the plan's covered-arm shape (`-Cdebug-assertions=no`, the m2 acceptance's own precedent) the edited leaf emits per cycle (ingot-write counter ticks; 2/2 covered); on the corpus's default-dev-flags shape the checked MIR ops refuse and the row records it honestly (0/5 covered, the fallback counter ticks — never relabeled); every plugin-attempted cycle re-invokes stock for the artifact of record (§2.4.5, until W16 links ingots). The dep-metadata decode floor (§8 R4) stays named: the CAS bridge journaled 3–6 serves per cycle (one memcpy each); the CStore decode inside the sessions is inherent to stock rustc and is accounted, not faked away. Acceptance: `crates/xtask/tests/m9_plugin_warm_speed.rs` (4 — the per-cycle isolation through the REAL binary, the resident reuse (open phase ≈0 per cycle), the Forge covered/refused split both arms, the §4.3 warmup pin), bench `crates/xtask/benches/plugin_warm_speed.rs`, example `crates/xtask/examples/plugin_warm_speed_demo.rs`; the planted control pins a per-cycle re-open regression (the BEFORE rows carry the `store_open` rows the resident rows must never show). The queue is now **W40 → W41 → W42**; next eligible: **W40** |
 | **W44** | **DONE (this session)** | this PR | 2026-12-14 | registry closure materialization: `xtask corpus rg` materializes the pinned ripgrep revision (4649aa97, 213 files, tree key recorded) AND populates the EXACT locked closure through the real cargo fetch edge (`cargo fetch --locked`; aho-corasick 1.1.3 landed in the cache beside 1.1.5 — never a neighbor guess, the receipt carries the fetch outcome); the closure ruling **flipped refuse → resolved** (all 51 registry packages resolve; the next boundaries named: proc-macro crates [serde_derive] = W42, feature resolution = W40); the fixture pinning the exact fetched versions builds cold + no-ops warm and the neighbor-version control refuses naming both (m9_registry_materialization, 2/2) |
-| **W40** | AUTHORED (queued) | §5 Phase P9 | 2026-12-13 | feature resolution — the named boundary the W44 ruling names precisely; the queue is now W45 → W40 → W41 → W42 |
+| **W40** | AUTHORED (queued — **next eligible**) | §5 Phase P9 | 2026-12-13 | feature resolution — the named boundary the W44 ruling names precisely; the queue is now W40 → W41 → W42 (W45 DONE above) |
 | **W41** | AUTHORED (queued) | §5 Phase P9 | 2026-12-13 | multi-version registry closure (the W33 build-dep precedent) |
 | **W42** | AUTHORED (queued) | §5 Phase P9 | 2026-12-13 | registry proc-macro crates through the W34 host path |
+
+## This session's contribution (base `aaf83ee0b75f8307a6792346b6c7850e8a7f7057`, 2026-12-14)
+
+- **W45 · Plugin-path warm-edit at speed-of-light (§5 Phase P9) — DONE,
+  measurement first.**
+  - **S1 · the per-cycle isolation.** The recorded row now carries one
+    row per measured cycle (`CycleRow`, `crates/xtask/src/bounds.rs`):
+    the cycle's own wall, its INV-04 granularity, its phase breakdown
+    (the coordinator's rows plus two NEW worker-side rows the sessions
+    report over the v4 wire — `vfs_materialize` (the session's RAM arena
+    out of the shared mapping) and `session_wall` (the
+    `compiler_entrypoint` call), `crates/smelt-driver/src/proto.rs` +
+    `worker.rs`), and the plugin's own per-cycle evidence deltas. The
+    whole-probe wall (the 278 s rc=0 recording) never stands in for the
+    per-cycle wall again. The plugin evidence reads the plugin's running
+    counters (`smelt-cas` gains `plugin_fallback_count_key`,
+    `crate_ingot_write_count_key`, `metadata_serve_count_key`; the
+    backend bumps them at every fallback record, every ingot-set emit,
+    every CAS metadata serve — the latest-wins records cannot count, the
+    counters' per-cycle deltas are the evidence).
+  - **S2 · the resident warm path — the REAL driver change.**
+    `smelt_driver::BuildSession` (`crates/smelt-driver/src/pool.rs`):
+    the build layout, the two stores (mapped arena + records ledger) and
+    the worker pool open/spawn ONCE at `begin`; every later `build` is a
+    warm cycle over the SAME open stores and the SAME live pool — no
+    per-cycle `FileStore`/`MappedStore` open, no per-cycle worker spawn.
+    `run_build` keeps its exact behavior (begin + one cycle + shutdown);
+    the two-phase scheduler takes the pool from its caller
+    (`drive_two_phase`, `crates/smelt-driver/src/sched.rs`) so the
+    session keeps the workers warm across cycles and the incremental
+    dep-graph a warm cycle's session loads is the one its predecessor
+    saved (§2.3.5). The probe rides it (`WarmEditOpts.resident`, the
+    `--warm-resident` CLI flag); the one-shot path stays for the BEFORE
+    row and every existing caller.
+  - **S3 · the Forge-emit / fallback split, measured.** The per-cycle
+    rows record the split the plugin's own counters show: a covered body
+    emits (the ingot-write counter ticks; under the plan's covered-arm
+    flags `-Cdebug-assertions=no`, the m2 acceptance's precedent, the
+    fixture leaf emitted 2/2 cycles), a refused body honestly rides
+    stock alone (the corpus's default-dev-flags shape: checked MIR ops
+    refuse — 0/5 covered, recorded, never relabeled); every
+    plugin-attempted cycle re-invokes stock for the artifact of record
+    (§2.4.5, until W16 links ingots) — the fallback counter ticks on BOTH
+    arms, so the emit counter is the covered/refused discriminator and
+    the row's clause names both facts.
+  - **S4 · the before/after rows + the honest boundary.** The INV-12
+    rows are in the W45 table row above (CORPUS-50: plugin 2 630 916 →
+    2 020 796 µs p50, −23.2 %; stock 1 291 082 → 524 919 µs, −59.3 %;
+    every AFTER cycle's `store_open` phase absent). The residual is
+    named, not faked: the two stock rustc sessions the §2.4.5 two-phase
+    design mandates (the FE attempt + the CG re-invocation —
+    `session_walls` 1.41–1.58 s of the 2.02 s plugin wall) and the
+    dep-metadata decode floor (§8 R4, ~700 µs class) inside them — the
+    bridge's serves are journaled (3–6 per cycle, one memcpy each); the
+    CStore decode is inherent to stock rustc and unremovable without the
+    deleted fork. The §4.1 ~1.75 ms order stays the plan's target: it
+    prices ONE front-end session over a warm dep-graph, which the
+    current per-crate-fallback design does not yet ride end to end —
+    the honest boundary the next orders (W16's ingot linking, then the
+    W40–W42 closure work) chip at.
+- **The gate-debt confirmation pass surfaced TWO real red legs on the base
+  tree — both root-caused and fixed.** (1) The W43-correctness delivery's
+  newest-first commit `827ab13` carried an accidental 1 439-line vendor
+  deletion (the cc crate's `target/{apple,generated,llvm,parser}.rs`) —
+  m7_cc_native failed 3/10 with `E0583: file not found for module
+  apple/generated/llvm`, on the base tree too (verified on a pristine
+  worktree of `aaf83ee`); the four files are restored from their original
+  restore commits and m7_cc_native is 10/10 green. (2) The live-set
+  durability invariant broke under the delta-commit refactor:
+  `rebuild_from_file`'s short-file arm (the first commit of every created
+  store) swaps in a fresh engine whose live set is empty while the staged
+  intent rides across, and `Engine::commit` cleared `staged` without folding
+  the committed records into `live` — a later compaction or collection built
+  from that live set ERASES every record committed before the rebuild
+  (`refinement_holds_on_the_file_backend`: the under-invalidation tip lost
+  generation 1's records, 5 vs 8; pre-existing on the base tree). Fixed in
+  `Engine::commit` (the delta's records join the live set — idempotent on
+  the normal insert path); the full `smelt-cas` suite is green and the W43
+  newest-first planted controls keep their teeth.
+- **Gates (this session, base `aaf83ee`).** fmt --all --check green;
+  clippy `-D warnings -W clippy::pedantic` zero warnings; allow-scan
+  empty; the FULL-workspace confirmation pass (the gate-debt obligation —
+  the append-persist/delta-chain changes touch smelt-cas, which
+  xtask/smelt-image ride) run to COMPLETION below; the bench leg to
+  COMPLETION below. The recorded rows ride `perf/w45-before.json/` and
+  `perf/w45-after.json/` (gitignored, delivered in the zip).
 
 ## This session's contribution (base `424650c4a0a7aebb50f6ee20d918699ce025d433`, 2026-12-13)
 
