@@ -993,12 +993,15 @@ fn advance_unit(
                     return Ok(false);
                 }
                 if let Some(prior) = prior {
+                    let gate_started = std::time::Instant::now();
                     restore_rlib_from_cas(records, prior, &slice[position], pass.out_dir)?;
                     let current = assemble_current(pass, slice, position);
                     if reuse_is_clean(pass, prior, &slice[position], &current) {
                         resolve_reuse(pass, slice, position, prior, current, &state.base);
+                        gate_reuse_row(gate_started);
                         return Ok(true);
                     }
+                    gate_reuse_row(gate_started);
                 }
                 // The bin is stale: its executable must never answer again.
                 let exe = slice[position].rlib_path(pass.out_dir);
@@ -1011,6 +1014,7 @@ fn advance_unit(
                 return Ok(false);
             }
             if let Some(prior) = prior {
+                let gate_started = std::time::Instant::now();
                 // The W09 fold-transient root cause (the "spurious
                 // same-layer reds" the §4.1 warm-edit row refused to
                 // record): the FE/CG harvest race and the mid-flight
@@ -1025,8 +1029,10 @@ fn advance_unit(
                 let current = assemble_current(pass, slice, position);
                 if reuse_is_clean(pass, prior, &slice[position], &current) {
                     resolve_reuse(pass, slice, position, prior, current, &state.base);
+                    gate_reuse_row(gate_started);
                     return Ok(true);
                 }
+                gate_reuse_row(gate_started);
             }
             // §1.4 2c: "if a build/run command arrives, its front-end is
             // already done." The reuse gate consults the speculation
@@ -1121,6 +1127,18 @@ fn assemble_current(pass: &BuildPass<'_>, slice: &[SliceUnit], position: usize) 
     current
 }
 
+/// Fold one reuse decision's gate time into the breakdown row (§5 W43):
+/// the restore ladder's rung, the read-list explain, and the content vouch
+/// the gate ran for one unit — whether it resolved or fell through to a
+/// dispatch. The `content_hash` counter inside carries the hashed bytes.
+fn gate_reuse_row(started: Instant) {
+    smelt_cas::stats::add_us(
+        smelt_cas::stats::REUSE_GATE,
+        smelt_cas::stats::elapsed_us(started.elapsed()),
+    );
+    smelt_cas::stats::bump(smelt_cas::stats::REUSE_GATE);
+}
+
 /// Restore the unit's real rlib from the CAS before the reuse gate vouches
 /// it (§1.4 build step 1, the W09 fold-transient fix). The FE/CG harvest
 /// race and the mid-flight metadata container can leave a *different*
@@ -1141,6 +1159,7 @@ fn restore_rlib_from_cas(
     unit: &SliceUnit,
     out_dir: &Path,
 ) -> Result<(), DriverError> {
+    let started = std::time::Instant::now();
     let rlib = unit.rlib_path(out_dir);
     let Some(prior_key) = prior
         .outputs
@@ -1154,7 +1173,13 @@ fn restore_rlib_from_cas(
         rlib.is_file() && fs::read(&rlib).is_ok_and(|bytes| Key::of(&bytes) != prior_key);
     if needs_restore && let Some((_, bytes)) = records.get(&prior_key).map_err(DriverError::from)? {
         fs::write(&rlib, &bytes).map_err(|error| io_error("the rlib restore failed", &error))?;
+        smelt_cas::stats::add_bytes(smelt_cas::stats::RLIB_RESTORE, bytes.len() as u64);
     }
+    smelt_cas::stats::add_us(
+        smelt_cas::stats::RLIB_RESTORE,
+        smelt_cas::stats::elapsed_us(started.elapsed()),
+    );
+    smelt_cas::stats::bump(smelt_cas::stats::RLIB_RESTORE);
     Ok(())
 }
 
@@ -1644,6 +1669,7 @@ fn try_commit_metadata(
         return Ok(false);
     }
     let rlib = unit.rlib_path(pass.out_dir);
+    let started = std::time::Instant::now();
     arena
         .insert(metadata_key(&rlib), Tag::Metadata.pack(false), &bytes)
         .map_err(DriverError::from)?;
@@ -1654,6 +1680,12 @@ fn try_commit_metadata(
     // a per-front-end msync.
     arena.commit().map_err(DriverError::from)?;
     materialize_metadata_container(&rlib, &bytes)?;
+    smelt_cas::stats::add_us(
+        smelt_cas::stats::METADATA_COMMIT,
+        smelt_cas::stats::elapsed_us(started.elapsed()),
+    );
+    smelt_cas::stats::add_bytes(smelt_cas::stats::METADATA_COMMIT, bytes.len() as u64);
+    smelt_cas::stats::bump(smelt_cas::stats::METADATA_COMMIT);
     unit.metadata = Some((path, key));
     close_fe_run(unit, base);
     Ok(true)
@@ -1934,8 +1966,7 @@ fn process_outcome(
                     &report.outputs,
                     &state.base,
                 )?;
-                let now_us =
-                    u64::try_from(state.base.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let now_us = u64::try_from(state.base.elapsed().as_micros()).unwrap_or(u64::MAX);
                 let unit = &mut slice[position];
                 unit.cg_run = Some(SchedRun {
                     unit: position,
@@ -2050,6 +2081,7 @@ fn commit_attempt_metadata(
     unit: &mut SliceUnit,
     base: &Instant,
 ) -> Result<(), DriverError> {
+    let started = std::time::Instant::now();
     let path = unit.rmeta_path(pass.out_dir);
     let bytes = fs::read(&path).map_err(|error| {
         io_error(
@@ -2074,6 +2106,12 @@ fn commit_attempt_metadata(
     // checkpoint is the build's end flush (§2.2.1: "no lock and no sync").
     arena.commit().map_err(DriverError::from)?;
     materialize_metadata_container(&rlib, &bytes)?;
+    smelt_cas::stats::add_us(
+        smelt_cas::stats::METADATA_COMMIT,
+        smelt_cas::stats::elapsed_us(started.elapsed()),
+    );
+    smelt_cas::stats::add_bytes(smelt_cas::stats::METADATA_COMMIT, bytes.len() as u64);
+    smelt_cas::stats::bump(smelt_cas::stats::METADATA_COMMIT);
     unit.metadata = Some((path, key));
     close_fe_run(unit, base);
     Ok(())
