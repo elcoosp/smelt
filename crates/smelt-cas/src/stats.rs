@@ -87,7 +87,7 @@ pub const METADATA_COMMIT: usize = 12;
 pub const WORKER_SPAWN: usize = 13;
 /// The segment builder's serialize+CRC pass over the live set.
 pub const SEGMENT_BUILD: usize = 14;
-/// The tip segment's verify parse (the digest+CRC pass `segment::parse`
+/// The tip segment's verify parse (the structural pass `segment::parse_structure`
 /// runs — once per commit/open with the cached tip, once per lookup
 /// before it).
 pub const SEGMENT_PARSE: usize = 15;
