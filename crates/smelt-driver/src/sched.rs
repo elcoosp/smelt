@@ -74,8 +74,8 @@ use smelt_cas::{
 };
 
 use crate::pool::{
-    BuildAnswer, BuildPass, DriverError, HarvestedUnit, Pool, UnitOutcome, UnitRecord,
-    driver_binary, incremental_root, io_error, reused_outcome, rmeta_of, rustc_args,
+    BuildAnswer, BuildPass, DriverError, HarvestedUnit, Pool, UnitOutcome, UnitRecord, io_error,
+    reused_outcome, rmeta_of, rustc_args,
 };
 use crate::proto::{Job, Outcome, Report};
 
@@ -553,6 +553,10 @@ struct RunState {
     dispatched_any: bool,
     base: Instant,
     trace: SchedTrace,
+    /// The sessions' own phase timings (§5 W45), keyed by the row's name
+    /// and summed `(µs, session count)` over the build's dispatched
+    /// sessions.
+    worker_timings: std::collections::BTreeMap<String, (u64, u64)>,
 }
 
 impl RunState {
@@ -587,15 +591,18 @@ struct Delivered {
 /// the pipes, or the scheduler's own invariants fail.
 pub(crate) fn drive_two_phase(
     pass: &BuildPass<'_>,
-    arena_path: &Path,
     records: &mut FileStore,
     arena: &mut MappedStore,
+    pool: &mut Pool,
 ) -> Result<BuildAnswer, DriverError> {
     let mut slice = build_slice(pass);
-    let worker_count = pass.request.workers.max(1);
-    let driver = pass.request.driver.clone().unwrap_or_else(driver_binary);
-    let incremental = incremental_root(&pass.request.root);
-    let mut pool = Pool::new(&driver, arena_path, &incremental, worker_count);
+    // The worker pool rides in from the caller (§5 W45's resident warm
+    // path): the resident build session creates it ONCE at session open
+    // and keeps it alive across warm cycles — no per-cycle re-spawn, so a
+    // warm cycle's sessions re-open the dep-graph their predecessor saved
+    // (§2.3.5) in workers whose arena mapping and incremental directory
+    // are already warm. The one-shot `run_build` creates the same pool at
+    // session open and shuts it down after its one cycle.
     // §2.1: the FE-token budget is the machine's core count — every
     // front-end the pool starts holds one token from dispatch to metadata.
     let fe_cap = u32::try_from(
@@ -624,10 +631,11 @@ pub(crate) fn drive_two_phase(
             fe_deps: slice.iter().map(|unit| unit.fe_deps.clone()).collect(),
             poll_commits: Vec::new(),
         },
+        worker_timings: std::collections::BTreeMap::new(),
     };
 
     loop {
-        harvest(pass, records, arena, &mut slice, &mut pool, &mut state)?;
+        harvest(pass, records, arena, &mut slice, &mut *pool, &mut state)?;
         // 3. Advance the gates until nothing more opens (a commit may
         //    open a dependent's CG gate, whose resolve opens the next
         //    unit's FE gate, and so on down the cascade).
@@ -638,7 +646,7 @@ pub(crate) fn drive_two_phase(
                 progressed |= advance_unit(pass, records, arena, &mut slice, position, &mut state)?;
             }
         }
-        dispatch_ready(pass, &mut pool, &jobserver, &mut slice, &mut state)?;
+        dispatch_ready(pass, &mut *pool, &jobserver, &mut slice, &mut state)?;
 
         // 5. Termination.
         if slice.iter().all(|unit| unit.stage == Stage::Done) {
@@ -657,7 +665,10 @@ pub(crate) fn drive_two_phase(
         }
     }
 
-    pool.shutdown()?;
+    // The pool's shutdown belongs to the session that owns it (§5 W45):
+    // the one-shot `run_build` shuts its pool down after the report; the
+    // resident build session keeps the workers warm across cycles and
+    // shuts down at session close.
     // The durability checkpoint the per-front-end flips deferred (§2.2.1:
     // "no lock and no sync"): one msync at the build's end, after which
     // the generation is crash-safe per INV-05's recovery.
@@ -688,6 +699,7 @@ pub(crate) fn drive_two_phase(
         outcomes,
         unit_records,
         trace: state.trace,
+        worker_timings: std::mem::take(&mut state.worker_timings),
         already_built: !pass.prior_by_unit.is_empty() && !state.dispatched_any,
     })
 }
@@ -2020,6 +2032,18 @@ fn process_outcome(
     // The FE window's grant ends with the outcome: the metadata committed
     // (mid-flight) or the attempt closed either way (§2.1).
     in_flight.grant = None;
+    // The session's own phase timings (§5 W45's per-cycle breakdown): the
+    // worker-side rows — `vfs_materialize` (the session's RAM arena out of
+    // the shared mapping) and `session_wall` (the `compiler_entrypoint`
+    // call) — aggregate per phase into the build answer, and the build
+    // report's phase list carries them beside the coordinator's own rows.
+    if let Outcome::Ok(report) = &outcome {
+        for (name, us) in &report.timings {
+            let slot = state.worker_timings.entry(name.clone()).or_insert((0, 0));
+            slot.0 += us;
+            slot.1 += 1;
+        }
+    }
     match (phase, outcome) {
         (NodePhase::Fe, Outcome::Fallback(_reason)) => {
             // §2.4.5: the recorded reason is the re-invocation's mandate.
