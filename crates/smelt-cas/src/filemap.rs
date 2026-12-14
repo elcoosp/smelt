@@ -51,7 +51,7 @@
 //! [`MappedStore`]: crate::MappedStore
 
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, DerefMut};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -265,20 +265,16 @@ impl FileStore {
     /// records' integrity checks.
     fn adopt_concurrent(&mut self) -> Result<(), Error> {
         let Some(mark) = self.persisted_len else {
-            if let Some(tip) = committed_tip(&self.path)? {
-                merge_tip(&mut self.engine, &tip);
-            }
-            self.persisted_len = None;
+            self.rebuild_from_file()?;
             return Ok(());
         };
         let file_len = fs::metadata(&self.path)?.len();
         if file_len < mark {
             // The file shrank under this writer: a concurrent gc rewrite
-            // replaced it. The whole-file merge path.
-            if let Some(tip) = committed_tip(&self.path)? {
-                merge_tip(&mut self.engine, &tip);
-            }
-            self.persisted_len = None;
+            // replaced it. Rebuild from the file's actual bytes — the
+            // writer's own view is not the file's prefix, and committing
+            // over it would erase what the file carries.
+            self.rebuild_from_file()?;
             return Ok(());
         }
         if file_len == mark {
@@ -305,22 +301,117 @@ impl FileStore {
         Ok(())
     }
 
-    /// Land the engine's last commit in the file: the delta bytes append,
-    /// the flipped slot writes in place — the snapshot-era whole-file
-    /// write only when the arena was rewritten (compaction, collection),
-    /// this writer never persisted, or the file does not sit at the
-    /// watermark (the rare merge classes).
+    /// The rare merge classes' recovery (the M1 persist fix): the
+    /// writer's engine is rebuilt from the FILE'S ACTUAL BYTES — a writer
+    /// that never persisted, or one the file shrank under, committed over
+    /// its own stale arena and its whole-file persist erased everything
+    /// it did not hold. The rebuilt engine carries the file's committed
+    /// records (each verified as it enters) and adopts the file's slot
+    /// claims and generation, so the writer's next delta appends exactly
+    /// at the file's end; the writer's own staged intent rides the staged
+    /// set across the rebuild. A genuinely torn file (no verifying
+    /// generation) rebuilds empty: the writer's own records re-commit
+    /// into a fresh store, the documented torn-file recovery — the tear
+    /// report belongs to the next reader's INV-05 edge.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's own errors from the read or the rebuild.
+    fn rebuild_from_file(&mut self) -> Result<(), Error> {
+        let bytes = fs::read(&self.path)?;
+        let staged = std::mem::take(&mut self.engine.staged);
+        self.whole_write = false;
+        // A file shorter than the head (missing, a lock-created zero, a
+        // partial head) carries no committed generation: rebuild empty and
+        // write the fresh head, so this writer's delta appends to a
+        // walkable store instead of overwriting a headless stream.
+        if bytes.len() < crate::format::ARENA_OFF {
+            self.engine = Engine::new(true);
+            fs::write(&self.path, self.engine.arena.as_slice())?;
+            self.persisted_len = Some(self.engine.arena.as_slice().len() as u64);
+        } else {
+            match Engine::from_bytes(bytes.clone(), true) {
+                Ok(engine) => {
+                    self.engine = engine;
+                    self.persisted_len = Some(bytes.len() as u64);
+                }
+                Err(Error::Torn | Error::Truncated) => {
+                    // The file's head is torn: rebuild empty and reset the
+                    // file to the fresh head — the documented torn-file
+                    // recovery; the tear report belongs to the next
+                    // reader's INV-05 edge.
+                    self.engine = Engine::new(true);
+                    fs::write(&self.path, self.engine.arena.as_slice())?;
+                    self.persisted_len = Some(self.engine.arena.as_slice().len() as u64);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        for (key, record) in staged {
+            self.engine.staged.insert(key, record);
+        }
+        Ok(())
+    }
+
+    /// Land the engine's last commit in the file (§2.2.1's literal steps,
+    /// the M1 persist fix): the delta bytes APPEND to the file's current
+    /// end and the flipped slot writes in place — never a truncating
+    /// whole-file write. A writer whose view went stale (the rare merge
+    /// classes) can no longer erase the file's tail with its own arena:
+    /// the file keeps every byte it carried, and the delta joins it. A
+    /// partial write now costs only the tail's bytes — the head's previous
+    /// claim still verifies and the walk rolls back (§2.2.1) — instead of
+    /// tearing the head and resetting the store. The whole-file write
+    /// stays ONLY when the arena was rewritten (compaction, collection):
+    /// the flattened snapshot is the write's semantic, and its live set is
+    /// the file's own (the merge classes rebuild from the file first).
     ///
     /// # Errors
     ///
     /// Returns [`Error::Io`] when a write fails.
     fn persist_commit(&mut self) -> Result<(), Error> {
+        if self.engine.arena_rewritten.get() {
+            self.engine.arena_rewritten.set(false);
+            let arena = self.engine.arena.as_slice();
+            crate::stats::add_bytes(crate::stats::STORE_PERSIST, arena.len() as u64);
+            crate::stats::bump(crate::stats::STORE_PERSIST);
+            fs::write(&self.path, arena)?;
+            self.persisted_len = Some(arena.len() as u64);
+            self.whole_write = false;
+            return Ok(());
+        }
+        let Some((start, end)) = self.engine.last_delta_range() else {
+            // No delta landed (the no-change commit): the durable tip is
+            // already the answer, and the slots are the engine's own.
+            return Ok(());
+        };
         let arena = self.engine.arena.as_slice();
-        crate::stats::add_bytes(crate::stats::STORE_PERSIST, arena.len() as u64);
+        let slot0: [u8; SLOT_LEN] = arena[SLOT0_OFF..SLOT0_OFF + SLOT_LEN]
+            .try_into()
+            .expect("the slot is SLOT_LEN bytes");
+        let slot1: [u8; SLOT_LEN] = arena[SLOT1_OFF..SLOT1_OFF + SLOT_LEN]
+            .try_into()
+            .expect("the slot is SLOT_LEN bytes");
+        let delta = arena[start..end].to_vec();
+        crate::stats::add_bytes(crate::stats::STORE_PERSIST, delta.len() as u64);
         crate::stats::bump(crate::stats::STORE_PERSIST);
-        fs::write(&self.path, arena)?;
-        self.persisted_len = Some(arena.len() as u64);
-        self.whole_write = false;
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.path)?;
+        let mark = file.metadata()?.len();
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(&delta)?;
+        // The flipped slot writes in place, after the delta's bytes: a
+        // reader between the two writes serves the previous generation
+        // (the walk's rollback), never a claim over absent bytes.
+        file.seek(SeekFrom::Start(SLOT0_OFF as u64))?;
+        file.write_all(&slot0)?;
+        file.seek(SeekFrom::Start(SLOT1_OFF as u64))?;
+        file.write_all(&slot1)?;
+        self.persisted_len = Some(mark + delta.len() as u64);
         Ok(())
     }
 }
@@ -412,28 +503,24 @@ fn committed_tip(path: &Path) -> Result<Option<Engine>, Error> {
     }
 }
 
-/// Merge a freshly read tip under this writer's records: every tip key
-/// this writer has not itself inserted joins the live set, so both
-/// writers' segments survive. On a key collision this writer's record
-/// wins — its intent is the newer one (the certificate rewrite case).
-/// Every joined record also stages as new (§5 W43): the tip's segment
-/// bytes are the FILE's, not this writer's arena — the merged set must
-/// be re-committed into a segment this writer's arena actually carries,
-/// or the next whole-file write would erase the concurrent writer's
-/// segment while its records live only in RAM.
+/// Merge a freshly read tip under this writer's records: every tip record
+/// the writer's staged set does not already carry joins the staged set (the
+/// M1 newest-first fix — the join-gated `if joined > 0` skipped exactly the
+/// restated keys whose stale live copies made the join count zero, and the
+/// writer's whole-file write then erased the concurrent writer's newest
+/// record). The staged map's own entries win on a key collision — the
+/// writer's own staged intent is the newer one (the certificate rewrite
+/// case). Every tip record must re-stage because the tip's segment bytes
+/// are the FILE's, not this writer's arena — the merged set must be
+/// re-committed into a segment this writer's arena actually carries, or
+/// the next whole-file write would erase the concurrent writer's segment
+/// while its records live only in RAM.
 fn merge_tip(engine: &mut Engine, tip: &Engine) {
-    let joined = tip
-        .live
-        .keys()
-        .filter(|key| !engine.live.contains_key(key))
-        .count() as u64;
     for (key, record) in &tip.live {
         engine.live.entry(*key).or_insert_with(|| record.clone());
     }
-    if joined > 0 {
-        for (key, record) in &tip.live {
-            engine.staged.entry(*key).or_insert_with(|| record.clone());
-        }
+    for (key, record) in &tip.live {
+        engine.staged.entry(*key).or_insert_with(|| record.clone());
     }
 }
 
@@ -485,17 +572,18 @@ impl Store for FileStore {
     /// place, and persist — the whole read-merge-write inside the lock.
     fn commit(&mut self) -> Result<u64, Error> {
         let _lock = StoreLock::hold(&self.path)?;
-        // §2.2.1's read-merge-write, the whole-file shape the multi-process
-        // writers (the plugin's env-edge records share the file the test
-        // verdicts land in) were proven against: the file's committed tip
-        // is re-read fresh under the lock and merged under this writer's
-        // records — every record the file carries joins the live set
-        // (re-staged, so this writer's delta carries them) — before the
-        // delta commits and the whole arena lands. The watermark
-        // bounded-tail shape stays for the flush path's no-op decision.
-        if let Some(tip) = committed_tip(&self.path)? {
-            merge_tip(&mut self.engine, &tip);
-        }
+        // §2.2.1's read-merge-write (the M1 newest-first fix): the head is
+        // re-read through the watermark-bounded tail adoption, so a
+        // concurrent writer's committed segments join this writer's arena
+        // AS BYTES before the delta lands — the persist below writes the
+        // whole arena, and a writer whose live set already carries the
+        // concurrent writer's keys (the m5 selection flow's restated-key
+        // shape, where the record merge's join count is zero) must still
+        // carry the concurrent tail, or its whole-file write erases the
+        // concurrent writer's newest record. The snapshot-era whole-file
+        // merge stays for the rare classes the adoption names (a writer
+        // that never persisted, a file that shrank).
+        self.adopt_concurrent()?;
         let generation = self.engine.commit()?;
         self.persist_commit()?;
         self.dirty = false;
@@ -543,6 +631,81 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&dir);
         dir
+    }
+
+    /// The §5 W43/M1 planted newest-first control: a writer whose view went
+    /// stale commits AFTER a concurrent writer restated a key the stale
+    /// writer's live set already carries (the m5 selection flow's exact
+    /// shape — the second build's libb worker against liba's fresh record).
+    /// The restated key makes `merge_tip`'s join count zero, so nothing is
+    /// re-staged, and a whole-file persist that ignored the concurrent
+    /// tail erased the newer record — the reader then served the OLDER
+    /// value for the key. The newest-first rule is the acceptance: after
+    /// both commits a fresh reader serves the NEWEST committed bytes, and
+    /// serving the older copy is the detected violation.
+    #[test]
+    fn a_stale_writer_s_commit_never_erases_a_concurrent_restated_record() {
+        let path = scratch("newest-first");
+        // W0: a base record, so both writers open onto a non-empty file.
+        let mut base_writer = FileStore::create(&path).expect("the base store creates");
+        base_writer
+            .insert(
+                Key::of(b"the base record"),
+                crate::Tag::Blob.pack(false),
+                b"the base record",
+            )
+            .expect("the base record inserts");
+        base_writer.commit().expect("the base commits");
+
+        // A and B open the same file; both live sets carry the restated
+        // key's OLDER value once B commits it.
+        let mut a = FileStore::open(&path).expect("writer A opens");
+        let mut b = FileStore::open(&path).expect("writer B opens");
+        let restated = Key::domain("smelt planted restatement", &[b"liba"]);
+        let older = vec![7_u8; 4096];
+        let newer = vec![9_u8; 64];
+        b.insert(restated, crate::Tag::Certificate.pack(false), &older)
+            .expect("the older restatement inserts");
+        b.commit().expect("writer B commits the older record");
+
+        // Writer A restates the SAME key with the NEWER record. A's live
+        // set carries the key too (its open walk), so the merge's join
+        // count is zero — the exact shape that made the whole-file write
+        // drop the concurrent tail.
+        a.insert(restated, crate::Tag::Certificate.pack(false), &newer)
+            .expect("the newer restatement inserts");
+        a.commit().expect("writer A commits the newer record");
+
+        // Writer B (stale view) commits its own new record LAST. Its
+        // whole-file persist must carry A's committed newest, not erase
+        // it: the reader's newest-first lookup answers with A's record.
+        b.insert(
+            Key::of(b"writer B's own record"),
+            crate::Tag::Blob.pack(false),
+            b"writer B's own record",
+        )
+        .expect("B's own record inserts");
+        b.commit().expect("writer B commits last");
+
+        let reader = FileStore::open(&path).expect("the file reopens");
+        let (tag, served) = reader
+            .get(&restated)
+            .expect("the reader probes")
+            .expect("the restated key is present");
+        assert_eq!(tag, crate::Tag::Certificate.pack(false));
+        assert_eq!(
+            served, newer,
+            "the newest committed record for the restated key is served — an \
+             older copy here is the newest-first violation"
+        );
+        assert!(
+            reader
+                .get(&Key::of(b"writer B's own record"))
+                .expect("the reader probes")
+                .is_some(),
+            "the last writer's own record survived too"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     /// The W14 control for §2.2.1's protocol: two writers hold handles on
