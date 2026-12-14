@@ -913,6 +913,7 @@ impl BuildSession {
             unit_externs: &pre_passes.proc_macro_pass.unit_externs,
             unit_macro_reads: &pre_passes.proc_macro_pass.unit_macro_reads,
             out_dir: &dirs.out_dir,
+            evidence_path: &fallbacks_path(&dirs.arena_path),
             prior_by_unit: prior_by_unit_of(prior.as_ref()),
             plugin: request.plugin.clone().or_else(|| plugin_beside(&driver)),
             unit_disambiguators: &unit_disambiguators,
@@ -1449,6 +1450,12 @@ pub(crate) struct BuildPass<'a> {
     /// Empty for units without a proc-macro dependency.
     pub unit_macro_reads: &'a BTreeMap<usize, Vec<Key>>,
     pub out_dir: &'a Path,
+    /// The plugin's evidence store (`SMELT_FALLBACKS`, beside the arena):
+    /// the coverage telemetry the §5 W46 gate vouches — the covered-emit
+    /// record, the identity derivation, and the ingot index the linked
+    /// ingots read from. The driver opens it fresh per probe: the pool's
+    /// sessions commit to it while the build runs.
+    pub evidence_path: &'a Path,
     pub prior_by_unit: BTreeMap<Key, &'a UnitRecord>,
     /// The `-Zcodegen-backend` dylib each stale unit attempts (§2.4.1);
     /// `None` after a recorded fallback fired the stock re-invocation.
@@ -2129,20 +2136,21 @@ fn walk_source_dir(dir: &Path, prefix: &Path) -> Result<Vec<PathBuf>, DriverErro
 /// `deps` group folds the metadata key across generations (W08).
 pub(crate) fn reused_outcome(
     record: &UnitRecord,
-    rlib: &Path,
+    artifact: &Path,
+    rmeta: &Path,
     unit: &Unit,
     current: ReadList,
 ) -> Result<HarvestedUnit, DriverError> {
     let (path, key) = record
         .outputs
         .iter()
-        .find(|(path, _)| path.as_path() == rlib)
+        .find(|(path, _)| path.as_path() == artifact)
         .map(|(path, key)| (path.clone(), *key))
         .ok_or_else(|| DriverError::Io("a reusable unit lost its output".to_owned()))?;
     let metadata = record
         .outputs
         .iter()
-        .find(|(path, _)| path.as_path() == rmeta_of(rlib))
+        .find(|(path, _)| path.as_path() == rmeta)
         .map(|(path, key)| (path.clone(), *key));
     Ok((
         UnitOutcome {
