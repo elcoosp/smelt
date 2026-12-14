@@ -38,6 +38,20 @@
 //!   so a derive the consumer invokes resolves through the CAS-keyed host
 //!   dylib.
 //!
+//! W42 (§5 Phase P9) rides the same nouns for REGISTRY-sourced proc-macro
+//! crates: the closure's proc-macro package resolves through the W36/W44
+//! path (`registry_cache_sources` + `decide_registry_source`, the lock's
+//! exact version against the local cargo registry cache), the pinned cache
+//! tree's `[lib] proc-macro = true` manifest is the recognition input, the
+//! crate's source and manifest join the arena under the W36 registry prefix
+//! (`<package>-<version>/…`), and the compiled host dylib passes to
+//! dependent sessions as `--extern` through the same consumer fold. The
+//! prior slot, the host dylib path, and the plans map key (package,
+//! version) — a closure carrying two versions of one proc-macro package
+//! never aliases. Every noun stays a real external interface (INV-07): the
+//! resolution is the registry cache on disk, the compile is a spawned
+//! worker, the `--extern` is a real consumer binding.
+//!
 //! INV-07: every noun here is a real external interface — a spawned worker
 //! compiling a real proc-macro crate, a real `--extern` the consumer session
 //! binds — never a simulation.
@@ -48,15 +62,20 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use smelt_cas::{
-    FileStore, Key, MappedStore, ReadList, SandboxOp, SandboxReport, Store, Tag, drive_sandbox,
+    Edition, FileStore, Key, MappedStore, ReadList, SandboxOp, SandboxReport, Store, Tag,
+    drive_sandbox,
 };
 
+use crate::build_script::{decide_registry_source, registry_cache_sources};
 use crate::pool::{DriverError, Pool, io_error};
 use crate::proto::{Job, Outcome, Report};
 
 /// The domain label the per-package proc-macro prior record is stored under,
 /// so the record can never alias a blob, read-list, or sandbox key hashed
-/// from the same bytes.
+/// from the same bytes. The slot binds (package, version): a registry
+/// closure may carry two versions of one proc-macro package (W41's
+/// (package, version) shape), and one version's prior must never serve the
+/// other's reuse decision.
 const PRIOR_LABEL: &str = "smelt procmacro prior 1";
 
 /// The poll tick the proc-macro compile waits on (mirrors the build-script
@@ -70,13 +89,19 @@ const POLL_TICK: Duration = Duration::from_millis(2);
 ///
 /// Recognition is graph ingestion (§0 placement: the driver's
 /// `ingest_fixture` path): a package whose `[lib] proc-macro = true` is set
-/// yields a plan. The unit DAG itself stays lib-only (slice 1); the proc-macro
-/// crate is a pre-FE step this module owns, the same shape the build-script
-/// half takes.
+/// yields a plan — checkout-local members from the workspace manifests, and
+/// (W42) registry-sourced packages from the cache tree the lock resolves.
+/// The unit DAG itself stays lib-only (slice 1); the proc-macro crate is a
+/// pre-FE step this module owns, the same shape the build-script half takes.
 #[derive(Clone, Debug)]
 pub struct ProcMacroPlan {
     /// The package the proc-macro crate belongs to.
     pub package: String,
+    /// The version the lock resolves the package under (W42: a registry
+    /// closure may carry two versions of one proc-macro package, and every
+    /// record the crate files under — the prior slot, the host dylib path,
+    /// the consumer join — must not alias the other version's).
+    pub version: String,
     /// The `src/lib.rs` content key: who expanded.
     pub source_key: Key,
     /// The crate manifest's content key: the file a manifest-reading macro
@@ -86,9 +111,25 @@ pub struct ProcMacroPlan {
     /// and lands in the recorded read-list the classification keys on.
     pub manifest_key: Key,
     /// The canonical VFS name the worker compiles the crate under
-    /// (`<package>/src/lib.rs`), so the compile's path surface is
+    /// (`<package>/src/lib.rs` for a checkout-local crate,
+    /// `<package>-<version>/src/lib.rs` for a registry crate — the W36
+    /// prefix the pin is part of), so the compile's path surface is
     /// checkout-free, identical in every checkout.
     pub source_name: PathBuf,
+    /// The canonical VFS name the crate's manifest registers under (the
+    /// source name's sibling: `<package>/Cargo.toml` or
+    /// `<package>-<version>/Cargo.toml`). A manifest-reading macro's
+    /// `include_str!("../Cargo.toml")` normalizes to exactly this name.
+    pub manifest_name: PathBuf,
+    /// The edition the crate's manifest declares (W42: a registry crate's
+    /// edition comes from the resolved cache tree's manifest — a registry
+    /// compile never guesses 2021; the W35 per-manifest rule rides here too).
+    pub edition: Edition,
+    /// The crate name rustc compiles the macro under (the lib target's name,
+    /// dashes normalized): the `--crate-name` the dylib carries and the
+    /// `--extern` name a consumer binds. The lib-name precedent (W36) holds:
+    /// a true rename from the package name refuses at recognition.
+    pub crate_name: String,
 }
 
 /// The stored prior run for one proc-macro crate (§3.1 "key by content +
@@ -154,8 +195,12 @@ impl ProcMacroPrior {
 pub struct ProcMacroOutcome {
     /// The package the proc-macro crate belongs to.
     pub package: String,
+    /// The version the lock resolves the package under (W42): a registry
+    /// closure may carry two versions of one proc-macro package, and the
+    /// report row identifies its resolved version, never a name guess.
+    pub version: String,
     /// Whether the dylib was compiled this build (`drive_sandbox` miss) or
-    /// restored from the CAS (a hit). `false` on a hit — the worker was not
+    /// served from the CAS (a hit). `false` on a hit — the worker was not
     /// spawned.
     pub ran: bool,
     /// Whether the sandbox cache served the prior dylib (`drive_sandbox` hit).
@@ -190,11 +235,13 @@ pub(crate) struct ProcMacroRun {
     pub prior: ProcMacroPrior,
 }
 
-/// The fixed-address key the prior proc-macro record for `package` lives
-/// under in the records store, so the next build re-opens it without a scan.
+/// The fixed-address key the prior proc-macro record for `(package,
+/// version)` lives under in the records store, so the next build re-opens
+/// it without a scan. The slot binds the resolved version (W42): two
+/// versions of one proc-macro package file under distinct slots.
 #[must_use]
-pub fn proc_macro_prior_key(package: &str) -> Key {
-    Key::domain(PRIOR_LABEL, &[package.as_bytes()])
+pub fn proc_macro_prior_key(package: &str, version: &str) -> Key {
+    Key::domain(PRIOR_LABEL, &[package.as_bytes(), version.as_bytes()])
 }
 
 /// The canonical VFS name a package's proc-macro source compiles under.
@@ -234,34 +281,45 @@ pub fn checkout_key(root: &Path) -> Result<Key, DriverError> {
 /// The host dylib path the worker compiles the proc-macro crate to. The file
 /// name follows rustc's `lib<name>.so` convention (the `-`→`_`-normalized
 /// crate name), so a consumer's `--extern macrocrate=<path>` resolves —
-/// rustc rejects a `--extern` whose target lacks the `lib*` prefix.
+/// rustc rejects a `--extern` whose target lacks the `lib*` prefix. The
+/// resolved version rides the name (W42): a closure carrying two versions
+/// of one proc-macro package compiles two dylibs, and their paths must
+/// never alias.
 #[must_use]
-fn host_dylib_path(smelt_dir: &Path, package: &str) -> PathBuf {
-    smelt_dir
-        .join("proc-macro-host")
-        .join(format!("lib{}.so", package.replace('-', "_")))
+fn host_dylib_path(smelt_dir: &Path, crate_name: &str, version: &str) -> PathBuf {
+    smelt_dir.join("proc-macro-host").join(format!(
+        "lib{}-{}.so",
+        crate_name.replace('-', "_"),
+        version.replace('-', "_")
+    ))
 }
 
-/// Discover the proc-macro crates the workspace carries (graph ingestion, §0
-/// placement): for every scheduled lib unit whose package's `Cargo.toml`
-/// carries a `[lib] proc-macro = true` line, read its `src/lib.rs` into the
-/// shared arena and record a plan. The arena insert is content-addressed and
+/// Discover the proc-macro crates the closure carries (graph ingestion, §0
+/// placement): for every scheduled lib unit, recognize its `[lib]
+/// proc-macro = true` declaration — checkout-local members from the
+/// checkout manifest, and (W42) registry-sourced packages from the pinned
+/// cache tree the lock resolves ([`registry_plan`]) — then read the crate's
+/// source and manifest into the shared arena and record a plan keyed by
+/// (package, version). The arena insert is content-addressed and
 /// idempotent; the caller commits before the execution pass. A proc-macro
-/// crate is never itself a scheduled lib unit (`TargetKind` carries no
-/// proc-macro variant), so this scan is the sole recognition path — the same
-/// placement `build.rs` takes.
+/// crate is never itself a scheduled lib unit's compile (`TargetKind`
+/// carries no proc-macro variant), so this scan is the sole recognition
+/// path — the same placement `build.rs` takes.
 ///
 /// # Errors
 ///
 /// Returns [`DriverError::Io`] when a manifest or source is present but
-/// unreadable, and propagates the arena's insert failure.
+/// unreadable, [`DriverError::Ingest`] when a registry recognition the lock
+/// and the cache cannot answer refuses (see [`registry_plan`]), and
+/// propagates the arena's insert failure.
 pub(crate) fn discover(
     root: &Path,
     graph_units: &[smelt_cas::Unit],
     lib_units: &[usize],
+    lock: &smelt_cas::Lockfile,
     arena: &mut MappedStore,
-) -> Result<BTreeMap<String, ProcMacroPlan>, DriverError> {
-    let mut plans: BTreeMap<String, ProcMacroPlan> = BTreeMap::new();
+) -> Result<BTreeMap<(String, String), ProcMacroPlan>, DriverError> {
+    let mut plans: BTreeMap<(String, String), ProcMacroPlan> = BTreeMap::new();
     // The lib units enumerate every workspace member the graph ingested; a
     // proc-macro crate appears here only when its manifest also declares a lib
     // target (the common `[lib] proc-macro = true` shape, which cargo treats
@@ -269,42 +327,173 @@ pub(crate) fn discover(
     for &index in lib_units {
         let unit = &graph_units[index];
         let manifest_path = root.join(&unit.package).join("Cargo.toml");
-        if !manifest_path.is_file() {
+        if manifest_path.is_file() {
+            let manifest_bytes = fs::read(&manifest_path).map_err(|error| {
+                io_error(&format!("reading {}", manifest_path.display()), &error)
+            })?;
+            if !manifest_is_proc_macro(String::from_utf8_lossy(&manifest_bytes).as_ref()) {
+                continue;
+            }
+            // The manifest joins the compile job's VFS table under its canonical
+            // name: a macro whose source reads it (`include_str!("../Cargo.toml")`)
+            // resolves the read through the CAS, and the served read's content
+            // key is what the §3.1 manifest-reader classification keys on.
+            // Registering is not reading: a macro that never opens the manifest
+            // records no read, so a plain macro's key stays content-only.
+            let manifest_key = Key::of(&manifest_bytes);
+            if !arena.contains(&manifest_key)? {
+                arena.insert(manifest_key, Tag::Blob.pack(false), &manifest_bytes)?;
+            }
+            let source_path = root.join(&unit.package).join("src/lib.rs");
+            let bytes = fs::read(&source_path)
+                .map_err(|error| io_error(&format!("reading {}", source_path.display()), &error))?;
+            let source_key = Key::of(&bytes);
+            if !arena.contains(&source_key)? {
+                arena.insert(source_key, Tag::Blob.pack(false), &bytes)?;
+            }
+            let version = unit.version.clone();
+            plans.insert(
+                (unit.package.clone(), version.clone()),
+                ProcMacroPlan {
+                    package: unit.package.clone(),
+                    version,
+                    source_key,
+                    manifest_key,
+                    source_name: source_name_of(&unit.package),
+                    manifest_name: manifest_name_of(&unit.package),
+                    edition: unit.edition,
+                    crate_name: unit.name.replace('-', "_"),
+                },
+            );
             continue;
         }
-        let manifest_bytes = fs::read(&manifest_path)
-            .map_err(|error| io_error(&format!("reading {}", manifest_path.display()), &error))?;
-        if !manifest_is_proc_macro(String::from_utf8_lossy(&manifest_bytes).as_ref()) {
-            continue;
+        // W42: the checkout does not carry the package — the unit is a
+        // registry-sourced closure member the lock resolves. Its cache tree's
+        // manifest is the recognition input: a `[lib] proc-macro = true` tree
+        // joins the §3.1 host path (the W36/W44 resolution decides the pinned
+        // tree, never a neighbor guess), everything else stays on the main
+        // lib path the scheduler compiles.
+        let plan = registry_plan(unit, lock, arena)?;
+        if let Some(plan) = plan {
+            plans.insert((plan.package.clone(), plan.version.clone()), plan);
         }
-        // The manifest joins the compile job's VFS table under its canonical
-        // name: a macro whose source reads it (`include_str!("../Cargo.toml")`)
-        // resolves the read through the CAS, and the served read's content
-        // key is what the §3.1 manifest-reader classification keys on.
-        // Registering is not reading: a macro that never opens the manifest
-        // records no read, so a plain macro's key stays content-only.
-        let manifest_key = Key::of(&manifest_bytes);
-        if !arena.contains(&manifest_key)? {
-            arena.insert(manifest_key, Tag::Blob.pack(false), &manifest_bytes)?;
-        }
-        let source_path = root.join(&unit.package).join("src/lib.rs");
-        let bytes = fs::read(&source_path)
-            .map_err(|error| io_error(&format!("reading {}", source_path.display()), &error))?;
-        let source_key = Key::of(&bytes);
-        if !arena.contains(&source_key)? {
-            arena.insert(source_key, Tag::Blob.pack(false), &bytes)?;
-        }
-        plans.insert(
-            unit.package.clone(),
-            ProcMacroPlan {
-                package: unit.package.clone(),
-                source_key,
-                manifest_key,
-                source_name: source_name_of(&unit.package),
-            },
-        );
     }
     Ok(plans)
+}
+
+/// The W42 registry half of [`discover`]: resolve `unit`'s pinned cache tree
+/// (the W36/W44 path — the lock's exact version against the local cargo
+/// registry cache, never a neighbor guess), read the tree's manifest, and
+/// yield a plan when the tree declares `[lib] proc-macro = true`. The crate's
+/// source (the lib root the manifest names — the cargo default `src/lib.rs`
+/// or the declared `[lib] path` override) and its manifest join the arena
+/// under the W36 registry prefix (`<package>-<version>/…`), the same path
+/// surface `ingest_sources` serves the tree under. The W36 name-keyed
+/// precedent holds: a lib target whose name is not the resolved package's
+/// refuses (the slice compiles name-keyed units only, never a guessed
+/// binding).
+///
+/// # Errors
+///
+/// Returns [`DriverError::Io`] for unreadable cache trees, and
+/// [`DriverError::Ingest`] for a resolution the lock and the cache cannot
+/// answer, a manifest the lock never pinned, or a true lib rename.
+fn registry_plan(
+    unit: &smelt_cas::Unit,
+    lock: &smelt_cas::Lockfile,
+    arena: &mut MappedStore,
+) -> Result<Option<ProcMacroPlan>, DriverError> {
+    let row = lock
+        .packages
+        .iter()
+        .find(|row| row.name == unit.package && row.version == unit.version)
+        .ok_or_else(|| {
+            DriverError::Ingest(format!(
+                "the scheduled unit {} {} has no lockfile row — the graph is not the \
+                 lock's resolved graph",
+                unit.package, unit.version
+            ))
+        })?;
+    if !row
+        .source
+        .as_deref()
+        .is_some_and(|source| source.starts_with("registry"))
+    {
+        // A checkout-absent package whose lock row is not a registry row was
+        // already refused at ingest (a git- or path-resolved dep must be
+        // vendored); recognition never re-guesses it.
+        return Ok(None);
+    }
+    let cache = registry_cache_sources(&unit.package)?;
+    let pinned =
+        decide_registry_source(&unit.package, Some(&unit.version), &lock.packages, &cache)?;
+    let manifest_path = pinned.dir.join("Cargo.toml");
+    let manifest_bytes = fs::read(&manifest_path)
+        .map_err(|error| io_error(&format!("reading {}", manifest_path.display()), &error))?;
+    let manifest = smelt_cas::Manifest::parse(&manifest_bytes)
+        .map_err(|error| DriverError::Ingest(error.to_string()))?;
+    if manifest.package != unit.package || manifest.version != unit.version {
+        return Err(DriverError::Ingest(format!(
+            "the registry cache tree {} declares {} {} but the lock pins {} {} — \
+             refusing rather than compiling a tree the lock never named",
+            pinned.dir.display(),
+            manifest.package,
+            manifest.version,
+            unit.package,
+            unit.version
+        )));
+    }
+    let Some(spec) = manifest
+        .targets
+        .iter()
+        .find(|spec| spec.kind == smelt_cas::TargetKind::Lib)
+    else {
+        return Ok(None);
+    };
+    if !spec.proc_macro {
+        return Ok(None);
+    }
+    // The W36 name-keyed precedent: the lib target must be the resolved
+    // package's own name (dash-normalized either spelling) — a true rename
+    // refuses, never a guessed binding.
+    let crate_name = spec.name.replace('-', "_");
+    if crate_name != unit.name && crate_name != unit.name.replace('-', "_") {
+        return Err(DriverError::Ingest(format!(
+            "the registry manifest {} names its lib {} but the lock resolves package {} \
+             under {} — the slice compiles name-keyed units only",
+            manifest_path.display(),
+            spec.name,
+            unit.package,
+            unit.name
+        )));
+    }
+    // The lib root the manifest names (the cargo default or the declared
+    // path override), read from the pinned cache tree and ingested under the
+    // W36 registry prefix — the same path surface the main ingest serves the
+    // tree under, so the compile's read-list names survive across checkouts.
+    let lib_path = spec.path.clone().unwrap_or_else(|| "src/lib.rs".to_owned());
+    let source_path = pinned.dir.join(&lib_path);
+    let bytes = fs::read(&source_path)
+        .map_err(|error| io_error(&format!("reading {}", source_path.display()), &error))?;
+    let source_key = Key::of(&bytes);
+    if !arena.contains(&source_key)? {
+        arena.insert(source_key, Tag::Blob.pack(false), &bytes)?;
+    }
+    let manifest_key = Key::of(&manifest_bytes);
+    if !arena.contains(&manifest_key)? {
+        arena.insert(manifest_key, Tag::Blob.pack(false), &manifest_bytes)?;
+    }
+    let prefix = PathBuf::from(format!("{}-{}", unit.package, unit.version));
+    Ok(Some(ProcMacroPlan {
+        package: unit.package.clone(),
+        version: unit.version.clone(),
+        source_key,
+        manifest_key,
+        source_name: prefix.join(&lib_path),
+        manifest_name: prefix.join("Cargo.toml"),
+        edition: manifest.edition,
+        crate_name,
+    }))
 }
 
 /// Whether a parsed manifest declares a `[lib] proc-macro = true` target. The
@@ -333,7 +522,8 @@ fn manifest_is_proc_macro(manifest: &str) -> bool {
     false
 }
 
-/// Load the stored prior record for `package`, when one is on file.
+/// Load the stored prior record for `(package, version)`, when one is on
+/// file.
 ///
 /// # Errors
 ///
@@ -342,8 +532,9 @@ fn manifest_is_proc_macro(manifest: &str) -> bool {
 pub(crate) fn load_prior(
     records: &mut FileStore,
     package: &str,
+    version: &str,
 ) -> Result<Option<ProcMacroPrior>, DriverError> {
-    let key = proc_macro_prior_key(package);
+    let key = proc_macro_prior_key(package, version);
     let Some((tag, bytes)) = records.get(&key)? else {
         return Ok(None);
     };
@@ -360,7 +551,8 @@ pub(crate) fn load_prior(
         .map_err(|error| DriverError::Io(format!("the proc-macro prior for {package}: {error}")))
 }
 
-/// Store the prior record for `package` under its fixed-address key.
+/// Store the prior record for `(package, version)` under its fixed-address
+/// key.
 ///
 /// # Errors
 ///
@@ -368,9 +560,10 @@ pub(crate) fn load_prior(
 pub(crate) fn store_prior(
     records: &mut FileStore,
     package: &str,
+    version: &str,
     prior: &ProcMacroPrior,
 ) -> Result<(), DriverError> {
-    let key = proc_macro_prior_key(package);
+    let key = proc_macro_prior_key(package, version);
     let bytes = prior.encode();
     // The record's key is its fixed address, not its content; the store
     // accepts a manifest under any key (it is not content-addressed).
@@ -434,7 +627,7 @@ pub(crate) fn execute(
     exec: &ProcMacroExec<'_>,
     arena: &mut MappedStore,
 ) -> Result<ProcMacroRun, DriverError> {
-    let host_dylib = host_dylib_path(exec.smelt_dir, &plan.package);
+    let host_dylib = host_dylib_path(exec.smelt_dir, &plan.crate_name, &plan.version);
 
     // The decision layer (§3.1): the prior's recorded reads against the
     // current source content. No prior ⇒ the first run must execute to
@@ -536,6 +729,7 @@ pub(crate) fn execute(
     };
     let outcome = ProcMacroOutcome {
         package: plan.package.clone(),
+        version: plan.version.clone(),
         ran,
         hit,
         key,
@@ -589,9 +783,12 @@ fn compile_dylib(
     // normalized lookup and the served read joins the ledger.
     let job = Job {
         args: vec![
-            "--edition=2021".to_owned(),
+            // The edition is the crate manifest's own (W35's per-manifest
+            // rule): a registry crate's resolved edition, a member's declared
+            // one — never a guessed default.
+            format!("--edition={}", plan.edition.label()),
             "--crate-name".to_owned(),
-            plan.package.replace('-', "_"),
+            plan.crate_name.clone(),
             "--crate-type".to_owned(),
             "proc-macro".to_owned(),
             "--emit=link".to_owned(),
@@ -603,7 +800,7 @@ fn compile_dylib(
         ],
         sources: BTreeMap::from([
             (plan.source_name.clone(), plan.source_key),
-            (manifest_name_of(&plan.package), plan.manifest_key),
+            (plan.manifest_name.clone(), plan.manifest_key),
         ]),
         outputs: vec![host_dylib.to_path_buf()],
         plugin: None,
@@ -693,10 +890,12 @@ fn take_raw<'a>(bytes: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [
 /// key joined into the consumer's `Source` read-list group (§3.1 "every read
 /// ... becomes part of the result's key" — the consumer's read of the macro
 /// dylib is a read the result key must fold in, exactly like a dependency
-/// rlib). The crate name is the `-`→`_`-normalized stem rustc binds under.
+/// rlib). The name is the crate name rustc binds under (the lib target's
+/// name, dashes normalized — W36's name-keyed precedent, W42's registry
+/// crates included); normalizing an already-normalized name is a no-op.
 #[must_use]
-pub fn consumer_extern(package: &str, dylib_path: &Path) -> (String, PathBuf) {
-    (package.replace('-', "_"), dylib_path.to_path_buf())
+pub fn consumer_extern(crate_name: &str, dylib_path: &Path) -> (String, PathBuf) {
+    (crate_name.replace('-', "_"), dylib_path.to_path_buf())
 }
 
 #[cfg(test)]
@@ -727,10 +926,18 @@ mod tests {
 
     #[test]
     fn the_prior_key_is_stable_and_distinct() {
-        let a = proc_macro_prior_key("macrocrate");
-        let b = proc_macro_prior_key("othercrate");
+        let a = proc_macro_prior_key("macrocrate", "1.0.0");
+        let b = proc_macro_prior_key("othercrate", "1.0.0");
         assert_ne!(a, b, "distinct packages file under distinct slots");
-        assert_eq!(a, proc_macro_prior_key("macrocrate"), "the slot is stable");
+        assert_eq!(
+            a,
+            proc_macro_prior_key("macrocrate", "1.0.0"),
+            "the slot is stable"
+        );
+        // W42: the slot binds the resolved version — two versions of one
+        // proc-macro package never alias one prior slot.
+        let other = proc_macro_prior_key("macrocrate", "2.0.0");
+        assert_ne!(a, other, "the version is part of the slot identity");
     }
 
     #[test]
