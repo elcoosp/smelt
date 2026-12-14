@@ -151,20 +151,38 @@ fn lib_selections(dir: &Path) -> BTreeMap<String, SelectionRecord> {
     read_selections(dir)
 }
 
-/// Read the two crates' selection records from the evidence store.
-fn read_selections(dir: &Path) -> BTreeMap<String, SelectionRecord> {
+/// Read the two crates' selection records from the evidence store, under
+/// the session kind's key: the lib sessions' records ride
+/// [`smelt_cas::selection_key`] and the harness sessions' ride
+/// [`smelt_cas::harness_selection_key`] (the M1 warm-verdict fix — the
+/// harness record's bindings fold the `cfg(test)` items and must never
+/// ride the lib record's key the next run diffs against).
+fn read_selections_with(
+    dir: &Path,
+    key_of: fn(&str) -> smelt_cas::Key,
+) -> BTreeMap<String, SelectionRecord> {
     let fallbacks =
         FileStore::open(&dir.join("target/smelt/fallbacks.cas")).expect("the evidence store opens");
     let mut records = BTreeMap::new();
     for name in ["liba", "libb"] {
         let (_, bytes) = fallbacks
-            .get(&smelt_cas::selection_key(name))
+            .get(&key_of(name))
             .expect("the store probes")
             .unwrap_or_else(|| panic!("`{name}` carries a selection record (the plugin ran)"));
         let record = SelectionRecord::decode(&bytes).expect("the selection record decodes");
         records.insert(name.to_owned(), record);
     }
     records
+}
+
+/// The lib sessions' records (the changed set's current side).
+fn read_selections(dir: &Path) -> BTreeMap<String, SelectionRecord> {
+    read_selections_with(dir, smelt_cas::selection_key)
+}
+
+/// The harness sessions' records (the postings' source).
+fn read_harness_selections(dir: &Path) -> BTreeMap<String, SelectionRecord> {
+    read_selections_with(dir, smelt_cas::harness_selection_key)
 }
 
 /// Drive one real `rustc --test` session per crate with the plugin
@@ -220,7 +238,7 @@ fn harness_selections(dir: &Path) -> BTreeMap<String, SelectionRecord> {
         );
     }
     eprintln!("HARNESS SESSIONS DONE");
-    read_selections(dir)
+    read_harness_selections(dir)
 }
 
 /// The coordinator's selection inputs for the next `smelt test`: the
