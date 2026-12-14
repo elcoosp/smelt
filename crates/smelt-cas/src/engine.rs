@@ -2,11 +2,27 @@
 //! every backing buffer shares.
 //!
 //! The head is two 64-byte slots a sector apart. A commit appends a new
-//! immutable segment built from the live record set, then flips the inactive
-//! slot to point at it. The newest slot whose segment verifies is the
+//! immutable segment built from the STAGED records — the delta the cycle
+//! actually added (§5 W43's residual fix: the snapshot-per-commit format
+//! re-serialized the whole live set per commit, the measured AFTER row's
+//! dominant residual) — then flips the inactive slot to point at it. The
+//! committed chain is the tip segment plus every segment it builds on
+//! (append order); a lookup walks the chain newest-first, so a delta on
+//! top of a big base serves base records from the base and delta records
+//! from the delta. The newest slot whose claimed segment verifies is the
 //! committed generation; an older slot is served only when a newer one is
-//! torn. `verify = false` skips the slot [`Slot::decode`] CRC — the planted-bug
-//! lever the durability oracle pulls to prove the check is load-bearing.
+//! torn. `verify = false` skips the slot [`Slot::decode`] CRC — the
+//! planted-bug lever the durability oracle pulls to prove the check is
+//! load-bearing.
+//!
+//! Open and lookup honesty (§3.6 invariant 5): the chain walk validates
+//! each segment's STRUCTURE (header, footer, sorted in-bounds index) and
+//! the claimed tip's CRC32C — the slot's own claim covers every byte of
+//! the segment it names, so a rotted segment fails its claim and the
+//! store rolls back to the previous slot (committed values or absence).
+//! The whole-segment BLAKE3 digest is the build time's own check; the
+//! per-record CRC and content address re-verify at every serve, so no
+//! path serves wrong bytes whatever rots where.
 //!
 //! The arena itself sits behind the [`Backing`] seam: a [`Vec`] for the RAM
 //! backends, one §1.3 `MAP_SHARED` file mapping for the mapped store. Every
@@ -15,10 +31,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::mem::size_of;
 
 use crate::crc::crc32c;
 use crate::error::Error;
-use crate::format::{ARENA_OFF, Key, SLOT_LEN, SLOT0_OFF, SLOT1_OFF, Slot, Tag};
+use crate::format::{
+    ARENA_OFF, IndexEntry, Key, SLOT_LEN, SLOT0_OFF, SLOT1_OFF, SegHeader, Slot, Tag, align_up,
+};
 use crate::index::lookup;
 use crate::segment::{self, Record};
 
@@ -31,7 +50,7 @@ fn digest_id(digest: &[u8; 32]) -> u64 {
 
 /// Byte offset of the slot for `generation`: slot 0 at the head start, slot 1
 /// a sector later. The commit flips the inactive slot (`generation % 2`).
-fn slot_offset(generation: u64) -> usize {
+pub(crate) fn slot_offset(generation: u64) -> usize {
     if generation.is_multiple_of(2) {
         0
     } else {
@@ -41,7 +60,7 @@ fn slot_offset(generation: u64) -> usize {
 
 /// The content-addressed store contract: a map from [`Key`] to bytes.
 ///
-/// A value is served only when its head slot, tip segment, and record
+/// A value is served only when its head slot, chain segment, and record
 /// checksums all agree. Anything torn is an [`Error`], never a silent byte.
 pub trait Store {
     /// Last committed generation. Zero before the first commit.
@@ -54,7 +73,7 @@ pub trait Store {
     /// Returns [`Error::WrongBytes`] when a content-addressed tag is given a
     /// key that is not the BLAKE3 of `bytes`.
     fn insert(&mut self, key: Key, tag: u16, bytes: &[u8]) -> Result<(), Error>;
-    /// Append a cumulative segment from the live set and flip the head slot.
+    /// Append a delta segment of the staged records and flip the head slot.
     ///
     /// # Errors
     ///
@@ -77,7 +96,8 @@ pub trait Store {
     /// # Errors
     ///
     /// Returns [`Error::Torn`] when no committed generation verifies, and
-    /// [`Error::Integrity`] when the tip segment or the record checksum fails.
+    /// [`Error::Integrity`] when the chain segment or the record checksum
+    /// fails.
     fn get(&self, key: &Key) -> Result<Option<(u16, Vec<u8>)>, Error>;
     /// Drop historical segments, keeping only the live tip. Returns the bytes
     /// reclaimed from the mapping.
@@ -184,42 +204,44 @@ impl Backing for VecBacking {
     }
 }
 
-/// The parsed tip's cached identity and verified index (§5 W43): before
-/// the cache, every `get`/`contains`/`len` re-ran the whole-segment
-/// digest and CRC verify (`segment::parse`) — the measured BEFORE row paid
-/// a full-segment pass per ingested file and per record load, the
-/// dominant phase of a warm cycle that rebuilds one unit. The cache holds
-/// the verified index; every access re-decodes both head slots (64 bytes
-/// each) and compares them with the bytes the cache was built from, so a
-/// torn slot, a flip the cache never saw, or a rewrite that moved the
-/// segment falls back to the full verify — the tear controls keep their
-/// teeth (the planted-bug lever rides the slot decode, not this cache).
+/// One link of the committed chain (§5 W43's residual fix): a segment the
+/// claimed tip builds on, with its structurally validated index. The delta
+/// commits append one link each; the compaction flattens the chain back to
+/// one snapshot link.
+#[derive(Clone, Debug)]
+struct ChainLink {
+    /// The segment's offset in the arena.
+    offset: usize,
+    /// The segment's byte length (the payload window `payload` reads).
+    seg_len: usize,
+    /// The segment's index (owned, so lookups borrow nothing but the arena).
+    index: Vec<IndexEntry>,
+}
+
+/// The committed chain's cached view (§5 W43): the newest-first links and
+/// the raw head-slot bytes the cache was built from. Every access re-decodes
+/// both head slots (64 bytes each) and compares them with the cache's, so a
+/// torn slot, a flip the cache never saw, or a rewrite that moved the chain
+/// falls back to the structural walk — the tear controls keep their teeth
+/// (the planted-bug lever rides the slot decode, not this cache).
 #[derive(Debug)]
 struct TipCache {
     /// The raw head-slot bytes the cache was built from.
     slot0: [u8; SLOT_LEN],
     slot1: [u8; SLOT_LEN],
-    /// The arena length at build time (a compact/collect rewrite moves
-    /// the segment without touching the active slot's bytes).
+    /// The arena length at build time (a compact/collect rewrite moves the
+    /// chain without touching the active slot's bytes).
     arena_len: usize,
-    /// The committed segment's offset in the arena.
-    offset: usize,
-    /// The segment's byte length (the payload window `payload` reads).
-    seg_len: usize,
-    /// The verified index, owned so lookups borrow nothing but the arena.
-    index: Vec<crate::format::IndexEntry>,
+    /// The chain's links, newest first.
+    links: Vec<ChainLink>,
 }
 
-/// A served view of the committed tip: the segment window and the cached
-/// verified index, borrowed from the engine for the lookup's lifetime.
+/// A served view of the committed chain, borrowed from the engine for the
+/// lookup's lifetime.
 struct TipView<'a> {
-    /// The committed segment's offset in the arena.
-    offset: usize,
-    /// The segment's byte length.
-    seg_len: usize,
-    /// The verified index (the cache's owned copy).
-    index: std::cell::Ref<'a, Vec<crate::format::IndexEntry>>,
-    /// The arena bytes the segment lives in.
+    /// The chain's links, newest first (the cache's owned copy).
+    links: std::cell::Ref<'a, Vec<ChainLink>>,
+    /// The arena bytes the segments live in.
     arena: &'a [u8],
 }
 
@@ -228,21 +250,29 @@ struct TipView<'a> {
 pub(crate) struct Engine {
     /// The head plus the segment arena.
     pub arena: Box<dyn Backing>,
-    /// Cumulative live record set, keyed for sorted segment builds.
+    /// Cumulative live record set, keyed for sorted segment builds: the
+    /// merged view across the chain. The unchanged-insert guard, the
+    /// concurrent-writer merge, the collection, and the compaction read it;
+    /// served bytes never come from here — they come from the chain's
+    /// segments, so a torn payload is refused at serve time.
     pub live: BTreeMap<Key, (u16, Vec<u8>)>,
+    /// Records staged since the last commit — the delta's source (§5 W43's
+    /// residual fix): a commit appends ONLY these bytes, not the whole live
+    /// set the snapshot-per-commit format re-serialized.
+    pub(crate) staged: BTreeMap<Key, (u16, Vec<u8>)>,
     /// Last committed generation. Zero before the first commit.
     pub generation: u64,
     pub sealed: bool,
     /// `false` skips the slot CRC — the planted-bug control.
     pub verify: bool,
-    /// Records staged since the last commit whose (tag, bytes) the live
-    /// set does not already carry — the no-change commit's guard (§5
-    /// W43: the warm cycle's post-ingest commit staged only records the
-    /// tip already had, yet built a full cumulative segment and flipped
-    /// a slot for it).
-    pub(crate) staged_new: u64,
-    /// The parsed tip cache (see [`TipCache`]); `None` before the first
-    /// verify parse and after every arena rewrite.
+    /// Whether the last rewrite (compaction, collection) replaced the
+    /// arena: the file store's next persist must replace the whole file
+    /// instead of appending the delta (the arena's prefix no longer is
+    /// the file's prefix). Cleared by the persist that lands the
+    /// rewritten arena.
+    pub(crate) arena_rewritten: std::cell::Cell<bool>,
+    /// The parsed chain cache; `None` before the first walk and after every
+    /// arena rewrite or slot flip this engine did not itself cache.
     tip_cache: std::cell::RefCell<Option<TipCache>>,
 }
 
@@ -252,16 +282,18 @@ impl Engine {
         Self {
             arena: Box::new(VecBacking::new()),
             live: BTreeMap::new(),
+            staged: BTreeMap::new(),
             generation: 0,
             sealed: false,
             verify,
-            staged_new: 0,
+            arena_rewritten: std::cell::Cell::new(false),
             tip_cache: std::cell::RefCell::new(None),
         }
     }
 
-    /// Reopen a store from its serialized mapping. The tip segment repopulates
-    /// the live set; a head with no verifying slot reopens empty.
+    /// Reopen a store from its serialized mapping. The committed chain
+    /// repopulates the live set (each record's CRC and content address
+    /// verified as it enters); a head with no verifying slot reopens empty.
     ///
     /// # Errors
     ///
@@ -288,21 +320,42 @@ impl Engine {
         let mut engine = Self {
             arena,
             live: BTreeMap::new(),
+            staged: BTreeMap::new(),
             generation: 0,
             sealed: false,
             verify,
-            staged_new: 0,
+            arena_rewritten: std::cell::Cell::new(false),
             tip_cache: std::cell::RefCell::new(None),
         };
-        if let Some((off, slot)) = engine.committed_tip()? {
+        if let Some((links, slot)) = engine.committed_chain()? {
             engine.generation = slot.generation;
-            let parsed = segment::parse(engine.arena.as_slice(), off)?;
-            for entry in parsed.index {
-                let (tag, bytes) = segment::payload(parsed.bytes, entry)?;
-                engine
-                    .live
-                    .insert(Key::from_bytes(entry.key), (tag, bytes.to_vec()));
+            // The live set, OLDEST link first so the newest record wins
+            // (the links are stored newest-first — the certificate rewrite's
+            // base copy must not overwrite the delta's answer in the map
+            // the unchanged-insert guard, the merge, and the collection
+            // read). Each record's CRC and content address verified as it
+            // enters (the open-time integrity the serve path relies on).
+            let arena = engine.arena.as_slice();
+            for link in links.iter().rev() {
+                let segment_bytes = &arena[link.offset..link.offset + link.seg_len];
+                for entry in &link.index {
+                    let (tag, bytes) = segment::payload(segment_bytes, entry)?;
+                    engine
+                        .live
+                        .insert(Key::from_bytes(entry.key), (tag, bytes.to_vec()));
+                }
             }
+            let cache = TipCache {
+                slot0: engine.arena.as_slice()[SLOT0_OFF..SLOT0_OFF + SLOT_LEN]
+                    .try_into()
+                    .expect("the slot is SLOT_LEN bytes"),
+                slot1: engine.arena.as_slice()[SLOT1_OFF..SLOT1_OFF + SLOT_LEN]
+                    .try_into()
+                    .expect("the slot is SLOT_LEN bytes"),
+                arena_len: engine.arena.as_slice().len(),
+                links,
+            };
+            *engine.tip_cache.borrow_mut() = Some(cache);
         }
         Ok(engine)
     }
@@ -347,7 +400,7 @@ impl Engine {
                 *staged_tag == tag && staged_bytes.as_slice() == bytes
             });
         if !unchanged {
-            self.staged_new += 1;
+            self.staged.insert(key, (tag, bytes.to_vec()));
         }
         self.live.insert(key, (tag, bytes.to_vec()));
         Ok(())
@@ -357,29 +410,25 @@ impl Engine {
         if self.sealed {
             return Err(Error::Sealed);
         }
-        // The no-change commit (§5 W43): nothing staged that the live set
-        // did not already carry — no segment, no slot flip, no generation
-        // bump. The warm cycle's post-ingest commit (and any caller that
-        // re-commits an unchanged set) answered "already built" by
-        // building a full cumulative segment for it; the durable tip is
-        // already the answer, and rewriting it is the cost the row
-        // measured. Uncommitted work was never durable (§2.3.2) — there
-        // is none here by construction.
-        if self.staged_new == 0 {
+        // The no-change commit (§5 W43): nothing staged — no segment, no
+        // slot flip, no generation bump. The warm cycle's post-ingest
+        // commit (and any caller that re-commits an unchanged set) answered
+        // "already built" by building a full segment for it; the durable
+        // tip is already the answer, and rewriting it is the cost the row
+        // measured. Uncommitted work was never durable (§2.3.2) — there is
+        // none here by construction.
+        if self.staged.is_empty() {
             return Ok(self.generation);
         }
         let started = std::time::Instant::now();
-        // The snapshot-per-commit segment format grows the mapping by one
-        // live-set image per commit; §2.2.6's watermark shape bounds it —
-        // when the history outgrows four live sets (and at least a floor
-        // the small stores of M0's gates never reach), the mapping is
-        // rewritten to its committed tip before the next append, so a long
-        // build's mapping stays bounded by the records it carries. Staged
-        // records live in `self.live` across the rewrite and join the next
-        // segment; uncommitted work was never durable (§2.3.2). W14's
-        // CORPUS-50 build — fifty front-end commits against a growing
-        // evidence set — is the first workload the unbounded history
-        // bites: the arena ended such a build at 13× its live bytes.
+        // The delta-per-commit chain grows the mapping by one staged-set
+        // image per commit; §2.2.6's watermark shape bounds it — when the
+        // history outgrows four live sets (and at least a floor the small
+        // stores of M0's gates never reach), the mapping is rewritten to
+        // one flattened snapshot before the next append, so a long build's
+        // mapping stays bounded by the records it carries. Staged records
+        // live in `self.staged` across the rewrite and join the next delta;
+        // uncommitted work was never durable (§2.3.2).
         let live_bytes: usize = self
             .live
             .values()
@@ -390,7 +439,7 @@ impl Engine {
             self.compact()?;
         }
         let records: Vec<Record<'_>> = self
-            .live
+            .staged
             .iter()
             .map(|(key, (tag, bytes))| Record {
                 key: *key,
@@ -432,7 +481,55 @@ impl Engine {
         let arena = self.arena.as_mut_slice();
         arena[slot_off..slot_off + encoded.len()].copy_from_slice(&encoded);
         self.generation = new_gen;
-        self.staged_new = 0;
+        // The delta's link joins the chain cache (§5 W43's residual fix):
+        // the commit hands the cache the index it just built — no re-walk,
+        // no re-parse. A cache a tear or a rewrite invalidated rebuilds
+        // through the structural walk on the next access.
+        let slot0: [u8; SLOT_LEN] = arena[SLOT0_OFF..SLOT0_OFF + SLOT_LEN]
+            .try_into()
+            .expect("the slot is SLOT_LEN bytes");
+        let slot1: [u8; SLOT_LEN] = arena[SLOT1_OFF..SLOT1_OFF + SLOT_LEN]
+            .try_into()
+            .expect("the slot is SLOT_LEN bytes");
+        let fresh = self
+            .tip_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|cached| cached.slot0 == slot0 && cached.slot1 == slot1);
+        if fresh {
+            // The delta PREPENDS: the chain's links are newest-first, so a
+            // key the delta re-states (the certificate rewrite's shape) is
+            // resolved from the delta, never from the base's stale copy.
+            let links = std::iter::once(ChainLink {
+                offset: arena.len() - built.bytes.len(),
+                seg_len: built.bytes.len(),
+                index: built.index,
+            })
+            .chain(
+                self.tip_cache
+                    .borrow()
+                    .as_ref()
+                    .expect("the fresh cache holds")
+                    .links
+                    .iter()
+                    .cloned(),
+            )
+            .collect::<Vec<ChainLink>>();
+            *self.tip_cache.borrow_mut() = Some(TipCache {
+                slot0,
+                slot1,
+                arena_len: arena.len(),
+                links,
+            });
+        } else {
+            // The cache was absent or stale: the next access rebuilds it
+            // through the structural walk. Clear it so the compare never
+            // serves a stale chain.
+            *self.tip_cache.borrow_mut() = None;
+        }
+        // The delta landed: its staged records are durable in the segment —
+        // the next commit stages only what arrives from here.
+        self.staged.clear();
         Ok(new_gen)
     }
 
@@ -461,19 +558,26 @@ impl Engine {
 
     /// Flip one payload byte of the key's committed record, inside the
     /// segment (the slot bytes stay intact). The planted-bug lever for the
-    /// cached tip's per-record guarantee: the serve-time record CRC must
+    /// chain's per-record guarantee: the serve-time record CRC must
     /// refuse the bytes, cache or no cache (§3.6 invariant 5).
     pub(crate) fn tear_record_payload(&mut self, key: &Key) {
         let start = {
             let Ok(Some(view)) = self.cached_tip() else {
                 return;
             };
-            let Some(idx) = lookup(&view.index, key) else {
-                return;
-            };
-            let entry = view.index[idx];
-            let (relative, _) = crate::format::unpack_place(entry.place);
-            view.offset + usize::try_from(relative).unwrap_or(usize::MAX)
+            let mut found = None;
+            for link in view.links.iter() {
+                if let Some(idx) = lookup(&link.index, key) {
+                    let entry = link.index[idx];
+                    let (relative, _) = crate::format::unpack_place(entry.place);
+                    found = Some(link.offset + usize::try_from(relative).unwrap_or(usize::MAX));
+                    break;
+                }
+            }
+            match found {
+                Some(start) => start,
+                None => return,
+            }
         };
         let arena = self.arena.as_mut_slice();
         if start < arena.len() {
@@ -485,38 +589,59 @@ impl Engine {
         let Some(view) = self.cached_tip()? else {
             return Ok(false);
         };
-        Ok(lookup(&view.index, key).is_some())
+        Ok(view
+            .links
+            .iter()
+            .any(|link| lookup(&link.index, key).is_some()))
     }
 
     pub(crate) fn get(&self, key: &Key) -> Result<Option<(u16, Vec<u8>)>, Error> {
         let Some(view) = self.cached_tip()? else {
             return Ok(None);
         };
-        let Some(idx) = lookup(&view.index, key) else {
-            return Ok(None);
-        };
-        let entry = &view.index[idx];
-        let segment_bytes = &view.arena[view.offset..view.offset + view.seg_len];
-        // `payload` re-verifies the record CRC and the content address at
-        // serve time — every served byte's integrity holds regardless of
-        // the cached index (§3.6 invariant 5: never wrong bytes).
-        segment::payload(segment_bytes, entry)
-            .map(|(tag, bytes)| (tag, bytes.to_vec()))
-            .map(Some)
+        // Newest link first: a delta record wins over a base record with the
+        // same key (the certificate rewrite's shape).
+        for link in view.links.iter() {
+            let Some(idx) = lookup(&link.index, key) else {
+                continue;
+            };
+            let entry = &link.index[idx];
+            let segment_bytes = &view.arena[link.offset..link.offset + link.seg_len];
+            // `payload` re-verifies the record CRC and the content address at
+            // serve time — every served byte's integrity holds regardless of
+            // the cached index (§3.6 invariant 5: never wrong bytes).
+            return segment::payload(segment_bytes, entry)
+                .map(|(tag, bytes)| (tag, bytes.to_vec()))
+                .map(Some);
+        }
+        Ok(None)
     }
 
     pub(crate) fn len(&self) -> usize {
+        // The COMMITTED generation's record count, not the RAM live set: a
+        // torn slot rolls the served chain back to the prior generation,
+        // and this probe must roll back with it (the mmap_arena rollback
+        // control pins exactly that). Distinct keys across the chain's
+        // links — a delta that re-states a base key counts once.
         match self.cached_tip() {
-            Ok(Some(view)) => view.index.len(),
+            Ok(Some(view)) => {
+                let mut keys = std::collections::BTreeSet::new();
+                for link in view.links.iter() {
+                    for entry in &link.index {
+                        keys.insert(entry.key);
+                    }
+                }
+                keys.len()
+            }
             _ => 0,
         }
     }
 
-    /// The committed tip through the cache (§5 W43). The head slots (64
+    /// The committed chain through the cache (§5 W43). The head slots (64
     /// bytes each) and the arena length are re-read on every access and
     /// compared with what the cache was built from; any mismatch — a torn
-    /// slot, a flipped generation, a rewrite that moved the segment —
-    /// falls back to the full verify scan and repopulates the cache. The
+    /// slot, a flipped generation, a rewrite that moved the chain —
+    /// falls back to the structural walk and repopulates the cache. The
     /// segment bytes themselves are immutable once written (commits
     /// append), so a cache hit serves the same verified view.
     fn cached_tip(&self) -> Result<Option<TipView<'_>>, Error> {
@@ -533,45 +658,29 @@ impl Engine {
             && cached.slot1.as_slice() == slot1
             && cached.arena_len == arena_len
         {
-            let (offset, seg_len) = (cached.offset, cached.seg_len);
             let cache = self.tip_cache.borrow();
             return Ok(Some(TipView {
-                offset,
-                seg_len,
-                index: std::cell::Ref::map(cache, |cache| {
-                    &cache.as_ref().expect("the cache holds").index
+                links: std::cell::Ref::map(cache, |cache| {
+                    &cache.as_ref().expect("the cache holds").links
                 }),
                 arena,
             }));
         }
-        let Some((off, _slot)) = self.committed_tip()? else {
+        let Some((links, _slot)) = self.committed_chain()? else {
             *self.tip_cache.borrow_mut() = None;
             return Ok(None);
         };
-        let parse_started = std::time::Instant::now();
-        let parsed = segment::parse(arena, off)?;
-        crate::stats::add_us(
-            crate::stats::SEGMENT_PARSE,
-            crate::stats::elapsed_us(parse_started.elapsed()),
-        );
-        crate::stats::add_bytes(crate::stats::SEGMENT_PARSE, parsed.bytes.len() as u64);
-        crate::stats::bump(crate::stats::SEGMENT_PARSE);
         let cache = TipCache {
             slot0: slot0.try_into().expect("the slot is SLOT_LEN bytes"),
             slot1: slot1.try_into().expect("the slot is SLOT_LEN bytes"),
             arena_len,
-            offset: off,
-            seg_len: parsed.bytes.len(),
-            index: parsed.index.to_vec(),
+            links,
         };
-        let seg_len = cache.seg_len;
         *self.tip_cache.borrow_mut() = Some(cache);
         let cache = self.tip_cache.borrow();
         Ok(Some(TipView {
-            offset: off,
-            seg_len,
-            index: std::cell::Ref::map(cache, |cache| {
-                &cache.as_ref().expect("the cache holds").index
+            links: std::cell::Ref::map(cache, |cache| {
+                &cache.as_ref().expect("the cache holds").links
             }),
             arena,
         }))
@@ -589,22 +698,40 @@ impl Engine {
         Ok(compacted_len)
     }
 
+    /// Flatten the chain to one snapshot: the merged live set re-serializes
+    /// into a single segment, the mapping takes exactly those bytes, and
+    /// the active slot re-encodes against the new segment at the SAME
+    /// generation (compaction is not a commit). The chain's cached view is
+    /// dropped — the next access walks the flattened arena.
     fn compact_inner(&mut self) -> Result<usize, Error> {
         self.tip_cache.borrow_mut().take();
-        let Some(parsed) = self.tip()? else {
+        if self.generation == 0 || self.live.is_empty() {
             return Ok(0);
-        };
-        let mut compacted = vec![0_u8; ARENA_OFF + parsed.bytes.len()];
-        compacted[ARENA_OFF..ARENA_OFF + parsed.bytes.len()].copy_from_slice(parsed.bytes);
+        }
+        let survivors: Vec<Record<'_>> = self
+            .live
+            .iter()
+            .map(|(key, (tag, bytes))| Record {
+                key: *key,
+                tag: *tag,
+                bytes: bytes.as_slice(),
+            })
+            .collect();
+        let built = segment::build(&survivors)?;
+        let mut compacted = vec![0_u8; ARENA_OFF];
+        compacted.extend_from_slice(&built.bytes);
         let slot_off = slot_offset(self.generation);
-        let active = self
-            .arena
-            .as_slice()
-            .get(slot_off..slot_off + SLOT_LEN)
-            .ok_or(Error::Truncated)?;
-        compacted[slot_off..slot_off + SLOT_LEN].copy_from_slice(active);
+        let slot = Slot {
+            generation: self.generation,
+            seg_id: digest_id(&built.digest),
+            seg_len: u64::try_from(built.bytes.len()).map_err(|_| Error::Overflow)?,
+            seg_crc: built.crc,
+        };
+        let encoded = slot.encode();
+        compacted[slot_off..slot_off + SLOT_LEN].copy_from_slice(&encoded);
         let reclaimed = self.arena.as_slice().len().saturating_sub(compacted.len());
         self.arena.replace(compacted)?;
+        self.arena_rewritten.set(true);
         Ok(reclaimed)
     }
 
@@ -613,6 +740,7 @@ impl Engine {
         // its staged set (filtered) and its (empty) arena.
         self.tip_cache.borrow_mut().take();
         self.live.retain(|key, _| keep.contains(key));
+        self.staged.retain(|key, _| keep.contains(key));
         if self.generation == 0 {
             return Ok(0);
         }
@@ -639,25 +767,47 @@ impl Engine {
             seg_crc: built.crc,
         };
         let encoded = slot.encode();
-        arena[slot_off..slot_off + encoded.len()].copy_from_slice(&encoded);
+        arena[slot_off..slot_off + SLOT_LEN].copy_from_slice(&encoded);
         let reclaimed = before.saturating_sub(arena.len());
         self.arena.replace(arena)?;
+        self.arena_rewritten.set(true);
         Ok(reclaimed)
     }
 
-    /// Parsed tip segment, or `None` when the store has no verifying slot.
-    fn tip(&self) -> Result<Option<segment::Parsed<'_>>, Error> {
-        let Some((off, _slot)) = self.committed_tip()? else {
-            return Ok(None);
-        };
-        segment::parse(self.arena.as_slice(), off).map(Some)
-    }
-
-    /// The highest-generation slot whose segment verifies, with its offset.
-    fn committed_tip(&self) -> Result<Option<(usize, Slot)>, Error> {
+    /// The committed chain, newest link last (append order), with the slot
+    /// that claimed it. The walk validates each segment's structure (header,
+    /// footer, sorted in-bounds index — no payload bytes read) and the
+    /// claimed tip's CRC32C — the slot's own claim over every byte it names.
+    /// The highest-generation slot whose claim verifies wins; a slot that
+    /// decodes but claims nothing verifying is the tear the rollback rule
+    /// answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Torn`] when a slot decodes but no segment matches it.
+    fn committed_chain(&self) -> Result<Option<(Vec<ChainLink>, Slot)>, Error> {
+        let arena = self.arena.as_slice();
+        // The structural walk, oldest → newest. A segment whose structure
+        // fails ends the walk: the bytes past it were never the tip of a
+        // claim that verifies (the appended-but-unflipped tail §2.2.1
+        // treats as absent).
+        let mut walked: Vec<ChainLink> = Vec::new();
+        let mut off = ARENA_OFF;
+        while off + size_of::<SegHeader>() <= arena.len() {
+            let Ok(parsed) = segment::parse_structure(arena, off) else {
+                break;
+            };
+            crate::stats::add_bytes(crate::stats::SEGMENT_PARSE, parsed.len as u64);
+            crate::stats::bump(crate::stats::SEGMENT_PARSE);
+            walked.push(ChainLink {
+                offset: off,
+                seg_len: parsed.len,
+                index: parsed.index.to_vec(),
+            });
+            off = align_up(off + parsed.len, 16)?;
+        }
         let mut best: Option<(usize, Slot)> = None;
         let mut decoded_any = false;
-        let arena = self.arena.as_slice();
         for slot_off in [SLOT0_OFF, SLOT1_OFF] {
             let Some(raw) = arena.get(slot_off..slot_off + SLOT_LEN) else {
                 continue;
@@ -666,33 +816,176 @@ impl Engine {
                 continue;
             };
             decoded_any = true;
-            let Some(off) = find_segment(arena, slot.seg_id, slot.seg_len, slot.seg_crc) else {
+            // The claim: a walked segment of the claimed length whose CRC32C
+            // is the slot's — the claim covers every byte, so a rotted
+            // segment never matches and the slot rolls back.
+            let claimed = walked.iter().enumerate().find(|(_, link)| {
+                u64::try_from(link.seg_len).is_ok_and(|len| len == slot.seg_len)
+                    && crc32c(&arena[link.offset..link.offset + link.seg_len]) == slot.seg_crc
+            });
+            let Some((position, _link)) = claimed else {
                 continue;
             };
             match best {
                 Some((_, prior)) if prior.generation >= slot.generation => {}
-                _ => best = Some((off, slot)),
+                _ => best = Some((position, slot)),
             }
         }
-        if best.is_none() && decoded_any && arena.len() > ARENA_OFF {
-            return Err(Error::Torn);
+        let Some((position, slot)) = best else {
+            if decoded_any && arena.len() > ARENA_OFF {
+                return Err(Error::Torn);
+            }
+            return Ok(None);
+        };
+        let mut links = walked;
+        links.truncate(position + 1);
+        links.reverse();
+        Ok(Some((links, slot)))
+    }
+
+    /// Adopt a concurrent writer's appended tail (§2.2.1's re-read head, the
+    /// watermark-bounded shape the file store drives): the file's head slots
+    /// replace this engine's, the appended bytes join the arena, the chain
+    /// rebuilds against the adopted claims, and the records the adopted
+    /// links carry join `live` UNSTAGED — they are durable in the file
+    /// already, so this engine's next delta must not re-serialize them.
+    /// This engine's generation becomes the file's newest so the next slot
+    /// flip lands on the right parity.
+    ///
+    /// # Errors
+    ///
+    /// Returns the walk's or the served records' integrity errors.
+    pub(crate) fn adopt_appended(
+        &mut self,
+        slot0: &[u8; SLOT_LEN],
+        slot1: &[u8; SLOT_LEN],
+        tail: &[u8],
+    ) -> Result<(), Error> {
+        self.tip_cache.borrow_mut().take();
+        {
+            let arena = self.arena.as_mut_slice();
+            arena[SLOT0_OFF..SLOT0_OFF + SLOT_LEN].copy_from_slice(slot0);
+            arena[SLOT1_OFF..SLOT1_OFF + SLOT_LEN].copy_from_slice(slot1);
         }
-        Ok(best)
+        let old_len = self.arena.as_slice().len();
+        self.arena.extend(tail)?;
+        if let Some((links, slot)) = self.committed_chain()? {
+            self.generation = slot.generation;
+            for link in links.iter().filter(|link| link.offset >= old_len) {
+                let segment_bytes = &self.arena.as_slice()[link.offset..link.offset + link.seg_len];
+                for entry in &link.index {
+                    let (tag, bytes) = segment::payload(segment_bytes, entry)?;
+                    self.live
+                        .entry(Key::from_bytes(entry.key))
+                        .or_insert((tag, bytes.to_vec()));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-/// Walks the arena for the segment whose digest prefix, length, and CRC match
-/// the slot's claim. Absent when no segment agrees.
-fn find_segment(arena: &[u8], seg_id: u64, seg_len: u64, seg_crc: u32) -> Option<usize> {
-    let end = segment::discover_end(arena);
-    let mut off = ARENA_OFF;
-    while off < end {
-        let parsed = segment::parse(arena, off).ok()?;
-        let len_matches = u64::try_from(parsed.bytes.len()).is_ok_and(|n| n == seg_len);
-        if len_matches && digest_id(&parsed.digest) == seg_id && crc32c(parsed.bytes) == seg_crc {
-            return Some(off);
+/// The delta commit (§5 W43's residual fix) and the no-change guard, at
+/// the engine's own surface.
+#[cfg(test)]
+mod delta_commit_tests {
+    use super::Engine;
+    use crate::format::{Key, Tag};
+
+    #[test]
+    fn a_delta_commit_appends_only_the_staged_records() {
+        let mut engine = Engine::new(true);
+        let mut keys = Vec::new();
+        for index in 0..40_u8 {
+            let bytes = vec![index; 2048];
+            let key = Key::of(&bytes);
+            engine
+                .insert(key, Tag::Blob.pack(false), &bytes)
+                .expect("the record inserts");
+            keys.push(key);
         }
-        off += parsed.bytes.len();
+        engine.commit().expect("the base commits");
+        let base_len = engine.arena.as_slice().len();
+
+        let one = b"the one changed record".to_vec();
+        engine
+            .insert(Key::of(&one), Tag::Blob.pack(false), &one)
+            .expect("the delta record stages");
+        engine.commit().expect("the delta commits");
+        let grew = engine.arena.as_slice().len() - base_len;
+        assert!(
+            grew < 1024,
+            "the delta commit appended {grew} bytes — the staged record's \
+             segment, not a whole live-set image"
+        );
+        // The chain serves the base records and the delta record alike.
+        let (tag, served) = engine
+            .get(&keys[7])
+            .expect("the base record serves")
+            .expect("the base record is present");
+        assert_eq!(tag, Tag::Blob.pack(false));
+        assert_eq!(served, vec![7_u8; 2048]);
+        assert_eq!(
+            engine
+                .get(&Key::of(&one))
+                .expect("the delta record serves")
+                .expect("present"),
+            (Tag::Blob.pack(false), one)
+        );
     }
-    None
+
+    /// The rewrite shape the certificate rides: a delta that re-states a
+    /// key the base already carries must serve the DELTA's bytes — the
+    /// chain lookup is newest-first, and the commit-time cache update
+    /// keeps that order (the gc's keep-set expansion read the stale
+    /// certificate exactly here).
+    #[test]
+    fn a_restated_key_serves_the_delta_copy() {
+        let mut engine = Engine::new(true);
+        let v1 = b"the certificate, first generation".to_vec();
+        let key = Key::of(&v1);
+        engine
+            .insert(key, Tag::Blob.pack(false), &v1)
+            .expect("the base record inserts");
+        engine.commit().expect("the base commits");
+
+        let v2 = b"the certificate, second generation, longer body".to_vec();
+        engine
+            .insert(key, Tag::Certificate.pack(false), &v2)
+            .expect("the delta record stages");
+        engine.commit().expect("the delta commits");
+
+        let (tag, served) = engine
+            .get(&key)
+            .expect("the record serves")
+            .expect("the record is present");
+        assert_eq!(tag, Tag::Certificate.pack(false));
+        assert_eq!(served, v2, "the newest copy wins the lookup");
+    }
+
+    #[test]
+    fn a_no_change_commit_still_appends_nothing() {
+        let mut engine = Engine::new(true);
+        let bytes = b"the record".to_vec();
+        let key = Key::of(&bytes);
+        engine
+            .insert(key, Tag::Blob.pack(false), &bytes)
+            .expect("the record inserts");
+        engine.commit().expect("the base commits");
+        let generation = engine.generation;
+        let len = engine.arena.as_slice().len();
+        engine
+            .insert(key, Tag::Blob.pack(false), &bytes)
+            .expect("the re-stage answers");
+        assert_eq!(
+            engine.commit().expect("the no-change commit answers"),
+            generation,
+            "the generation does not move"
+        );
+        assert_eq!(
+            engine.arena.as_slice().len(),
+            len,
+            "the arena does not grow"
+        );
+    }
 }
