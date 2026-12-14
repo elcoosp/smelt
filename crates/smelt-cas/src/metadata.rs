@@ -234,6 +234,15 @@ pub const METADATA_LABEL: &str = "smelt metadata 1";
 /// touched the disk supply.
 pub const METADATA_SERVE_LABEL: &str = "smelt metadata serve 1";
 
+/// The domain label under which the live bridge journals one CAS serve's
+/// running count (§5 W45's per-cycle breakdown): the record's payload is
+/// the little-endian u64 number of serves the bridge performed for the
+/// path, incremented at every serve — the per-cycle delta IS the
+/// dep-metadata traffic that cycle. Beside the serve journal (whose
+/// record is latest-wins and cannot count), this is what the probe's
+/// per-cycle row reads.
+pub const METADATA_SERVE_COUNT_LABEL: &str = "smelt metadata serve count 1";
+
 /// The record address a dependency's committed metadata lives under.
 #[must_use]
 pub fn metadata_key(rlib_path: &Path) -> Key {
@@ -245,6 +254,16 @@ pub fn metadata_key(rlib_path: &Path) -> Key {
 pub fn metadata_serve_key(rlib_path: &Path) -> Key {
     Key::domain(
         METADATA_SERVE_LABEL,
+        &[rlib_path.as_os_str().as_encoded_bytes()],
+    )
+}
+
+/// The journal address one dependency path's CAS serve count is recorded
+/// under (§5 W45).
+#[must_use]
+pub fn metadata_serve_count_key(rlib_path: &Path) -> Key {
+    Key::domain(
+        METADATA_SERVE_COUNT_LABEL,
         &[rlib_path.as_os_str().as_encoded_bytes()],
     )
 }
