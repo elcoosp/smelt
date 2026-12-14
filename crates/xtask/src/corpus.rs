@@ -517,6 +517,62 @@ pub fn materialize(source: &SourceRef, out: &Path) -> Result<Materialization, Co
     })
 }
 
+/// The registry closure's fetch edge (§5 W44): `cargo fetch --locked`
+/// over the materialized corpus's own lockfile — the real cargo edge (the
+/// sparse index queries and the `.crate` downloads of the lock's EXACT
+/// pinned versions, then cargo's own extraction into
+/// `$CARGO_HOME/registry/src`), never a neighbor version and never a
+/// fabricated cache entry. The lock is the source of truth; a refused
+/// fetch (an offline runner, an unreachable index) leaves the cache
+/// untouched and the caller records the honest not-run.
+///
+/// # Errors
+///
+/// Returns [`CorpusError::Io`] when the cargo spawn fails or the fetch
+/// exits nonzero, with the stderr tail named.
+pub fn fetch_registry_closure(root: &Path) -> Result<(), CorpusError> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let output = Command::new(&cargo)
+        .args(["fetch", "--locked"])
+        .current_dir(root)
+        .output()
+        .map_err(|error| CorpusError::Io(format!("cargo fetch: {error}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail = stderr.lines().rev().take(3).collect::<Vec<_>>().join(" | ");
+        return Err(CorpusError::Io(format!(
+            "cargo fetch --locked: the registry closure did not fetch: {tail}"
+        )));
+    }
+    Ok(())
+}
+
+/// Record the registry-closure fetch outcome in the materialization's
+/// receipt: the field lands right after the opening brace, keeping the
+/// receipt one JSON object line (`receipt_field` reads it back the same
+/// way). A receipt without the field predates the W44 fetch edge.
+///
+/// # Errors
+///
+/// Returns [`CorpusError::Io`] when the receipt is missing or the
+/// rewrite fails, with the path named.
+pub fn record_registry_fetch(root: &Path, outcome: &str) -> Result<(), CorpusError> {
+    let receipt_path = root.join(RECEIPT_NAME);
+    let text = fs::read_to_string(&receipt_path)
+        .map_err(|error| CorpusError::Io(format!("{}: {error}", receipt_path.display())))?;
+    let text = text.trim_end();
+    if !text.starts_with('{') || receipt_field(text, "registry_fetch").is_some() {
+        return Err(CorpusError::Io(format!(
+            "{}: the receipt is not a fetchless JSON object line",
+            receipt_path.display()
+        )));
+    }
+    let escaped = outcome.replace('\\', "\\\\").replace('"', "\\\"");
+    let updated = format!("{{\"registry_fetch\": \"{escaped}\", {}", &text[1..]);
+    fs::write(&receipt_path, updated)
+        .map_err(|error| CorpusError::Io(format!("{}: {error}", receipt_path.display())))
+}
+
 /// Read a [`materialize`] receipt back: the commit and tree key the
 /// materialization recorded, keyed by the receipt's own field names.
 #[must_use]
