@@ -715,7 +715,6 @@ fn stage_row(stages: &mut Vec<smelt_cas::stats::PhaseRow>, name: &'static str, s
     });
 }
 
-
 /// The build engine (§1.4 steps 1–6, slice 1): ingest, decide, schedule,
 /// harvest, commit.
 ///
@@ -730,18 +729,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     let mut fixture = ingest_fixture(&request.root)?;
     stage_row(&mut stages, "ingest_manifests", started);
 
-    let smelt_dir = request.root.join("target/smelt");
-    fs::create_dir_all(&smelt_dir).map_err(|error| io_error("the build dir failed", &error))?;
-    // One out dir per profile: the rlib file name carries no profile
-    // (`lib<name>.rlib`), so dev and release builds of one root must not
-    // overwrite each other's artifact of record (§1.4's profile axis).
-    let out_dir = smelt_dir.join(match request.profile {
-        Profile::Dev => "out",
-        Profile::Release => "out-release",
-    });
-    fs::create_dir_all(&out_dir).map_err(|error| io_error("the out dir failed", &error))?;
-    let arena_path = smelt_dir.join("arena.cas");
-    let records_path = smelt_dir.join("records.cas");
+    let dirs = prepare_build_dirs(request)?;
 
     // Ingest by content: every source is hashed into the shared arena, so
     // the workers never read a source from disk (§1.4 build step 2, §2.3.3).
@@ -749,7 +737,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     // `include_str!` resolve from the CAS); W36: a scheduled unit whose
     // package is not checkout-local resolves through the lock's pinned
     // registry rows against the local cargo registry cache.
-    let mut arena = open_arena(&arena_path)?;
+    let mut arena = open_arena(&dirs.arena_path)?;
     let slice = schedule(&fixture.graph, request.profile);
     let ingest_started = Instant::now();
     let mut ingested = ingest_sources(&mut arena, &request.root, &mut fixture, &slice)?;
@@ -800,7 +788,7 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     // last generation recorded, then explain each unit against its current
     // inputs (§1.4 build step 1: "if cert==last_answer ... already built").
     let cert_started = Instant::now();
-    let mut records = open_records(&records_path)?;
+    let mut records = open_records(&dirs.records_path)?;
     let cert_key = generation_certificate_key(&request.root);
     let certificate = load_certificate(&mut records, &cert_key)?;
     let prior = load_record(&mut records, certificate.map(|cert| cert.latest))?;
@@ -809,61 +797,30 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
     let driver = request.driver.clone().unwrap_or_else(driver_binary);
     let incremental = incremental_root(&request.root);
 
-    // §3.2 W32: the build-script execution pre-pass. For each plan, decide
-    // rerun-or-reuse through `smelt_cas::drive_rerun`, compile the `build.rs`
-    // to a host binary through a real worker, spawn it as a real sandboxed
-    // process, parse its `cargo:` directives, store the `OUT_DIR` contents
-    // in the CAS, and join the `OUT_DIR` digest into the reader's sources
-    // and env. A reuse (declarations unchanged) serves the cached `OUT_DIR`
-    // from the CAS without re-spawning the script. See `run_build_scripts`.
-    let build_script_started = Instant::now();
-    let build_script_pass = run_build_scripts(
+    // §3.2 W32 + §3.1 W34: the two pre-passes — the build scripts' real
+    // spawned processes (rerun-or-reuse, `OUT_DIR` → CAS) and the
+    // proc-macro host dylibs (the expansion keys, the per-consumer
+    // externs) — run between the ingest and the build pass; see
+    // `run_prepasses`.
+    let pre_passes = run_prepasses(
         &build_script_plans,
-        &mut BuildScriptCtx {
+        &proc_macro_plans,
+        &fixture.graph,
+        &build_slice,
+        &mut PrePassCtx {
             records: &mut records,
             arena: &mut arena,
             unit_sources: &mut ingested.files,
-            graph: &fixture.graph,
-            slice: &build_slice,
             root: &request.root,
-            arena_path: &arena_path,
-            records_path: &records_path,
+            arena_path: &dirs.arena_path,
+            records_path: &dirs.records_path,
             driver: &driver,
-            smelt_dir: &smelt_dir,
+            smelt_dir: &dirs.smelt_dir,
             incremental: &incremental,
             worker_count: request.workers,
             profile: request.profile,
         },
-    )?;
-    let unit_env = build_script_pass.unit_env;
-    let build_script_outcomes = build_script_pass.outcomes;
-    stage_row(&mut stages, "build_script_pass", build_script_started);
-
-    // §3.1 W34: the proc-macro host-path execution pre-pass. For each plan,
-    // decide reuse through `smelt_cas::drive_sandbox`, compile the crate to a
-    // host proc-macro dylib through a real worker (stock rustc — the §3.1
-    // "falls back to stock rustc" clause satisfied by construction), key the
-    // expansion by content + the worker's recorded reads, and store the
-    // dylib in the CAS under its sandbox result key. The dylib's path joins
-    // the consumer crate's `--extern` table and the dylib's content key joins
-    // the consumer's `Source` read-list group (§3.1 "every read ... becomes
-    // part of the result's key"). See `run_proc_macros` for the per-plan
-    // execution and the consumer fold.
-    let proc_macro_started = Instant::now();
-    let proc_macro_pass = run_proc_macros(
-        &proc_macro_plans,
-        &mut ProcMacroCtx {
-            records: &mut records,
-            arena: &mut arena,
-            arena_path: &arena_path,
-            driver: &driver,
-            smelt_dir: &smelt_dir,
-            incremental: &incremental,
-            worker_count: request.workers,
-            root: &request.root,
-            graph: &fixture.graph,
-            slice: &build_slice,
-        },
+        &mut stages,
     )?;
 
     let pass = BuildPass {
@@ -872,16 +829,15 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         slice_units: &build_slice,
         unit_sources: &ingested.files,
         unit_primary: &ingested.primary,
-        unit_env: &unit_env,
-        unit_externs: &proc_macro_pass.unit_externs,
-        unit_macro_reads: &proc_macro_pass.unit_macro_reads,
-        out_dir: &out_dir,
+        unit_env: &pre_passes.unit_env,
+        unit_externs: &pre_passes.proc_macro_pass.unit_externs,
+        unit_macro_reads: &pre_passes.proc_macro_pass.unit_macro_reads,
+        out_dir: &dirs.out_dir,
         prior_by_unit: prior_by_unit_of(prior.as_ref()),
         plugin: request.plugin.clone().or_else(|| plugin_beside(&driver)),
     };
-    stage_row(&mut stages, "proc_macro_pass", proc_macro_started);
     let drive_started = Instant::now();
-    let answer = drive_units(&pass, &arena_path, &mut records, &mut arena)?;
+    let answer = drive_units(&pass, &dirs.arena_path, &mut records, &mut arena)?;
     stage_row(&mut stages, "drive_schedule", drive_started);
     let commit_started = Instant::now();
     let generation = commit_generation(&mut records, &cert_key, certificate, &answer.unit_records)?;
@@ -898,8 +854,8 @@ pub fn run_build(request: &BuildRequest) -> Result<BuildReport, DriverError> {
         trace: answer.trace,
         already_built: answer.already_built,
         units,
-        build_scripts: build_script_outcomes,
-        proc_macros: proc_macro_pass.outcomes,
+        build_scripts: pre_passes.build_script_outcomes,
+        proc_macros: pre_passes.proc_macro_pass.outcomes,
         phases,
     })
 }
@@ -916,16 +872,13 @@ fn assemble_breakdown(
     let mut phases = smelt_cas::stats::snapshot();
     phases.append(&mut stages);
     let count = |take: &dyn Fn(&crate::sched::SchedRun) -> bool| {
-        answer
-            .trace
-            .runs
-            .iter()
-            .filter(|run| take(run))
-            .count() as u64
+        answer.trace.runs.iter().filter(|run| take(run)).count() as u64
     };
-    let fe_sessions = count(&|run: &crate::sched::SchedRun| run.dispatched && run.phase == Phase::Fe);
-    let cg_reinvocations =
-        count(&|run: &crate::sched::SchedRun| run.dispatched && run.phase == Phase::Cg && !run.joint);
+    let fe_sessions =
+        count(&|run: &crate::sched::SchedRun| run.dispatched && run.phase == Phase::Fe);
+    let cg_reinvocations = count(&|run: &crate::sched::SchedRun| {
+        run.dispatched && run.phase == Phase::Cg && !run.joint
+    });
     let joint_sessions = count(&|run: &crate::sched::SchedRun| run.dispatched && run.joint);
     let units_reused = count(&|run: &crate::sched::SchedRun| run.reused());
     let session_walls = answer
@@ -954,6 +907,152 @@ fn assemble_breakdown(
         });
     }
     phases
+}
+
+/// The build's layout under `target/smelt/`: the build dir, the profile's
+/// out dir, and the two store paths the engine opens. One out dir per
+/// profile: the rlib file name carries no profile (`lib<name>.rlib`), so
+/// dev and release builds of one root must not overwrite each other's
+/// artifact of record (§1.4's profile axis). Extracted from [`run_build`]
+/// so the coordinator stays under the `too_many_lines` threshold (the
+/// allow-scan gate forbids inline allows).
+struct BuildDirs {
+    /// The build's `target/smelt` directory (the stores' parent).
+    smelt_dir: PathBuf,
+    /// The artifact of record's out dir (per-profile).
+    out_dir: PathBuf,
+    /// The content-addressed arena the workers serve sources from.
+    arena_path: PathBuf,
+    /// The records ledger the decision layer reads and writes.
+    records_path: PathBuf,
+}
+
+/// Create the build's directories and derive its paths.
+///
+/// # Errors
+///
+/// Propagates the directory creation failures.
+fn prepare_build_dirs(request: &BuildRequest) -> Result<BuildDirs, DriverError> {
+    let smelt_dir = request.root.join("target/smelt");
+    fs::create_dir_all(&smelt_dir).map_err(|error| io_error("the build dir failed", &error))?;
+    let out_dir = smelt_dir.join(match request.profile {
+        Profile::Dev => "out",
+        Profile::Release => "out-release",
+    });
+    fs::create_dir_all(&out_dir).map_err(|error| io_error("the out dir failed", &error))?;
+    Ok(BuildDirs {
+        arena_path: smelt_dir.join("arena.cas"),
+        records_path: smelt_dir.join("records.cas"),
+        smelt_dir,
+        out_dir,
+    })
+}
+
+/// The §3 pre-passes' result: the build-script pass's per-reader env and
+/// report outcomes, plus the proc-macro pass's externs, macro reads, and
+/// outcomes — the pieces the build pass and the report fold in.
+struct PrePasses {
+    /// The per-reader env (`OUT_DIR` for a crate whose `build.rs` ran).
+    unit_env: BTreeMap<usize, BTreeMap<String, String>>,
+    /// One outcome per package whose `build.rs` ran (or reused).
+    build_script_outcomes: Vec<BuildScriptOutcome>,
+    /// The §3.1 W34 proc-macro host-path pass result.
+    proc_macro_pass: ProcMacroPass,
+}
+
+/// The shared context the §3 pre-passes drive over: the CAS arena/records,
+/// the per-unit source table the build-script pass extends, and the spawn
+/// params both passes share. Grouped so [`run_prepasses`] stays under the
+/// `too_many_arguments` threshold without an inline allow (the allow-scan
+/// gate forbids those).
+struct PrePassCtx<'a> {
+    records: &'a mut FileStore,
+    arena: &'a mut MappedStore,
+    unit_sources: &'a mut BTreeMap<usize, Vec<(PathBuf, Key)>>,
+    root: &'a Path,
+    arena_path: &'a Path,
+    records_path: &'a Path,
+    driver: &'a Path,
+    smelt_dir: &'a Path,
+    incremental: &'a Path,
+    worker_count: usize,
+    profile: Profile,
+}
+
+/// Run the two §3 pre-passes over the ingested workspace. §3.2 W32: the
+/// build-script execution — for each plan, decide rerun-or-reuse through
+/// `smelt_cas::drive_rerun`, compile the `build.rs` to a host binary
+/// through a real worker, spawn it as a real sandboxed process, parse its
+/// `cargo:` directives, store the `OUT_DIR` contents in the CAS, and join
+/// the `OUT_DIR` digest into the reader's sources and env; a reuse
+/// (declarations unchanged) serves the cached `OUT_DIR` from the CAS
+/// without re-spawning the script (see `run_build_scripts`). §3.1 W34:
+/// the proc-macro host path — for each plan, decide reuse through
+/// `smelt_cas::drive_sandbox`, compile the crate to a host proc-macro
+/// dylib through a real worker (stock rustc — the §3.1 "falls back to
+/// stock rustc" clause satisfied by construction), key the expansion by
+/// content + the worker's recorded reads, and store the dylib in the CAS
+/// under its sandbox result key; the dylib's path joins the consumer
+/// crate's `--extern` table and the dylib's content key joins the
+/// consumer's `Source` read-list group (§3.1 "every read ... becomes part
+/// of the result's key"; see `run_proc_macros` for the per-plan execution
+/// and the consumer fold). Extracted from [`run_build`] so the coordinator
+/// stays under the `too_many_lines` threshold (the allow-scan gate forbids
+/// inline allows).
+///
+/// # Errors
+///
+/// Propagates both pre-passes' execution and ledger failures.
+fn run_prepasses(
+    build_script_plans: &BTreeMap<usize, build_script::BuildScriptPlan>,
+    proc_macro_plans: &BTreeMap<String, proc_macro::ProcMacroPlan>,
+    graph: &Graph,
+    slice: &[usize],
+    ctx: &mut PrePassCtx<'_>,
+    stages: &mut Vec<smelt_cas::stats::PhaseRow>,
+) -> Result<PrePasses, DriverError> {
+    let build_script_started = Instant::now();
+    let build_script_pass = run_build_scripts(
+        build_script_plans,
+        &mut BuildScriptCtx {
+            records: ctx.records,
+            arena: ctx.arena,
+            unit_sources: ctx.unit_sources,
+            graph,
+            slice,
+            root: ctx.root,
+            arena_path: ctx.arena_path,
+            records_path: ctx.records_path,
+            driver: ctx.driver,
+            smelt_dir: ctx.smelt_dir,
+            incremental: ctx.incremental,
+            worker_count: ctx.worker_count,
+            profile: ctx.profile,
+        },
+    )?;
+    stage_row(stages, "build_script_pass", build_script_started);
+    let proc_macro_started = Instant::now();
+    let proc_macro_pass = run_proc_macros(
+        proc_macro_plans,
+        &mut ProcMacroCtx {
+            records: ctx.records,
+            arena: ctx.arena,
+            arena_path: ctx.arena_path,
+            driver: ctx.driver,
+            smelt_dir: ctx.smelt_dir,
+            incremental: ctx.incremental,
+            worker_count: ctx.worker_count,
+            root: ctx.root,
+            graph,
+            slice,
+        },
+    )?;
+    stage_row(stages, "proc_macro_pass", proc_macro_started);
+    Ok(PrePasses {
+        unit_env: build_script_pass.unit_env,
+        build_script_outcomes: build_script_pass.outcomes,
+        proc_macro_pass,
+    })
 }
 
 /// The per-unit extra `--extern` pairs a build pass folds into a consumer's
