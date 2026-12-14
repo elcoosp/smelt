@@ -389,6 +389,12 @@ fn join_lines(lines: &[String]) -> Vec<u8> {
     text.into_bytes()
 }
 
+/// The plan's own seed: the bytes of the plan's name, `SMELT` — the
+/// generator seed the plan-shaped corpora default to (the harness's
+/// `DEFAULT_SEED`, moved beside the generator so every corpus-tier
+/// caller defaults identically).
+pub const PLAN_SEED: u64 = 0x0053_4D45_4C54;
+
 /// The §4.3 CORPUS-RG's upstream: "ripgrep at a pinned git revision".
 pub const RG_SOURCE: &str = "https://github.com/BurntSushi/ripgrep";
 
