@@ -170,6 +170,17 @@ pub enum Tag {
     /// — the key is the BLAKE3 of the executable bytes — exactly like a
     /// recorded `.rlib`.
     Binary = 18,
+    /// A crate's covered-emit record (§5, W46): the content key of the
+    /// `crate_identity_key` record the backend's full-coverage Forge emit
+    /// (the crate's `Tag::IngotIndex`) was derived alongside. Domain-keyed
+    /// by crate name; the driver's artifact-of-record gate vouches the
+    /// index against it, so a stale index never serves old code.
+    CoveredEmit = 19,
+    /// The linked-ingot binding table a fully covered unit's build exports
+    /// as the unit's artifact of record (§5, W46 — the W16 image link
+    /// consumed by the build path). Content-addressed: the key is the
+    /// BLAKE3 of the binding-table bytes, byte-identical across checkouts.
+    IngotLink = 20,
 }
 
 impl Tag {
@@ -195,6 +206,8 @@ impl Tag {
             Self::IngotIndex => 16,
             Self::Selection => 17,
             Self::Binary => 18,
+            Self::CoveredEmit => 19,
+            Self::IngotLink => 20,
         }
     }
 
@@ -228,6 +241,8 @@ impl Tag {
             16 => Self::IngotIndex,
             17 => Self::Selection,
             18 => Self::Binary,
+            19 => Self::CoveredEmit,
+            20 => Self::IngotLink,
             _ => return None,
         };
         Some((tag, executable))
