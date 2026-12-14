@@ -256,5 +256,6 @@ fn synthesized_cascade(fe_deps: &[Vec<usize>], packages: &[xtask::corpus::Packag
         runs,
         fe_cap: 2,
         fe_deps: fe_deps.to_vec(),
+        poll_commits: Vec::new(),
     }
 }
