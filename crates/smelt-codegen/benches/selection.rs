@@ -114,6 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &mut store,
             black_box(&format!("crate_{index}")),
             black_box(&record),
+            false,
         )?;
     }
     let store_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX) / 10;
