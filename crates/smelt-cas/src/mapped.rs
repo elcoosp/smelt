@@ -126,6 +126,13 @@ impl MappedStore {
     pub fn tear_active_slot_crc(&mut self) {
         self.engine.tear_active_slot_crc();
     }
+
+    /// Flip one payload byte of the key's committed record, inside the
+    /// segment (§5 W43's planted control): the serve-time record CRC must
+    /// refuse the bytes even with the tip cache warm (§3.6 invariant 5).
+    pub fn tear_record_payload(&mut self, key: &Key) {
+        self.engine.tear_record_payload(key);
+    }
 }
 
 impl Store for MappedStore {
@@ -239,16 +246,23 @@ impl Backing for MappedBacking {
     }
 
     fn sync(&self) -> Result<(), Error> {
+        let started = std::time::Instant::now();
         // SAFETY: msync flushes the live mapping's range; the pointer and
         // length are the window this backing owns.
-        if unsafe {
+        let synced = unsafe {
             libc::msync(
                 self.addr.cast::<std::ffi::c_void>(),
                 self.len,
                 libc::MS_SYNC,
             )
-        } != 0
-        {
+        };
+        crate::stats::add_us(
+            crate::stats::ARENA_MSYNC,
+            crate::stats::elapsed_us(started.elapsed()),
+        );
+        crate::stats::add_bytes(crate::stats::ARENA_MSYNC, self.len as u64);
+        crate::stats::bump(crate::stats::ARENA_MSYNC);
+        if synced != 0 {
             return Err(Error::Io(std::io::Error::last_os_error().to_string()));
         }
         Ok(())
