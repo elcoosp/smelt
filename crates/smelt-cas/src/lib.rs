@@ -135,7 +135,8 @@ pub use engine::Store;
 pub use error::Error;
 pub use fallback::{
     Backend, FallbackRecord, FallbackReport, FallbackViolation, drive_fallback, fallback_key,
-    fallback_schedule, planted_stock_ingot, planted_unrecorded, plugin_fallback_key,
+    fallback_schedule, planted_stock_ingot, planted_unrecorded, plugin_fallback_count_key,
+    plugin_fallback_key,
 };
 pub use filemap::FileStore;
 pub use forge::{
@@ -173,7 +174,7 @@ pub use ingest::{
 };
 pub use ingot::{
     CrateIngotIndex, INGOT_INDEX_LABEL, Ingot, IngotBuilder, IngotHeader, Reloc, RelocKind,
-    VERSION, aarch64, crate_ingot_index_key, x86_64,
+    VERSION, aarch64, crate_ingot_index_key, crate_ingot_write_count_key, x86_64,
 };
 pub use jobserver::{
     Grant, JobOp, JobReport, JobViolation, Jobserver, drive_jobs, jobserver_schedule,
@@ -191,7 +192,9 @@ pub use macos::{
 #[cfg(target_os = "linux")]
 pub use mapped::MappedStore;
 pub use memory::MemoryStore;
-pub use metadata::{CasMetadataLoader, MetadataLoader, metadata_key, metadata_serve_key};
+pub use metadata::{
+    CasMetadataLoader, MetadataLoader, metadata_key, metadata_serve_count_key, metadata_serve_key,
+};
 pub use model::ReferenceModel;
 pub use native::{
     NativeOp, NativeRecord, NativeReport, NativeViolation, drive_native, native_key,
