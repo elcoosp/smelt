@@ -1329,7 +1329,7 @@ impl SliceUnit {
 /// two-phase split (the attempt falls back, the CG re-invocation is the
 /// artifact of record).
 /// The W41 disambiguation flags: a collided unit's compile carries
-/// `-C metadata` (rustc derives the crate's StableCrateId from it — two
+/// `-C metadata` (rustc derives the crate's `StableCrateId` from it — two
 /// same-named crates must not collide inside a session's metadata, the
 /// exact shape the W38 mid-flight-probe bug pinned at width ≥ 2) and
 /// `-C extra-filename` (the emitted `lib<name>-<suffix>.rlib`/`.rmeta`
