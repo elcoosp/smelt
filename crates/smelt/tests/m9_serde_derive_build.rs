@@ -1,0 +1,816 @@
+//! W48 acceptance (`docs/ARCHITECTURE.md` §5, Phase P9) — the REAL
+//! `serde_derive` registry closure builds, and the macro's own dep closure
+//! propagates to the CONSUMER's compile, quoted from the plan order:
+//!
+//! > "serde_derive's own registry deps (syn/quote/proc-macro2) and
+//! >  multi-file macro trees need further `--extern` join into the macro
+//! >  job. Extend the W47 transitive-deps path to resolve + pass `--extern`
+//! >  for serde_derive's OWN registry dependencies (recursively, via the
+//! >  W36/W44 pinned-cache resolution), and ingest multi-file proc-macro
+//! >  source trees for the transitive closure (reusing the W35/W47
+//! >  infrastructure). Acceptance: a fixture closure whose root is
+//! >  serde_derive (pinned version, registry-sourced) builds cold through
+//! >  real workers; the consumer invokes serde_derive's derive macro
+//! >  successfully; edit serde_derive's body ⇒ consumer rebuilds; the
+//! >  checkout-local clause holds; planted control: dropping a transitive
+//! >  dep's `--extern` fires a compile-fail detector."
+//!
+//! The prior session's recon finding is the core deliverable noun:
+//! `fold_consumer_externs` bound macro dylibs to DIRECT EDGES ONLY — the
+//! re-export shape needs CONSUMER-SIDE PROPAGATION. When crate A depends
+//! on proc-macro crate B which depends on registry crate C, A's compile
+//! receives `--extern C` (and the `-L` for C's rlib) even though C is not
+//! A's direct dependency. The `referencing-expansion` fixture pins exactly
+//! that shape: the macro's EXPANSION emits tokens naming its own dep, so
+//! the consumer's rustc must resolve the crate the closure compiled — a
+//! dropped propagation is the compile-fail detector's planted arm.
+//!
+//! The real `serde_derive` closure is VENDORED under
+//! `vendor/serde-derive-fixture/` (the exact pinned versions the lock
+//! names, checksums verified against crates.io at vendoring time; the
+//! trees ride the archive `vendor/serde-derive-fixture.tar.gz`) — the
+//! multi-file macro tree (`serde_derive`'s `src/internals/*`) and the
+//! multi-file dep trees (`syn`'s module split) ride the W35/W47 VFS surface.
+
+#![feature(rustc_private)]
+extern crate rustc_data_structures;
+extern crate rustc_driver as rustc_driver_impl;
+extern crate rustc_interface;
+extern crate rustc_metadata;
+extern crate rustc_span;
+extern crate rustc_target;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use smelt::json::JsonValue;
+use smelt_cas::{FileStore, Group, Key, Store};
+use smelt_driver::{BuildRequest, ProcMacroPrior, proc_macro_prior_key, run_build};
+
+/// The vendored cache root: the pinned crates the fixture copies into its
+/// `CARGO_HOME` (`registry/src/index.crates.io-…/<pkg>-<ver>/`), exactly
+/// the tree `cargo fetch` materializes (W44's fetch edge, offline-stable).
+/// The trees live under `vendor/serde-derive-fixture/` — the vendored
+/// third-party surface, beside the vendored cc (`vendor/cc_vendor/`,
+/// outside the allow-scan's crate paths).
+/// The vendored fixture archive: the pinned closure trees (extracted at
+/// test time into the fixture `CARGO_HOME`, offline-stable).
+fn vendored_archive() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/serde-derive-fixture.tar.gz")
+}
+
+/// The consumer's manifest: serde with the derive feature (the re-export
+/// idiom `use serde::Serialize;` rides) plus `serde_derive` itself — the
+/// real-world `serde_derive` closure's consumer shape. syn/quote/proc-macro2/
+/// unicode-ident are NOT declared: they reach the consumer only through the
+/// macro's own closure (the W48 propagation's subject).
+const APP_MANIFEST: &str = "\
+[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+\n\
+[dependencies]\n\
+serde = { version = \"1.0.219\", features = [\"derive\"] }\n\
+serde_derive = \"1.0.219\"\n";
+
+/// The consumer's source: the derive invocation (the compile-or-fail proof
+/// — a build whose macro binding fails cannot expand) and the proof fn that
+/// compiles only when the expansion produced the `Serialize` impl AND
+/// `serde` resolved.
+const APP_LIB: &str = "\
+use serde::Serialize;\n\
+\n\
+#[derive(Serialize)]\n\
+pub struct Point {\n\
+    pub x: i32,\n\
+    pub y: i32,\n\
+}\n\
+\n\
+pub fn the_derived_proof() -> i32 {\n\
+    fn accepts<T: serde::Serialize>(_value: &T) -> bool {\n\
+        true\n\
+    }\n\
+    let point = Point { x: 3, y: 4 };\n\
+    if accepts(&point) {\n\
+        point.x\n\
+    } else {\n\
+        0\n\
+    }\n\
+}\n";
+
+/// The hand-written lock for the REAL closure: the exact pinned versions
+/// the vendored cache extracts, the dependency rows each manifest declares
+/// (serde's derive feature activates its optional `serde_derive` row — cargo
+/// locks an optional dep only when a feature set enables it, W40's rule).
+fn real_lock() -> String {
+    String::from(
+        "# This file is automatically @generated by Cargo.\n\
+         # It is not intended for manual editing.\n\
+         version = 4\n\n\
+         [[package]]\n\
+         name = \"app\"\n\
+         version = \"0.1.0\"\n\
+         dependencies = [\n\
+          \"serde\",\n\
+          \"serde_derive\",\n\
+         ]\n\n\
+         [[package]]\n\
+         name = \"serde\"\n\
+         version = \"1.0.219\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         dependencies = [\n\
+          \"serde_derive\",\n\
+         ]\n\n\
+         [[package]]\n\
+         name = \"serde_derive\"\n\
+         version = \"1.0.219\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         dependencies = [\n\
+          \"proc-macro2\",\n\
+          \"quote\",\n\
+          \"syn\",\n\
+         ]\n\n\
+         [[package]]\n\
+         name = \"syn\"\n\
+         version = \"2.0.104\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         dependencies = [\n\
+          \"proc-macro2\",\n\
+          \"quote\",\n\
+          \"unicode-ident\",\n\
+         ]\n\n\
+         [[package]]\n\
+         name = \"quote\"\n\
+         version = \"1.0.40\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         dependencies = [\n\
+          \"proc-macro2\",\n\
+         ]\n\n\
+         [[package]]\n\
+         name = \"proc-macro2\"\n\
+         version = \"1.0.101\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         dependencies = [\n\
+          \"unicode-ident\",\n\
+         ]\n\n\
+         [[package]]\n\
+         name = \"unicode-ident\"\n\
+         version = \"1.0.19\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    )
+}
+
+/// The referencing-expansion fixture's crates (the propagation noun's
+/// shape): the macro's expansion emits tokens naming its own registry dep,
+/// so the CONSUMER's compile must resolve `dep_one` — and `dep_two` through
+/// `dep_one`'s re-export (`pub use`, the exact shape the recon named).
+const REF_DEP_TWO_MANIFEST: &str = "\
+[package]\nname = \"dep-two\"\nversion = \"1.0.0\"\nedition = \"2018\"\n";
+
+const REF_DEP_TWO_LIB: &str = "\
+pub const CORE: u32 = 7;\n\
+\n\
+pub struct Token(pub u32);\n\
+\n\
+pub fn mint() -> Token {\n\
+    Token(CORE)\n\
+}\n";
+
+const REF_DEP_ONE_MANIFEST: &str = "\
+[package]\nname = \"dep-one\"\nversion = \"1.0.0\"\nedition = \"2018\"\n\
+\n\
+[dependencies]\ndep-two = \"1.0\"\n";
+
+/// The re-export shape: `mint` (and through its signature, `Token`) come
+/// from dep-two, so the consumer's rustc loads BOTH closure rlibs' metadata.
+const REF_DEP_ONE_LIB: &str = "\
+pub const STAMP: u32 = dep_two::CORE + 10;\n\
+\n\
+pub use dep_two::mint;\n";
+
+/// The macro crate: its OWN code never names `dep_one` (the macro compiles
+/// standalone), while its EXPANSION emits `::dep_one::` tokens — the tokens
+/// resolve in the CONSUMER's context, the propagation's exact subject.
+const REF_MACRO_MANIFEST: &str = "\
+[package]\nname = \"macro-one\"\nversion = \"1.0.0\"\nedition = \"2018\"\n\
+[lib]\nproc-macro = true\n\
+\n\
+[dependencies]\ndep-one = \"1.0\"\n";
+
+const REF_MACRO_LIB: &str = "\
+extern crate proc_macro;\n\
+use proc_macro::TokenStream;\n\
+\n\
+#[proc_macro]\n\
+pub fn expanded_value(_input: TokenStream) -> TokenStream {\n\
+    \"(::dep_one::STAMP << 8) | ::dep_one::mint().0\"\n\
+        .parse()\n\
+        .unwrap()\n\
+}\n";
+
+/// The consumer whose manifest declares ONLY the macro: `dep_one` reaches
+/// its compile solely through the macro's closure (the W48 propagation).
+const REF_APP_MANIFEST: &str = "\
+[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+\n\
+[dependencies]\nmacro-one = \"1.0\"\n";
+
+const REF_APP_LIB: &str = "\
+pub fn the_value() -> u32 {\n\
+    macro_one::expanded_value!()\n\
+}\n\
+\n\
+#[cfg(test)]\n\
+mod tests {\n\
+    #[test]\n\
+    fn the_expansion_resolved_the_transitive_crate() {\n\
+        // STAMP = 7 + 10 = 17; 17 << 8 | mint().0 = 4352 | 7.\n\
+        assert_eq!(super::the_value(), 4359);\n\
+    }\n}\n";
+
+/// The dep-less macro variant the planted control compiles under: the
+/// manifest declares no dependency AND the lock carries no dep edge, while
+/// the expansion still emits `::dep_one::` tokens — the exact shape a
+/// dropped propagation compiles, with nothing to propagate.
+const REF_MACRO_NO_DEP_MANIFEST: &str = "\
+[package]\nname = \"macro-one\"\nversion = \"1.0.0\"\nedition = \"2018\"\n\
+[lib]\nproc-macro = true\n\
+[dependencies]\n";
+
+fn scratch(name: &str) -> PathBuf {
+    let mut dir = std::env::temp_dir();
+    dir.push(format!("smelt-m9sderb-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Copy the vendored crate trees into the fixture's `CARGO_HOME` cache —
+/// the `registry/src` surface `registry_cache_sources` walks (the W36/W44
+/// resolution pins the exact extracted versions, never a neighbor guess).
+/// Extract the vendored fixture archive into the fixture `CARGO_HOME`'s
+/// `registry/src` surface (the pinned trees, the W36/W44 resolution pins).
+fn copy_cache(cache_home: &Path) {
+    let index = cache_home.join("registry/src/index.crates.io-1949cf8c6b5b557f");
+    fs::create_dir_all(&index).unwrap();
+    // `tar -C <staging>` extracts the archive's `serde-derive-fixture/`
+    // root; the per-crate trees then move into the index surface.
+    let staging = cache_home.join("staging");
+    fs::create_dir_all(&staging).unwrap();
+    let status = Command::new("tar")
+        .args(["xzf"])
+        .arg(vendored_archive())
+        .arg("-C")
+        .arg(&staging)
+        .status()
+        .expect("the vendored archive extracts");
+    assert!(status.success(), "tar extracted the vendored fixture");
+    for crate_dir in
+        fs::read_dir(staging.join("serde-derive-fixture")).expect("the vendored fixture reads")
+    {
+        let crate_dir = crate_dir.expect("the vendored entry reads").path();
+        let name = crate_dir.file_name().expect("the vendored name").to_owned();
+        if !crate_dir.is_dir() {
+            continue;
+        }
+        let dest = index.join(&name);
+        fs::rename(&crate_dir, &dest).unwrap_or_else(|_| copy_tree(&crate_dir, &dest));
+    }
+    fs::remove_dir_all(&staging).unwrap();
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).expect("the tree reads") {
+        let entry = entry.expect("the entry reads").path();
+        let dest = to.join(entry.file_name().expect("the file name"));
+        if entry.is_dir() {
+            copy_tree(&entry, &dest);
+        } else {
+            fs::copy(&entry, &dest).expect("the file copies");
+        }
+    }
+}
+
+/// The REAL `serde_derive` fixture's three surfaces: the checkout (the
+/// workspace root, the `app` member, the hand-written lock) and the fixture
+/// `CARGO_HOME` carrying the vendored closure trees.
+fn write_real_fixture(dir: &Path) -> (PathBuf, PathBuf) {
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    let app = dir.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(app.join("Cargo.toml"), APP_MANIFEST).unwrap();
+    fs::write(app.join("src/lib.rs"), APP_LIB).unwrap();
+    fs::write(dir.join("Cargo.lock"), real_lock()).unwrap();
+    let cache_home = dir.join("cargo-home");
+    copy_cache(&cache_home);
+    (dir.to_path_buf(), cache_home)
+}
+
+/// The referencing-expansion fixture: the checkout plus the cache trees for
+/// the macro AND both deps. `macro_deps` selects the planted-control
+/// variant (the manifest and the lock both drop the dep edge).
+fn write_referencing_fixture(dir: &Path, macro_deps: bool) -> (PathBuf, PathBuf) {
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    let app = dir.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(app.join("Cargo.toml"), REF_APP_MANIFEST).unwrap();
+    fs::write(app.join("src/lib.rs"), REF_APP_LIB).unwrap();
+    fs::write(dir.join("Cargo.lock"), referencing_lock(macro_deps)).unwrap();
+    let cache_home = dir.join("cargo-home");
+    let index = cache_home.join("registry/src/index.crates.io-1949cf8c6b5b557f");
+    let macro_tree = index.join("macro-one-1.0.0");
+    fs::create_dir_all(macro_tree.join("src")).unwrap();
+    fs::write(
+        macro_tree.join("Cargo.toml"),
+        if macro_deps {
+            REF_MACRO_MANIFEST
+        } else {
+            REF_MACRO_NO_DEP_MANIFEST
+        },
+    )
+    .unwrap();
+    fs::write(macro_tree.join("src/lib.rs"), REF_MACRO_LIB).unwrap();
+    let one_tree = index.join("dep-one-1.0.0");
+    fs::create_dir_all(one_tree.join("src")).unwrap();
+    fs::write(one_tree.join("Cargo.toml"), REF_DEP_ONE_MANIFEST).unwrap();
+    fs::write(one_tree.join("src/lib.rs"), REF_DEP_ONE_LIB).unwrap();
+    let two_tree = index.join("dep-two-1.0.0");
+    fs::create_dir_all(two_tree.join("src")).unwrap();
+    fs::write(two_tree.join("Cargo.toml"), REF_DEP_TWO_MANIFEST).unwrap();
+    fs::write(two_tree.join("src/lib.rs"), REF_DEP_TWO_LIB).unwrap();
+    (dir.to_path_buf(), cache_home)
+}
+
+/// The referencing closure's lock: `app` → `macro-one` → `dep-one` →
+/// `dep-two`; `macro_deps` drops the macro's edge for the planted control.
+fn referencing_lock(macro_deps: bool) -> String {
+    let mut lock = String::from(
+        "# This file is automatically @generated by Cargo.\n\
+         # It is not intended for manual editing.\n\
+         version = 4\n\n\
+         [[package]]\n\
+         name = \"app\"\n\
+         version = \"0.1.0\"\n\
+         dependencies = [\n\
+         \"macro-one\",\n\
+         ]\n\n\
+         [[package]]\n\
+         name = \"macro-one\"\n\
+         version = \"1.0.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    );
+    if macro_deps {
+        lock.push_str("dependencies = [\n \"dep-one\",\n]\n");
+    }
+    lock.push_str(
+        "\n[[package]]\n\
+         name = \"dep-one\"\n\
+         version = \"1.0.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+         dependencies = [\n\
+         \"dep-two\",\n\
+         ]\n\n\
+         [[package]]\n\
+         name = \"dep-two\"\n\
+         version = \"1.0.0\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    );
+    lock
+}
+
+/// Drive the REAL binary: `smelt build --no-plugin --json` as a spawned
+/// child at `dir`, `CARGO_HOME` pinned to the fixture cache. Returns the
+/// parsed JSON object; a non-zero exit fails with the child's output quoted.
+fn build_json(dir: &Path, cache_home: &Path) -> JsonValue {
+    let output = build_raw(dir, cache_home);
+    assert!(
+        output.status.success(),
+        "the build succeeded\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    JsonValue::parse(stdout.trim()).expect("the build prints one JSON object")
+}
+
+/// The raw child output (the planted control asserts the failure).
+fn build_raw(dir: &Path, cache_home: &Path) -> std::process::Output {
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_smelt"));
+    Command::new(&exe)
+        .args(["build", "--no-plugin", "--json"])
+        .current_dir(dir)
+        .env("CARGO_HOME", cache_home)
+        .output()
+        .expect("the smelt binary spawns")
+}
+
+/// The host dylib the W34 path compiles the registry macro to.
+fn host_dylib(dir: &Path, crate_name: &str, version: &str) -> PathBuf {
+    dir.join("target/smelt/proc-macro-host")
+        .join(format!("lib{crate_name}-{version}.so"))
+}
+
+/// The dep rlib one closure member compiled to: the version-suffixed name
+/// under the pre-pass's own deps directory (the W41/W42 naming precedent).
+fn dep_rlib(dir: &Path, crate_name: &str, version: &str) -> PathBuf {
+    dir.join("target/smelt/proc-macro-host/deps").join(format!(
+        "lib{crate_name}-{}.rlib",
+        version.replace('-', "_")
+    ))
+}
+
+/// The in-process request the checkout-local leg drives (the W47
+/// precedent's own flow): the driver binary pinned beside the `smelt`
+/// binary, two workers, the stock dev profile.
+fn request(dir: &Path) -> BuildRequest {
+    BuildRequest {
+        root: dir.to_path_buf(),
+        workers: 2,
+        driver: Some(
+            PathBuf::from(env!("CARGO_BIN_EXE_smelt"))
+                .parent()
+                .map(|parent| parent.join("smelt-driver"))
+                .expect("the smelt binary names its target dir"),
+        ),
+        plugin: None,
+        flags: Vec::new(),
+        profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
+    }
+}
+
+/// The proc-macro prior ledger the build stored for one macro package.
+fn prior_of(dir: &Path, package: &str, version: &str) -> ProcMacroPrior {
+    let records_path = dir.join("target/smelt/records.cas");
+    let records = FileStore::open(&records_path).expect("the records store opens");
+    let key = proc_macro_prior_key(package, version);
+    let (tag, bytes) = records
+        .get(&key)
+        .expect("the records store reads")
+        .expect("the build stored the proc-macro prior");
+    let (kind, _) = smelt_cas::Tag::unpack(tag).expect("the tag unpacks");
+    assert_eq!(kind, smelt_cas::Tag::Manifest, "the prior is a manifest");
+    ProcMacroPrior::decode(&bytes).expect("the prior decodes")
+}
+
+fn units_of(report: &JsonValue) -> Vec<&JsonValue> {
+    report
+        .get("units")
+        .and_then(JsonValue::as_array)
+        .expect("units")
+        .iter()
+        .collect()
+}
+
+/// The unit named `name` rebuilt on this build.
+fn rebuilt(report: &JsonValue, name: &str) -> bool {
+    units_of(report)
+        .iter()
+        .copied()
+        .find(|unit| unit.get("name").and_then(JsonValue::as_str) == Some(name))
+        .expect("the unit is in the report")
+        .get("rebuilt")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false)
+}
+
+/// The acceptance's real-closure cold half: the pinned `serde_derive` closure
+/// (registry-sourced, its own deps registry-sourced recursively — syn's own
+/// proc-macro2/quote/unicode-ident rows) builds cold through the real
+/// binary and REAL workers; the consumer invokes `#[derive(Serialize)]`
+/// successfully (the compile-or-fail proof: the proof fn compiles only when
+/// the expansion produced the impl AND serde resolved); serde itself builds
+/// through the main path (its derive-feature re-export binds the macro
+/// dylib); the macro-only closure never appears as a scheduled unit.
+#[test]
+fn a_real_serde_derive_closure_builds_cold_and_the_derive_invokes() {
+    let dir = scratch("real-cold");
+    let (dir, cache) = write_real_fixture(&dir);
+
+    let report = build_json(&dir, &cache);
+    let dylib = host_dylib(&dir, "serde_derive", "1.0.219");
+    assert!(
+        dylib.is_file(),
+        "the real serde_derive compiled to a host proc-macro dylib: {}",
+        dylib.display()
+    );
+    // The macro's own registry dep closure compiled through real workers,
+    // in the closure's own version-suffixed surface.
+    for (crate_name, version) in [
+        ("syn", "2.0.104"),
+        ("quote", "1.0.40"),
+        ("proc_macro2", "1.0.101"),
+        ("unicode_ident", "1.0.19"),
+    ] {
+        let rlib = dep_rlib(&dir, crate_name, version);
+        assert!(
+            rlib.is_file(),
+            "the closure member {crate_name} compiled to its rlib: {}",
+            rlib.display()
+        );
+    }
+    // The consumer invoked the derive (the compile-or-fail proof rode the
+    // build) and its rlib landed; serde built through the main path (its
+    // derive-feature re-export binds the macro dylib — the direct-edge fold
+    // the W41/W42 rule keeps).
+    assert!(
+        rebuilt(&report, "app") && rebuilt(&report, "serde"),
+        "a fresh build rebuilds the consumer and serde"
+    );
+    let app = units_of(&report)
+        .into_iter()
+        .find(|unit| unit.get("name").and_then(JsonValue::as_str) == Some("app"))
+        .expect("the consumer is a unit");
+    let rlib = app
+        .get("rlib")
+        .and_then(JsonValue::as_str)
+        .expect("the unit names its rlib");
+    assert!(
+        Path::new(rlib).is_file(),
+        "the consumer rlib landed: {rlib}"
+    );
+    // The macro-only closure is pre-pass-owned: no phantom rlib units for
+    // the macro package or the closure members the pre-pass compiled.
+    for phantom in [
+        "serde_derive",
+        "syn",
+        "quote",
+        "proc-macro2",
+        "unicode-ident",
+    ] {
+        assert!(
+            units_of(&report)
+                .into_iter()
+                .all(|unit| unit.get("package").and_then(JsonValue::as_str) != Some(phantom)),
+            "the macro-only closure member {phantom} never appears as a scheduled unit"
+        );
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The warm half: the second build is a no-op — the dep closure's ledger
+/// serves the rlibs (byte-identical restores), the dylib serves from the
+/// CAS, and no unit rebuilds. The prior's dep identity carries the closure
+/// rlib keys (the W47 ledger fold over the REAL multi-file tree).
+#[test]
+fn the_real_closure_noops_warm_and_the_ledger_carries_the_closure() {
+    let dir = scratch("real-warm");
+    let (dir, cache) = write_real_fixture(&dir);
+
+    let _ = build_json(&dir, &cache);
+    let dylib = host_dylib(&dir, "serde_derive", "1.0.219");
+    let syn_rlib = dep_rlib(&dir, "syn", "2.0.104");
+    let cold = (
+        fs::read(&dylib).expect("the cold dylib"),
+        fs::read(&syn_rlib).expect("the cold syn rlib"),
+    );
+
+    let second = build_json(&dir, &cache);
+    assert!(
+        !rebuilt(&second, "app") && !rebuilt(&second, "serde"),
+        "the warm build no-ops: no unit rebuilds"
+    );
+    let warm = (
+        fs::read(&dylib).expect("the warm dylib"),
+        fs::read(&syn_rlib).expect("the warm syn rlib"),
+    );
+    assert_eq!(cold.0, warm.0, "the dylib restored byte-identical");
+    assert_eq!(cold.1, warm.1, "the closure rlib restored byte-identical");
+
+    // The macro prior's dep identity carries the whole closure's rlib keys.
+    let prior = prior_of(&dir, "serde_derive", "1.0.219");
+    let closure_keys: Vec<Key> = [
+        ("syn", "2.0.104"),
+        ("quote", "1.0.40"),
+        ("proc_macro2", "1.0.101"),
+        ("unicode_ident", "1.0.19"),
+    ]
+    .into_iter()
+    .map(|(crate_name, version)| {
+        Key::of(&fs::read(dep_rlib(&dir, crate_name, version)).expect("the rlib reads"))
+    })
+    .collect();
+    assert_eq!(
+        prior.deps.len(),
+        closure_keys.len(),
+        "the prior carries one key per closure member"
+    );
+    for key in &closure_keys {
+        assert!(
+            prior.deps.contains(key),
+            "the prior's dep identity carries the closure member's rlib key"
+        );
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The reach chain over the REAL closure: editing `serde_derive`'s body (in
+/// the cache tree) re-compiles the macro dylib and rebuilds serde (whose
+/// derive-feature re-export binds the dylib) and the consumer, while the
+/// dep closure's rlibs reuse untouched.
+#[test]
+fn editing_the_real_serde_derive_body_rebuilds_the_consumer() {
+    let dir = scratch("real-edit");
+    let (dir, cache) = write_real_fixture(&dir);
+
+    let _ = build_json(&dir, &cache);
+    let dylib = host_dylib(&dir, "serde_derive", "1.0.219");
+    let syn_rlib = dep_rlib(&dir, "syn", "2.0.104");
+    let cold = (
+        fs::read(&dylib).expect("the cold dylib"),
+        fs::read(&syn_rlib).expect("the cold syn rlib"),
+    );
+
+    let lib_path =
+        cache.join("registry/src/index.crates.io-1949cf8c6b5b557f/serde_derive-1.0.219/src/lib.rs");
+    let edited = fs::read_to_string(&lib_path)
+        .expect("the macro source reads")
+        .replace(
+            "//! This crate provides Serde's two derive macros.",
+            "//! This crate provides Serde's two derive macros.\n\
+             //! (a body edit the W48 reach chain drives)",
+        );
+    assert_ne!(
+        fs::read_to_string(&lib_path).unwrap(),
+        edited,
+        "the edit moved the source"
+    );
+    fs::write(&lib_path, edited).unwrap();
+
+    let second = build_json(&dir, &cache);
+    assert!(
+        rebuilt(&second, "app"),
+        "the consumer rebuilds against the moved macro"
+    );
+    assert!(
+        rebuilt(&second, "serde"),
+        "serde rebuilds: its re-export binds the macro dylib"
+    );
+    let warm = (
+        fs::read(&dylib).expect("the re-compiled dylib"),
+        fs::read(&syn_rlib).expect("the reused syn rlib"),
+    );
+    assert_ne!(cold.0, warm.0, "the macro edit re-compiled the dylib");
+    assert_eq!(
+        cold.1, warm.1,
+        "the dep closure reused: syn's rlib is untouched"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The W48 core noun — CONSUMER-SIDE PROPAGATION: the referencing-expansion
+/// fixture's consumer declares ONLY the macro, while the macro's expansion
+/// emits `::dep_one::` tokens (and `dep_two` rides `dep_one`'s re-export) —
+/// so the consumer's compile resolves the macro's own closure crates
+/// through the propagated `--extern` pairs and the `-L` search path. A
+/// compile that misses the propagation cannot resolve the crate: this leg
+/// is the red one the fold's fix turns green.
+#[test]
+fn a_referencing_expansion_propagates_the_transitive_externs_to_the_consumer() {
+    let dir = scratch("propagate");
+    let (dir, cache) = write_referencing_fixture(&dir, true);
+
+    let report = build_json(&dir, &cache);
+    let dylib = host_dylib(&dir, "macro_one", "1.0.0");
+    assert!(
+        dylib.is_file(),
+        "the macro compiled to a host proc-macro dylib: {}",
+        dylib.display()
+    );
+    // The macro's closure compiled to its rlibs — the artifacts the
+    // consumer's compile resolves through the propagated pairs.
+    let one = dep_rlib(&dir, "dep_one", "1.0.0");
+    let two = dep_rlib(&dir, "dep_two", "1.0.0");
+    assert!(one.is_file(), "the closure member dep_one landed");
+    assert!(two.is_file(), "the closure member dep_two landed");
+    assert!(
+        rebuilt(&report, "app"),
+        "the consumer compiled: the propagation resolved the expansion's crate"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The planted compile-fail detector, end to end: a closure whose
+/// resolution carries no dep edge for a macro whose EXPANSION references
+/// one fails LOUDLY at the CONSUMER's compile — rustc's unresolved-crate
+/// diagnostic names `dep_one`, the build refuses. A dropped propagation is
+/// never a silent partial closure. (The macro itself compiles: its own
+/// code never names the dep — the failure is consumer-side, the exact
+/// shape the recon's direct-edge-only binding left.)
+#[test]
+fn a_dropped_transitive_extern_fires_the_consumer_compile_fail_detector() {
+    let dir = scratch("planted-drop");
+    let (dir, cache) = write_referencing_fixture(&dir, false);
+
+    let output = build_raw(&dir, &cache);
+    assert!(
+        !output.status.success(),
+        "the dropped propagation fails the build loudly\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("dep_one"),
+        "the failure names the unresolved crate: {combined}"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The checkout-local clause (§3.1) over the REAL closure: the real
+/// `serde_derive` tree is a plain macro (its ledger carries no manifest
+/// read), so byte-identical checkouts derive identical priors and
+/// byte-identical dylibs — the clause's content-only arm holds over the
+/// multi-file registry macro tree (the in-process shape keeps the shared
+/// compile CWD, the W42 precedent).
+#[test]
+fn the_real_closure_keys_content_only_across_checkouts() {
+    // SAFETY: this test binary's other acceptance tests drive the `smelt`
+    // binary as children and every child pins its own `CARGO_HOME`
+    // explicitly (`build_raw`'s `.env`), so the process-wide value set here
+    // can only be observed by this thread's own `run_build` calls. The
+    // previous value is restored when the leg ends.
+    let previous_home = std::env::var_os("CARGO_HOME");
+    let set_cache = |cache: &Path| unsafe { std::env::set_var("CARGO_HOME", cache) };
+
+    let dir_a = scratch("clause-a");
+    let dir_b = scratch("clause-b");
+    let (dir_a, cache_a) = write_real_fixture(&dir_a);
+    let (dir_b, cache_b) = write_real_fixture(&dir_b);
+
+    set_cache(&cache_a);
+    run_build(&request(&dir_a)).expect("checkout a's build succeeds");
+    set_cache(&cache_b);
+    run_build(&request(&dir_b)).expect("checkout b's build succeeds");
+    restore_home(previous_home);
+
+    let prior_a = prior_of(&dir_a, "serde_derive", "1.0.219");
+    let prior_b = prior_of(&dir_b, "serde_derive", "1.0.219");
+    assert_eq!(
+        prior_a.source, prior_b.source,
+        "byte-identical checkouts carry the same source key"
+    );
+    assert_eq!(
+        prior_a.deps, prior_b.deps,
+        "the closure's keys are checkout-free"
+    );
+    let dylib_a =
+        fs::read(host_dylib(&dir_a, "serde_derive", "1.0.219")).expect("checkout a's dylib");
+    let dylib_b =
+        fs::read(host_dylib(&dir_b, "serde_derive", "1.0.219")).expect("checkout b's dylib");
+    assert_eq!(
+        dylib_a, dylib_b,
+        "the real macro's dylib is byte-identical across checkouts"
+    );
+    // The clause's content-only arm: no manifest read in the ledger, and
+    // the derived expansion keys agree across the roots.
+    let manifest_key =
+        Key::of(
+            &fs::read(cache_a.join(
+                "registry/src/index.crates.io-1949cf8c6b5b557f/serde_derive-1.0.219/Cargo.toml",
+            ))
+            .expect("the manifest reads"),
+        );
+    assert!(
+        !prior_a.reads.group(Group::Source).contains(&manifest_key),
+        "the real macro's ledger carries no manifest read (content-only)"
+    );
+    assert_eq!(
+        prior_a.reads.key(),
+        prior_b.reads.key(),
+        "byte-identical checkouts derive the same recorded ledger"
+    );
+
+    fs::remove_dir_all(dir_a).unwrap();
+    fs::remove_dir_all(dir_b).unwrap();
+}
+
+/// Restore the test process's previous `CARGO_HOME` (the fixture caches are
+/// set per call above; the process-wide value must not leak past the leg).
+fn restore_home(previous: Option<std::ffi::OsString>) {
+    // SAFETY: the same single-threaded leg contract the `set_cache` blocks
+    // above carry — no other in-process builder reads `CARGO_HOME`.
+    unsafe {
+        match previous {
+            Some(value) => std::env::set_var("CARGO_HOME", value),
+            None => std::env::remove_var("CARGO_HOME"),
+        }
+    }
+}
