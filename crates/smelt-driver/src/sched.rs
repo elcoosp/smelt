@@ -1784,6 +1784,20 @@ fn disambiguation_args(suffix: &str) -> Vec<String> {
     ]
 }
 
+/// The W48 per-unit `-L dependency=` search dirs (the proc-macro host's
+/// dep-closure directory): the consumer's rustc resolves the closure
+/// members the propagation bound — and a member's own deps, which ride a
+/// search path exactly as the main path's own `-L` rule does. Empty for
+/// units whose macros carry no registry dep closure.
+fn link_search_args(pass: &BuildPass<'_>, graph_index: usize) -> Vec<String> {
+    pass.unit_link_search
+        .get(&graph_index)
+        .into_iter()
+        .flatten()
+        .flat_map(|dir| ["-L".to_owned(), format!("dependency={}", dir.display())])
+        .collect()
+}
+
 fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
     let unit = &pass.graph.units()[pass.slice_units[position]];
     let sources = &pass.unit_sources[&pass.slice_units[position]];
@@ -1799,6 +1813,7 @@ fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
     let rmeta = rmeta_of(&rlib);
     let dep_pairs = dep_pairs_of(pass, position);
     let mut args = rustc_args(unit, primary, &dep_pairs, pass.out_dir, "link,metadata");
+    args.extend(link_search_args(pass, pass.slice_units[position]));
     args.extend(disambiguation_args(&disambiguator));
     args.extend(pass.request.flags.iter().cloned());
     Pending {
@@ -1851,6 +1866,7 @@ fn cg_job(pass: &BuildPass<'_>, position: usize) -> Pending {
     };
     let dep_pairs = dep_pairs_of(pass, position);
     let mut args = rustc_args(unit, primary, &dep_pairs, pass.out_dir, "link");
+    args.extend(link_search_args(pass, graph_index));
     args.extend(disambiguation_args(&disambiguator));
     args.extend(pass.request.flags.iter().cloned());
     Pending {
