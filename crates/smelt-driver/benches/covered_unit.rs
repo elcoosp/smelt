@@ -238,7 +238,7 @@ fn main() {
         let start = source.find(marker).expect("the anchor body's shape holds") + marker.len();
         let digits = source[start..]
             .chars()
-            .take_while(|char| char.is_ascii_digit())
+            .take_while(char::is_ascii_digit)
             .collect::<String>();
         let current: u64 = digits.parse().expect("the anchor constant parses");
         let from = format!("{marker}{digits}\n}}");

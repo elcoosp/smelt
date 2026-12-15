@@ -92,7 +92,46 @@ fn covered_flags() -> Vec<String> {
 /// carries; the body count scales the re-typeck term (the reuse saves
 /// every unchanged body's queries) while the noise stays absolute, so the
 /// arm pair keeps a measurable margin the detector can read.
-const LEAF_BODIES: usize = 768;
+///
+/// The 2026-12-15 gate debt: the flake-retirement session's proof (the
+/// dedicated `session_wall_us` row) held at 768 bodies until the host's
+/// noise floor shifted ~2× mid-session (72→150 ms walls) — the warm arm's
+/// incremental load is memory-bandwidth-bound and inflates MORE than the
+/// lost arm's pure typeck, so the ~16 ms structural margin (the 768-body
+/// measurement: warm min 65.9 ms vs lost min 81.9 ms) flipped under the
+/// gate shape's 3× contention and the isolated proof failed 2/3. The
+/// estimator (the minimum, `min_of`) reads one-sided additive noise off
+/// the signal, but a margin smaller than the noise band is not a signal
+/// at all. The margin campaign measured the levers before choosing this
+/// count (the stock-rustc scaling probes and the through-smelt runs ride
+/// `gate0-logs/incr-scaling-probe.json`, `incr-probe2-per-file.json`,
+/// `detector-measure-*.log`):
+///
+/// - growing the body count scales the `warm < lost` margin linearly
+///   (~20-25 µs/body through smelt: 16.0 ms @768 → 151.3 ms @6144 →
+///   257.2 ms @12288) — structural;
+/// - the `warm < cold` margin does NOT scale: the warm session's
+///   incremental load+save overhead grows ~28 µs/body (the stock probe's
+///   no-change session), FASTER than the cold arm's parse+typeck adds —
+///   beyond ~9k bodies the reuse session exceeds a fresh compile (the
+///   12288-body run's own flip: warm min 1 571.3 ms vs cold min
+///   1 535.0 ms) — the 3×-over-150 ms bar on THIS pair is structurally
+///   unreachable at any count;
+/// - the fixture shape is not the lever either: one module file per body
+///   restores rustc's per-owner red-green in stock rustc (the warm edit
+///   drops from ~29 µs/body above no-change to ~6), but through smelt the
+///   VFS materializes the tree into EVERY session, so the lost arm's
+///   re-parse advantage vanishes and the warm arm's load rides on top
+///   (the 6144 per-file run: warm − cold min −18.9 ms) — rejected.
+///
+/// 6144 is the measured joint optimum: both margins positive and
+/// structural (warm−cold min +42.4 ms, warm−lost min +151.3 ms — 2.7× and
+/// 9.4× the 768-body configuration), the detector pair's margin reaching
+/// the prior session's shifted 150 ms noise-floor scale while the
+/// min-of-5 estimator holds. The chosen count, the measured margins, and
+/// the noise-floor observation are recorded in this PR's body; the
+/// detector's 5/5 isolated + 5/5 gate-shape proofs ride this count.
+const LEAF_BODIES: usize = 6144;
 
 /// The fixture: two members, `libb` depending on `liba`. `liba` carries
 /// `LEAF_BODIES` small leaf bodies plus the `anchor`/`doubled` pair the
@@ -151,7 +190,7 @@ fn edit_anchor(dir: &Path) {
     let start = source.find(marker).expect("the anchor body's shape holds") + marker.len();
     let digits = source[start..]
         .chars()
-        .take_while(|char| char.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
         .collect::<String>();
     let current: u32 = digits.parse().expect("the anchor constant parses");
     let replacement = format!("{marker}{next}\n}}", next = current + 1);
