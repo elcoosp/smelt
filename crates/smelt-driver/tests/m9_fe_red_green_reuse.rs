@@ -131,6 +131,18 @@ fn covered_flags() -> Vec<String> {
 /// min-of-5 estimator holds. The chosen count, the measured margins, and
 /// the noise-floor observation are recorded in this PR's body; the
 /// detector's 5/5 isolated + 5/5 gate-shape proofs ride this count.
+///
+/// The reuse pair's 3×-concurrent fragility carries a NAMED NEXT BOUNDARY,
+/// not a tuning prescription: either an engine-side warm-load reduction
+/// (the memory-bandwidth-bound incremental load is the arm that inflates
+/// under contention — the §2.3.5 D-07 session contract's own cost) or a
+/// maintainer re-scope of the acceptance pair (the plan's `warm < cold`
+/// pair is structurally contention-fragile at every feasible body count —
+/// the campaign proves body-count growth CANNOT satisfy it: the
+/// incremental load+save term outgrows the typeck it saves at ~9k bodies,
+/// and under contention the ~40 ms isolated margin sits inside the
+/// shifted noise band at every count measured). Neither lever is pulled
+/// here; the assertions stay binding and the estimator untouched.
 const LEAF_BODIES: usize = 6144;
 
 /// The fixture: two members, `libb` depending on `liba`. `liba` carries
