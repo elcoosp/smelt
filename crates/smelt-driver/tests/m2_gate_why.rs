@@ -62,6 +62,19 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// The scratch guard: the built CORPUS-50 scratch carries a ~2 GB `target`
+/// dir, and the end-of-test cleanup only runs on success — a mid-test
+/// panic (the 2026-12-15 gate's own ENOSPC: a disk-full build failure
+/// unwound past line-level cleanups and stranded the corpus in /tmp)
+/// would leave it behind and full the next leg. The Drop runs on unwind,
+/// so the built corpus can never outlive the test.
+struct ScratchGuard(PathBuf);
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 fn request(dir: &Path) -> BuildRequest {
     BuildRequest {
         root: dir.to_path_buf(),
@@ -101,6 +114,7 @@ fn print_inv12(context: &str, wall: std::time::Duration) {
 fn why_explains_every_rerun_on_the_corpus_edit_fixture() {
     let started = Instant::now();
     let dir = scratch("why");
+    let _scratch_guard = ScratchGuard(dir.clone());
     generate_corpus_50(&dir);
 
     // The cold build: all 50 units through the real pool; the generation
