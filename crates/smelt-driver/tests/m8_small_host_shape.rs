@@ -50,6 +50,17 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// The scratch guard (the 2026-12-15 gate's ENOSPC lesson, shared with
+/// `m2_gate_why.rs`): a built corpus scratch carries a ~2 GB `target` dir,
+/// and the end-of-test cleanup only runs on success — a mid-test panic
+/// would strand it and full the next leg. The Drop runs on unwind.
+struct ScratchGuard(PathBuf);
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn generate_corpus_50(dir: &Path) {
     let spec = xtask::corpus::CorpusSpec::new(50, 10_000, 3, 50).expect("the spec is valid");
     let files = xtask::corpus::generate(&spec);
@@ -118,6 +129,7 @@ fn the_pool_shape_is_all_p() {
 #[test]
 fn the_no_plugin_corpus50_cold_wall_recorded_with_a_clean_audit() {
     let dir = scratch("cold");
+    let _scratch_guard = ScratchGuard(dir.clone());
     generate_corpus_50(&dir);
     let started = Instant::now();
     let report = run_build(&no_plugin_request(&dir, "cold")).expect("the cold corpus builds");
@@ -152,6 +164,7 @@ fn the_no_plugin_corpus50_cold_wall_recorded_with_a_clean_audit() {
 #[test]
 fn the_overlap_witness_holds_at_workers_2() {
     let dir = scratch("overlap");
+    let _scratch_guard = ScratchGuard(dir.clone());
     // Three chained crates whose lib bodies force the D-04 fallback (the
     // overflow-checked arithmetic is outside the forge subset): the FE
     // attempts record their reasons, the CG stock re-invocations run, and
