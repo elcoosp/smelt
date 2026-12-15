@@ -1315,9 +1315,13 @@ fn primary_artifact_of(
 ///
 /// The store opens fresh per probe: the pool's sessions commit to the
 /// evidence store while the build runs (the same grown-file discipline
-/// the worker's fallback probe applies).
+/// the worker's fallback probe applies). The open edge is the gate's own
+/// cost — accounted under `EVIDENCE_OPEN`, never the structural
+/// `store_open` the resident-path detector guards (the W45 invariant and
+/// the W46 gate compose: the detector's teeth stay on the arena/records
+/// re-open the plan root-caused).
 fn covered_vouch(pass: &BuildPass<'_>, crate_name: &str) -> Result<bool, DriverError> {
-    let Ok(store) = FileStore::open(pass.evidence_path) else {
+    let Ok(store) = FileStore::open_evidence(pass.evidence_path) else {
         return Ok(false);
     };
     let Some((emit_tag, emit_bytes)) = store
@@ -1382,7 +1386,7 @@ fn harvest_covered_unit(
     // schedule order (deps first), so a cross-crate call's relocation
     // patches against the dependency's already-published GOT entry (the
     // run session's crate-order discipline, now the build path's).
-    let evidence = FileStore::open(pass.evidence_path).map_err(DriverError::from)?;
+    let evidence = FileStore::open_evidence(pass.evidence_path).map_err(DriverError::from)?;
     let link = smelt_image::link_crate_ingots(&evidence, image, &name).map_err(|error| {
         DriverError::Io(format!(
             "the covered unit {package}::{name}'s ingot link failed: {error}"

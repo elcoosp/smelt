@@ -122,20 +122,36 @@ impl FileStore {
     /// Returns [`Error::Io`] when the file cannot be read, and [`Error::Torn`]
     /// when a head slot decodes but no segment matches.
     pub fn open(path: &Path) -> Result<Self, Error> {
+        Self::open_as(path, crate::stats::STORE_OPEN)
+    }
+
+    /// Open an existing store whose open edge is accounted under a
+    /// non-default phase: the W46 covered gate's evidence store opens fresh
+    /// per probe, and that edge is the gate's own cost (`EVIDENCE_OPEN`) —
+    /// never the structural `STORE_OPEN` the resident-path regression
+    /// detector guards.
+    ///
+    /// # Errors
+    ///
+    /// Same contract as [`Self::open`].
+    pub fn open_evidence(path: &Path) -> Result<Self, Error> {
+        Self::open_as(path, crate::stats::EVIDENCE_OPEN)
+    }
+
+    /// The shared open body, the phase the edge is accounted under a
+    /// parameter (the read's volume and duration join that phase's row).
+    fn open_as(path: &Path, phase: usize) -> Result<Self, Error> {
         let started = std::time::Instant::now();
         let arena = fs::read(path)?;
-        crate::stats::add_bytes(crate::stats::STORE_OPEN, arena.len() as u64);
+        crate::stats::add_bytes(phase, arena.len() as u64);
         // The watermark is the bytes THIS engine holds — the read's length,
         // not a metadata query a concurrent writer's append could stale
         // between the two calls (the watermark must never exceed the
         // arena's own end, or the delta append slices past it).
         let read_len = arena.len() as u64;
         let engine = Engine::from_bytes(arena, true);
-        crate::stats::add_us(
-            crate::stats::STORE_OPEN,
-            crate::stats::elapsed_us(started.elapsed()),
-        );
-        crate::stats::bump(crate::stats::STORE_OPEN);
+        crate::stats::add_us(phase, crate::stats::elapsed_us(started.elapsed()));
+        crate::stats::bump(phase);
         Ok(Self {
             engine: engine?,
             path: path.to_path_buf(),

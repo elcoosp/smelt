@@ -1322,11 +1322,13 @@ pub struct WarmEditOpts {
 /// plugin attempt / Forge emit / CG / publish"). The row carries what one
 /// cycle's build report measured: the coordinator's own phase rows (the
 /// store edges, the pool spawns, the publish commits — a warm cycle on
-/// the resident path shows `store_open` and `worker_spawn` ABSENT, the
-/// honest ≈0), the worker-side rows the sessions reported
-/// (`vfs_materialize`, `session_wall` — the incremental reopen and the
-/// rustc session the residual is attributed to), and the plugin-path
-/// evidence counts for the edited unit.
+/// the resident path shows the structural `store_open` ABSENT, the honest
+/// ≈0; the W46 covered gate's per-probe evidence-store open is accounted
+/// under its own `evidence_open` row, the gate's own cost, never the
+/// structural open the detector guards), the worker-side rows the sessions
+/// reported (`vfs_materialize`, `session_wall` — the incremental reopen
+/// and the rustc session the residual is attributed to), and the
+/// plugin-path evidence counts for the edited unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CycleRow {
     /// The cycle's absolute index over `warmups + reps` (the warmups ride

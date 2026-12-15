@@ -56,6 +56,7 @@ const PHASES: &[&str] = &[
     "segment_build",
     "segment_parse",
     "ingot_link",
+    "evidence_open",
 ];
 
 /// The store's open edge (`fs::read` + parse, [`crate::filemap::FileStore::open`]).
@@ -97,6 +98,16 @@ pub const SEGMENT_PARSE: usize = 15;
 /// `link_crate_ingots` edge the build path consumes and the binding-table
 /// export the unit's record keeps.
 pub const INGOT_LINK: usize = 16;
+
+/// The W46 covered gate's own evidence-store open edge: `covered_vouch` and
+/// `harvest_covered_unit` open the plugin's evidence store fresh per probe
+/// (the grown-file discipline — the pool's worker sessions commit to it
+/// while the build runs), and the edge is accounted HERE, never as the
+/// structural [`STORE_OPEN`] the resident-path regression detector guards
+/// (the W45 detector's teeth stay on the arena/records re-open the plan
+/// root-caused; the small evidence store's per-probe read is the gate's own
+/// cost, visible and honest).
+pub const EVIDENCE_OPEN: usize = 17;
 
 const CELLS: usize = PHASES.len() * 3;
 

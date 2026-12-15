@@ -242,6 +242,16 @@ fn a_resident_warm_cycle_reuses_the_open_store_and_pool() {
             cycle
                 .phases
                 .iter()
+                .any(|row| row.phase == "evidence_open" && row.count > 0),
+            "the covered gate's per-probe evidence open is accounted in cycle {index} (the \
+             W46 gate's own edge, split from the structural store_open the detector \
+             guards): {:?}",
+            cycle.phases
+        );
+        assert!(
+            cycle
+                .phases
+                .iter()
                 .any(|row| row.phase == "session_wall" && row.us > 0),
             "the worker-side session_wall row is present in cycle {index}"
         );

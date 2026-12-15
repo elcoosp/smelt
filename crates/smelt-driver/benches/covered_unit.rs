@@ -143,6 +143,16 @@ fn plugin_dylib() -> PathBuf {
     plugin
 }
 
+/// The median of one arm's samples: the detector compares arm MEDIANS, not
+/// single pairs — a one-sample window sits below this host's noise floor
+/// (±15 ms: scheduler steal, arena re-grow, the design-legal fallback
+/// respawn's re-map), and the reuse margins must not flip on it. Every
+/// sample stays printed (INV-12/R6); the median is the arm's number.
+fn median_of(mut samples: [u64; 3]) -> u64 {
+    samples.sort_unstable();
+    samples[1]
+}
+
 fn main() {
     let plugin = plugin_dylib();
     let dir = scratch("covered");
@@ -175,10 +185,9 @@ fn main() {
         cg_dispatched, 0,
         "the covered gate closed the cycle without a stock CG session"
     );
-    let cold_window = fe_window_us(&cold, "liba");
     println!(
-        "W46 covered bench — cold covered cycle: wall {cold_wall:?}, liba FE window \
-         {cold_window} µs (the full re-typeck arm), zero stock CG sessions | {inv12}"
+        "W46 covered bench — cold covered cycle: wall {cold_wall:?}, zero stock CG \
+         sessions | {inv12}"
     );
 
     // Cycle 2 — the warm no-op: the reuse gate's own cost.
@@ -197,24 +206,68 @@ fn main() {
     );
 
     // Cycle 3 — the edited warm cycle: the red-green reuse against the
-    // loaded dep-graph.
-    let path = dir.join("liba/src/lib.rs");
-    let source = fs::read_to_string(&path).expect("the liba source reads");
-    fs::write(&path, source.replace("    17\n}", "    18\n}")).expect("the edit writes");
-    let started = Instant::now();
-    let edited = session
-        .build(&request(&dir, &plugin))
-        .expect("the edited cycle");
-    let edited_wall = started.elapsed();
-    let edited_window = fe_window_us(&edited, "liba");
+    // loaded dep-graph. BOTH arms sample three times and the detector
+    // compares medians; each sample rides its OWN lineage (a fresh root:
+    // cold cycle [the cold sample] → edit → edited cycle [the reuse
+    // sample]) — the W46 acceptance's shape. Successive edits on ONE
+    // session accumulate the incremental state (each cycle re-saves a
+    // grown query cache the next loads), so a lineage-per-sample arm is
+    // the honest measurement.
+    let mut cold_samples = [0_u64; 3];
+    let mut edited_samples = [0_u64; 3];
+    for (index, (cold, edited)) in cold_samples
+        .iter_mut()
+        .zip(edited_samples.iter_mut())
+        .enumerate()
+    {
+        let root = scratch(&format!("arm-{index}"));
+        write_fixture(&root);
+        let mut lineage = BuildSession::begin(&request(&root, &plugin))
+            .expect("the sample's session opens");
+        let cold_cycle = lineage
+            .build(&request(&root, &plugin))
+            .expect("the sample's cold cycle");
+        *cold = fe_window_us(&cold_cycle, "liba");
+        println!(
+            "W46 covered bench — cold arm sample {index}: liba FE window {cold} µs (the \
+             full re-typeck arm) | {inv12}"
+        );
+        let path = root.join("liba/src/lib.rs");
+        let source = fs::read_to_string(&path).expect("the liba source reads");
+        let marker = "pub fn anchor() -> i32 {\n    ";
+        let start = source
+            .find(marker)
+            .expect("the anchor body's shape holds")
+            + marker.len();
+        let digits = source[start..]
+            .chars()
+            .take_while(|char| char.is_ascii_digit())
+            .collect::<String>();
+        let current: u64 = digits.parse().expect("the anchor constant parses");
+        let from = format!("{marker}{digits}\n}}");
+        let replacement = format!("{marker}{next}\n}}", next = current + 1);
+        fs::write(&path, source.replacen(&from, &replacement, 1)).expect("the edit writes");
+        let edited_cycle = lineage
+            .build(&request(&root, &plugin))
+            .expect("the sample's edited cycle");
+        *edited = fe_window_us(&edited_cycle, "liba");
+        println!(
+            "W46 covered bench — edited arm sample {index}: liba FE window {edited} µs \
+             (the red-green reuse) | {inv12}"
+        );
+        lineage.shutdown().expect("the sample's session shuts down");
+        let _ = fs::remove_dir_all(&root);
+    }
+    let (cold_window, edited_window) = (median_of(cold_samples), median_of(edited_samples));
     assert!(
         edited_window < cold_window,
-        "the red-green reuse drops the FE window: {edited_window} µs vs {cold_window} µs"
+        "the red-green reuse drops the FE window (medians of 3): {edited_window} µs vs \
+         {cold_window} µs (cold samples {cold_samples:?}, edited samples \
+         {edited_samples:?})"
     );
     println!(
-        "W46 covered bench — edited warm cycle: wall {edited_wall:?}, liba FE window \
-         {edited_window} µs vs the cold arm's {cold_window} µs (the red-green reuse) | \
-         {inv12}"
+        "W46 covered bench — edited warm cycle: liba FE window median {edited_window} µs \
+         vs the cold arm's median {cold_window} µs (the red-green reuse) | {inv12}"
     );
 
     session.shutdown().expect("the session shuts down");

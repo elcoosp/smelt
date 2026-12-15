@@ -85,8 +85,14 @@ fn covered_flags() -> Vec<String> {
 
 /// How many leaf bodies `liba` carries: enough that a full re-typeck is
 /// measurably more session wall than the red-green reuse of one edited
-/// body against a loaded graph (the §4.1 breakdown's re-typeck term).
-const LEAF_BODIES: usize = 192;
+/// body against a loaded graph (the §4.1 breakdown's re-typeck term). The
+/// W46 recording measured this arm pair at −50 % over walls ~144 µs·k —
+/// on today's host the same fixture's walls sit ~4× lower, so the reuse
+/// delta shrank INTO the ±15-20 ms noise band a shared 2-core sandbox
+/// carries; the body count scales the re-typeck term (the reuse saves
+/// every unchanged body's queries) while the noise stays absolute, so the
+/// arm pair keeps a measurable margin the detector can read.
+const LEAF_BODIES: usize = 768;
 
 /// The fixture: two members, `libb` depending on `liba`. `liba` carries
 /// `LEAF_BODIES` small leaf bodies plus the `anchor`/`doubled` pair the
@@ -137,22 +143,39 @@ fn write_fixture(dir: &Path) {
 
 /// The one-body edit: `anchor`'s constant moves (same items, same
 /// signatures — the red-green decision's own shape). Each call moves the
-/// constant one step further, so the regression arm's edit is a fresh one.
+/// constant one step further, so every arm's edit is a fresh one.
 fn edit_anchor(dir: &Path) {
     let path = dir.join("liba/src/lib.rs");
     let source = fs::read_to_string(&path).expect("the liba source reads");
-    let (from, next) = if source.contains("    17\n}") {
-        ("    17\n}", 18_u32)
-    } else {
-        ("    18\n}", 19_u32)
-    };
-    let replacement = format!("    {next}\n}}");
-    fs::write(&path, source.replacen(from, &replacement, 1)).expect("the edit writes");
+    let marker = "pub fn anchor() -> i32 {\n    ";
+    let start = source
+        .find(marker)
+        .expect("the anchor body's shape holds")
+        + marker.len();
+    let digits = source[start..]
+        .chars()
+        .take_while(|char| char.is_ascii_digit())
+        .collect::<String>();
+    let current: u32 = digits.parse().expect("the anchor constant parses");
+    let replacement = format!("{marker}{next}\n}}", next = current + 1);
+    let from = format!("{marker}{digits}\n}}");
+    fs::write(&path, source.replacen(&from, &replacement, 1)).expect("the edit writes");
 }
 
 /// The regression arm's fresh edit (a second body move).
 fn edit_anchor_again(dir: &Path) {
     edit_anchor(dir);
+}
+
+/// The median of one arm's samples. The detector compares arm MEDIANS, not
+/// single pairs: a one-sample wall sits below this host's noise floor (±15
+/// ms scheduler steal, arena re-grow, the design-legal fallback respawn's
+/// re-map — §2.3.2), and the W46 arm margins (~8 ms of red-green reuse
+/// against ~30 ms full-re-typeck walls) must not flip on it. Every sample
+/// stays printed for the INV-12 tuple; the median is the arm's number.
+fn median_of(mut samples: [u64; 3]) -> u64 {
+    samples.sort_unstable();
+    samples[1]
 }
 
 fn request(dir: &Path, plugin: &Path) -> BuildRequest {
@@ -260,104 +283,125 @@ fn the_covered_fe_attempt_saves_the_incremental_dep_graph() {
 
 /// The reuse leg: the warm edited cycle's FE session re-opens the graph
 /// its predecessor saved and re-typecks only the edited body — the
-/// session wall drops against the cold arm's full re-typeck, exactly one
-/// unit rebuilds (INV-04), and the re-saved artifacts are fresh.
+/// session wall drops against the cold arm's full re-typeck (the arm
+/// MEDIANS over three samples), exactly one unit rebuilds (INV-04), and
+/// the re-saved artifacts are fresh. Each sample rides its OWN graph
+/// lineage (a fresh root: cold cycle → edit → warm cycle) — the W46
+/// acceptance's shape. Successive edits on ONE session accumulate the
+/// incremental state (each cycle re-saves a grown query cache the next
+/// loads), so a lineage-per-sample arm is the honest measurement; a
+/// growing-arm median would measure the accumulation, not the reuse.
 #[test]
 fn the_warm_edited_fe_session_re_typecks_only_the_edited_body() {
     let plugin = plugin_dylib();
-    let dir = scratch("reuse");
-    write_fixture(&dir);
-
-    let mut session =
-        BuildSession::begin(&request(&dir, &plugin)).expect("the resident session opens");
-    let cold = session
-        .build(&request(&dir, &plugin))
-        .expect("the cold cycle");
-    let cold_wall = fe_window_us(&cold, "liba");
-    print_inv12("the cold full-re-typeck arm", cold_wall);
-
-    edit_anchor(&dir);
-    let warm = session
-        .build(&request(&dir, &plugin))
-        .expect("the warm cycle");
-    let warm_wall = fe_window_us(&warm, "liba");
-    print_inv12("the warm red-green arm", warm_wall);
-
-    let rebuilt: Vec<&str> = warm
-        .units
-        .iter()
-        .filter(|unit| unit.rebuilt)
-        .map(|unit| unit.name.as_str())
-        .collect();
-    assert_eq!(
-        rebuilt,
-        vec!["liba", "libb"],
-        "the edited unit rebuilds and its consumer follows the moved metadata (the          recorded reads name the dep's committed .rmeta key, which a body edit moves):          {rebuilt:?}"
-    );
-    let saved = dep_graph_artifacts(&dir, "liba");
-    assert!(
-        saved.len() >= 2,
-        "the warm attempt re-saves and re-publishes its dep-graph (the sessions          accumulate one published directory each): {saved:?}"
-    );
+    let mut cold_samples = [0_u64; 3];
+    let mut warm_samples = [0_u64; 3];
+    for (index, (cold, warm)) in cold_samples.iter_mut().zip(warm_samples.iter_mut()).enumerate()
+    {
+        let root = scratch(&format!("arm-{index}"));
+        write_fixture(&root);
+        let mut session =
+            BuildSession::begin(&request(&root, &plugin)).expect("the resident session opens");
+        let cold_cycle = session
+            .build(&request(&root, &plugin))
+            .expect("the cold cycle");
+        *cold = fe_window_us(&cold_cycle, "liba");
+        print_inv12(&format!("the cold full-re-typeck arm (sample {index})"), *cold);
+        edit_anchor(&root);
+        let warm_cycle = session
+            .build(&request(&root, &plugin))
+            .expect("the warm cycle");
+        *warm = fe_window_us(&warm_cycle, "liba");
+        print_inv12(&format!("the warm red-green arm (sample {index})"), *warm);
+        let rebuilt: Vec<&str> = warm_cycle
+            .units
+            .iter()
+            .filter(|unit| unit.rebuilt)
+            .map(|unit| unit.name.as_str())
+            .collect();
+        assert_eq!(
+            rebuilt,
+            vec!["liba", "libb"],
+            "the edited unit rebuilds and its consumer follows the moved metadata (the          recorded reads name the dep's committed .rmeta key, which a body edit moves):          {rebuilt:?}"
+        );
+        let saved = dep_graph_artifacts(&root, "liba");
+        assert!(
+            saved.len() >= 4,
+            "the cold and warm attempts each re-save and re-publish their dep-graphs          (the sessions accumulate one published directory each): {saved:?}"
+        );
+        session.shutdown().expect("the session shuts down");
+        let _ = fs::remove_dir_all(&root);
+    }
+    let (cold_wall, warm_wall) = (median_of(cold_samples), median_of(warm_samples));
     assert!(
         warm_wall < cold_wall,
-        "the red-green reuse drops the FE session wall: warm {warm_wall} µs vs cold \
-         {cold_wall} µs"
+        "the red-green reuse drops the FE session wall (medians of 3): warm {warm_wall} µs \
+         vs cold {cold_wall} µs (samples cold {cold_samples:?} warm {warm_samples:?})"
     );
-    session.shutdown().expect("the session shuts down");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// The planted regression control: a lost dep-graph (the store deleted
 /// under the warm cycle — the pre-W46 shape) returns the FE session wall
 /// to the full-re-typeck scale, measurably above the red-green arm. The
-/// detector this file pins: the reuse arm's wall must sit BELOW the lost
-/// arm's, so a regression to whole-crate re-typecks fires it.
+/// detector this file pins: the reuse arm's MEDIAN must sit BELOW the lost
+/// arm's median, so a regression to whole-crate re-typecks fires it. Each
+/// sample rides its OWN lineage (fresh root: cold → edit → warm [the
+/// reuse sample] → store deleted → edit → lost [the regression sample]),
+/// the same shape the single-pair acceptance measured; the medians keep
+/// the detector above the single-sample noise floor.
 #[test]
 fn the_lost_dep_graph_regression_is_detected() {
     let plugin = plugin_dylib();
-    let dir = scratch("regression");
-    write_fixture(&dir);
-
-    let mut session =
-        BuildSession::begin(&request(&dir, &plugin)).expect("the resident session opens");
-    let cold = session
-        .build(&request(&dir, &plugin))
-        .expect("the cold cycle");
-    let cold_wall = fe_window_us(&cold, "liba");
-
-    // The red-green arm, measured first.
-    edit_anchor(&dir);
-    let warm = session
-        .build(&request(&dir, &plugin))
-        .expect("the warm cycle");
-    let warm_wall = fe_window_us(&warm, "liba");
-    print_inv12("the warm red-green arm", warm_wall);
-
-    // The planted regression: the graph is gone and a further edit
-    // re-dispatches the attempt — the next session re-typecks the whole
-    // crate, the pre-W46 shape.
-    let plugin_store = smelt_driver::incremental_root(&dir).join("plugin");
-    fs::remove_dir_all(&plugin_store).expect("the plugin store deletes");
-    edit_anchor_again(&dir);
-    let lost = session
-        .build(&request(&dir, &plugin))
-        .expect("the lost cycle");
-    let lost_wall = fe_window_us(&lost, "liba");
-    print_inv12("the lost-graph regression arm", lost_wall);
-
+    let mut warm_samples = [0_u64; 3];
+    let mut lost_samples = [0_u64; 3];
+    let mut cold_samples = [0_u64; 3];
+    for (index, ((warm, lost), cold)) in warm_samples
+        .iter_mut()
+        .zip(lost_samples.iter_mut())
+        .zip(cold_samples.iter_mut())
+        .enumerate()
+    {
+        let root = scratch(&format!("regression-{index}"));
+        write_fixture(&root);
+        let mut session =
+            BuildSession::begin(&request(&root, &plugin)).expect("the resident session opens");
+        let cold_cycle = session
+            .build(&request(&root, &plugin))
+            .expect("the cold cycle");
+        *cold = fe_window_us(&cold_cycle, "liba");
+        edit_anchor(&root);
+        let warm_cycle = session
+            .build(&request(&root, &plugin))
+            .expect("the warm cycle");
+        *warm = fe_window_us(&warm_cycle, "liba");
+        print_inv12(&format!("the warm red-green arm (sample {index})"), *warm);
+        // The planted regression: the graph is gone and a further edit
+        // re-dispatches the attempt — the next session re-typecks the whole
+        // crate, the pre-W46 shape.
+        let plugin_store = smelt_driver::incremental_root(&root).join("plugin");
+        fs::remove_dir_all(&plugin_store).expect("the plugin store deletes");
+        edit_anchor_again(&root);
+        let lost_cycle = session
+            .build(&request(&root, &plugin))
+            .expect("the lost cycle");
+        *lost = fe_window_us(&lost_cycle, "liba");
+        print_inv12(&format!("the lost-graph regression arm (sample {index})"), *lost);
+        session.shutdown().expect("the session shuts down");
+        let _ = fs::remove_dir_all(&root);
+    }
+    let (warm_wall, lost_wall) = (median_of(warm_samples), median_of(lost_samples));
+    let cold_wall = median_of(cold_samples);
     assert!(
         warm_wall < lost_wall,
-        "the detector fires: the red-green arm ({warm_wall} µs) must sit below the \
-         lost-graph arm ({lost_wall} µs)"
+        "the detector fires: the red-green arm's median ({warm_wall} µs, samples \
+         {warm_samples:?}) must sit below the lost-graph arm's median ({lost_wall} µs, \
+         samples {lost_samples:?})"
     );
     assert!(
         lost_wall >= cold_wall * 3 / 4,
         "the lost arm returns to the full-re-typeck scale ({lost_wall} µs vs cold \
          {cold_wall} µs)"
     );
-    session.shutdown().expect("the session shuts down");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// One one-shot build through the real driver (the same seam
