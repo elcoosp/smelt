@@ -84,8 +84,14 @@ pub enum Outcome {
     Err(String),
     /// The plugin attempt failed but recorded its reason (§2.4.5): the
     /// coordinator re-invokes the unit without `-Zcodegen-backend`. The
-    /// message carries the recorded reason's summary.
-    Fallback(String),
+    /// message carries the recorded reason's summary. v5: the frame also
+    /// carries the timings the session recorded (`vfs_materialize`,
+    /// `session_wall`) — a fallback's session did the work (the
+    /// incremental load, the typeck, the boundary save) and its wall is
+    /// evidence like an Ok session's; dropping it would leave the FE
+    /// attempt's row empty exactly where the covered path's recorded
+    /// fallback rides every cycle.
+    Fallback(String, Vec<(String, u64)>),
 }
 
 /// The payload of an [`Outcome::Ok`].
@@ -253,9 +259,18 @@ pub fn write_outcome(pipe: &mut impl Write, outcome: &Outcome) -> std::io::Resul
             pipe.write_all(b"err\n")?;
             write_string(pipe, message)
         }
-        Outcome::Fallback(reason) => {
+        Outcome::Fallback(reason, timings) => {
             pipe.write_all(b"fallback\n")?;
-            write_string(pipe, reason)
+            write_string(pipe, reason)?;
+            // v5: the session's phase timings, framed exactly like the Ok
+            // frame's (a decimal count line, then one length-framed name
+            // and a decimal µs line per entry).
+            pipe.write_all(format!("{}\n", timings.len()).as_bytes())?;
+            for (name, us) in timings {
+                write_string(pipe, name)?;
+                pipe.write_all(format!("{us}\n").as_bytes())?;
+            }
+            Ok(())
         }
         Outcome::Ok(report) => {
             pipe.write_all(b"ok\n")?;
@@ -293,7 +308,12 @@ pub fn read_outcome(pipe: &mut impl BufRead) -> std::io::Result<Outcome> {
     let line = read_command_line(pipe)?;
     match line.as_str() {
         "err" => Ok(Outcome::Err(read_string(pipe)?)),
-        "fallback" => Ok(Outcome::Fallback(read_string(pipe)?)),
+        "fallback" => {
+            let reason = read_string(pipe)?;
+            // v5: the session's phase timings, framed like the Ok frame's.
+            let timings = read_timings(pipe)?;
+            Ok(Outcome::Fallback(reason, timings))
+        }
         "ok" => {
             let outputs = read_strings(pipe)?.into_iter().map(PathBuf::from).collect();
             let len = read_count(pipe)?;
@@ -302,14 +322,7 @@ pub fn read_outcome(pipe: &mut impl BufRead) -> std::io::Result<Outcome> {
             let reads = ReadList::decode(&reads)
                 .map_err(|error| bad(&format!("worker read-list failed to decode: {error}")))?;
             // v4: the session's phase timings (zero or more entries).
-            let count = read_count(pipe)?;
-            let mut timings = Vec::with_capacity(count);
-            for _ in 0..count {
-                let name = read_string(pipe)?;
-                let us = read_count(pipe)?;
-                let us = u64::try_from(us).map_err(|_| bad("the session timing overflows u64"))?;
-                timings.push((name, us));
-            }
+            let timings = read_timings(pipe)?;
             Ok(Outcome::Ok(Report {
                 outputs,
                 reads,
@@ -332,6 +345,25 @@ fn read_command_line(pipe: &mut impl BufRead) -> std::io::Result<String> {
         return Err(bad("the peer closed the pipe mid-message"));
     }
     Ok(line.trim_end_matches(['\n', '\r']).to_owned())
+}
+
+/// Read the count-framed timings section both the Ok and the fallback
+/// frames carry (v4's Ok shape; v5 extends it to the fallback frame).
+///
+/// # Errors
+///
+/// Returns the underlying `io` error, or an `InvalidData` error when a
+/// count or framing line is corrupt.
+fn read_timings(pipe: &mut impl BufRead) -> std::io::Result<Vec<(String, u64)>> {
+    let count = read_count(pipe)?;
+    let mut timings = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = read_string(pipe)?;
+        let us = read_count(pipe)?;
+        let us = u64::try_from(us).map_err(|_| bad("the session timing overflows u64"))?;
+        timings.push((name, us));
+    }
+    Ok(timings)
 }
 
 fn read_count(pipe: &mut impl BufRead) -> std::io::Result<usize> {
@@ -491,7 +523,7 @@ mod tests {
                     ]
                 );
             }
-            Outcome::Fallback(_) | Outcome::Err(_) => {
+            Outcome::Fallback(..) | Outcome::Err(_) => {
                 panic!("the ok outcome lost its body")
             }
         }
@@ -499,10 +531,15 @@ mod tests {
 
     #[test]
     fn a_fallback_outcome_carries_the_reason() {
-        let outcome =
-            Outcome::Fallback("`liba` fell back to stock LLVM: empty forge subset".to_owned());
+        let outcome = Outcome::Fallback(
+            "`liba` fell back to stock LLVM: empty forge subset".to_owned(),
+            Vec::new(),
+        );
         match roundtrip_outcome(&outcome) {
-            Outcome::Fallback(reason) => assert!(reason.contains("liba")),
+            Outcome::Fallback(reason, timings) => {
+                assert!(reason.contains("liba"));
+                assert!(timings.is_empty(), "the v5 fallback frame's timings decode");
+            }
             _ => panic!("the fallback outcome lost its body"),
         }
     }
@@ -512,7 +549,7 @@ mod tests {
         let outcome = Outcome::Err("error: could not compile `libb`".to_owned());
         match roundtrip_outcome(&outcome) {
             Outcome::Err(message) => assert_eq!(message, "error: could not compile `libb`"),
-            Outcome::Ok(_) | Outcome::Fallback(_) => panic!("the err outcome lost its body"),
+            Outcome::Ok(_) | Outcome::Fallback(..) => panic!("the err outcome lost its body"),
         }
     }
 

@@ -239,7 +239,7 @@ fn speculate_reply(
 ) -> Result<(Vec<PathBuf>, ReadList), DriverError> {
     match outcome {
         Outcome::Ok(report) => Ok((report.outputs.clone(), report.reads.clone())),
-        Outcome::Fallback(reason) => {
+        Outcome::Fallback(reason, _timings) => {
             let declared: Vec<PathBuf> = job
                 .outputs
                 .iter()

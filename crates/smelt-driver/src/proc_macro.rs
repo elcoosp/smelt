@@ -1554,7 +1554,7 @@ fn compile_dep_rlib(
                 )))
             }
         }
-        Outcome::Fallback(reason) => Err(DriverError::Worker(format!(
+        Outcome::Fallback(reason, _timings) => Err(DriverError::Worker(format!(
             "the macro dep crate {} fell back unexpectedly: {reason}",
             dep.package
         ))),
@@ -1660,7 +1660,7 @@ fn compile_dylib(
                 )))
             }
         }
-        Outcome::Fallback(reason) => Err(DriverError::Worker(format!(
+        Outcome::Fallback(reason, _timings) => Err(DriverError::Worker(format!(
             "the proc-macro crate {} fell back unexpectedly: {reason}",
             plan.package
         ))),

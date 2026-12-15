@@ -222,8 +222,8 @@ fn main() {
     {
         let root = scratch(&format!("arm-{index}"));
         write_fixture(&root);
-        let mut lineage = BuildSession::begin(&request(&root, &plugin))
-            .expect("the sample's session opens");
+        let mut lineage =
+            BuildSession::begin(&request(&root, &plugin)).expect("the sample's session opens");
         let cold_cycle = lineage
             .build(&request(&root, &plugin))
             .expect("the sample's cold cycle");
@@ -235,10 +235,7 @@ fn main() {
         let path = root.join("liba/src/lib.rs");
         let source = fs::read_to_string(&path).expect("the liba source reads");
         let marker = "pub fn anchor() -> i32 {\n    ";
-        let start = source
-            .find(marker)
-            .expect("the anchor body's shape holds")
-            + marker.len();
+        let start = source.find(marker).expect("the anchor body's shape holds") + marker.len();
         let digits = source[start..]
             .chars()
             .take_while(|char| char.is_ascii_digit())

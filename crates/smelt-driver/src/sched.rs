@@ -129,6 +129,18 @@ pub struct SchedRun {
     /// evidence against the build's current inputs and adopted the
     /// speculated `.rmeta` instead of dispatching a worker.
     pub speculated: bool,
+    /// The node's own session wall (the dedicated measurement row, the
+    /// flake-retirement's split): the `compiler_entrypoint` call the
+    /// worker reported for THIS node's session — `None` when no worker
+    /// session ran (reuse-resolved, warm-served) or the outcome carried
+    /// no report. The window `start_us..commit_us` stays the
+    /// coordinator's honest wall, but it structurally carries the pool
+    /// pickup, the pipe round-trip, and a design-legal fallback respawn's
+    /// spawn+remap (§2.3.2) — terms that ride no session's work and sit
+    /// in the host's ±15-20 ms noise band. The row isolates the signal a
+    /// warm-path detector reads: the session itself, respawn cost split
+    /// out of it.
+    pub session_wall_us: Option<u64>,
 }
 
 impl SchedRun {
@@ -686,7 +698,7 @@ pub(crate) fn drive_two_phase(
             // ingots close it, or the stock-bound downstream queues its
             // measured re-invocation. `false` here means a real stall, and
             // the refusal below names it.
-            if resolve_covered_pending(pass, records, &mut slice, &mut state, &mut image) {
+            if resolve_covered_pending(pass, records, &mut slice, &mut image) {
                 continue;
             }
             let stuck: Vec<String> = slice
@@ -1487,7 +1499,6 @@ fn resolve_covered_pending(
     pass: &BuildPass<'_>,
     records: &mut FileStore,
     slice: &mut [SliceUnit],
-    state: &mut RunState,
     image: &mut Option<Image>,
 ) -> bool {
     // The covered units this cycle owes a decision: the parked attempts
@@ -1687,6 +1698,7 @@ fn resolve_reuse(
         dispatched: false,
         joint: false,
         speculated: false,
+        session_wall_us: None,
     });
     unit.cg_run = Some(SchedRun {
         unit: position,
@@ -1700,6 +1712,7 @@ fn resolve_reuse(
         dispatched: false,
         joint: false,
         speculated: false,
+        session_wall_us: None,
     });
 }
 
@@ -1998,6 +2011,7 @@ fn record_dispatch(
         dispatched: true,
         joint: false,
         speculated: false,
+        session_wall_us: None,
     };
     match phase {
         NodePhase::Fe => unit.fe_run = Some(run),
@@ -2135,6 +2149,7 @@ fn serve_speculated_fe(
         dispatched: false,
         joint: false,
         speculated: true,
+        session_wall_us: None,
     });
     unit.stage = Stage::FeCommitted;
     Ok(true)
@@ -2436,6 +2451,10 @@ fn finish_fe_ok(
             dispatched: true,
             joint: true,
             speculated: false,
+            // One session drove both halves (§2.4.4): the CG run carries
+            // the same wall the FE run's dedicated row reports — the
+            // joint session's own `compiler_entrypoint` wall.
+            session_wall_us: unit.fe_run.as_ref().and_then(|run| run.session_wall_us),
         });
         unit.record = Some(record);
         unit.outcome = Some(outcome);
@@ -2487,6 +2506,10 @@ fn finish_fe_ok(
         dispatched: true,
         joint: true,
         speculated: false,
+        // One session drove both halves (§2.4.4): the CG run carries the
+        // same wall the FE run's dedicated row reports — the joint
+        // session's own `compiler_entrypoint` wall, not a second session.
+        session_wall_us: unit.fe_run.as_ref().and_then(|run| run.session_wall_us),
     });
     unit.record = Some(record);
     unit.outcome = Some(outcome);
@@ -2533,15 +2556,41 @@ fn process_outcome(
     // the shared mapping) and `session_wall` (the `compiler_entrypoint`
     // call) — aggregate per phase into the build answer, and the build
     // report's phase list carries them beside the coordinator's own rows.
-    if let Outcome::Ok(report) = &outcome {
-        for (name, us) in &report.timings {
+    // The node's own row (the dedicated measurement row, the W47 gate's
+    // FE-window split): the session wall lands on THIS node's run record,
+    // keyed to the unit the session drove — a detector comparing session
+    // work reads the row, not the dispatch→commit window, whose pool
+    // pickup / pipe / respawn terms ride no session's work (§2.3.2). The
+    // fallback frame carries the session's timings too (proto v5): a
+    // recorded fallback's attempt did the work (the incremental load, the
+    // typeck, the boundary save) and its wall is evidence like an Ok
+    // session's — exactly where the covered path rides a fallback every
+    // cycle.
+    let session_rows: Option<&[(String, u64)]> = match &outcome {
+        Outcome::Ok(report) => Some(&report.timings),
+        Outcome::Fallback(_, timings) => Some(timings),
+        Outcome::Err(_) => None,
+    };
+    if let Some(rows) = session_rows {
+        for (name, us) in rows {
             let slot = state.worker_timings.entry(name.clone()).or_insert((0, 0));
-            slot.0 += us;
+            slot.0 += *us;
             slot.1 += 1;
+        }
+        let run = match phase {
+            NodePhase::Fe => slice[position].fe_run.as_mut(),
+            NodePhase::Cg => slice[position].cg_run.as_mut(),
+        };
+        let wall = rows
+            .iter()
+            .find(|(name, _)| name == "session_wall")
+            .map(|(_, us)| *us);
+        if let Some(run) = run {
+            run.session_wall_us = wall;
         }
     }
     match (phase, outcome) {
-        (NodePhase::Fe, Outcome::Fallback(_reason)) => {
+        (NodePhase::Fe, Outcome::Fallback(_reason, _timings)) => {
             // §2.4.5: the recorded reason is the re-invocation's mandate.
             // The worker exits after reporting; retire the slot so the CG
             // lands on a fresh process.
@@ -2598,7 +2647,7 @@ fn process_outcome(
                 unit.package, unit.name
             )))
         }
-        (NodePhase::Cg, Outcome::Fallback(reason)) => Err(DriverError::Worker(format!(
+        (NodePhase::Cg, Outcome::Fallback(reason, _timings)) => Err(DriverError::Worker(format!(
             "a CG session reported a fallback without a plugin attempt: {reason}"
         ))),
     }

@@ -233,6 +233,7 @@ fn synthesized_cascade(fe_deps: &[Vec<usize>], packages: &[xtask::corpus::Packag
             dispatched: true,
             joint: false,
             speculated: false,
+            session_wall_us: None,
         });
     }
     for (unit, _) in fe_deps.iter().enumerate() {
@@ -249,6 +250,7 @@ fn synthesized_cascade(fe_deps: &[Vec<usize>], packages: &[xtask::corpus::Packag
             dispatched: true,
             joint: false,
             speculated: false,
+            session_wall_us: None,
         });
         let _ = fe_start;
     }

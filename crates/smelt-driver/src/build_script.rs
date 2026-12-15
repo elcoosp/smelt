@@ -1258,7 +1258,7 @@ fn compile_script(
                 )))
             }
         }
-        Outcome::Fallback(reason) => Err(DriverError::Worker(format!(
+        Outcome::Fallback(reason, _timings) => Err(DriverError::Worker(format!(
             "the build script for {} fell back unexpectedly: {reason}",
             plan.package
         ))),
@@ -1377,7 +1377,7 @@ fn compile_build_dep(
                 )))
             }
         }
-        Outcome::Fallback(reason) => Err(DriverError::Worker(format!(
+        Outcome::Fallback(reason, _timings) => Err(DriverError::Worker(format!(
             "the build dependency {} fell back unexpectedly: {reason}",
             dep.name
         ))),

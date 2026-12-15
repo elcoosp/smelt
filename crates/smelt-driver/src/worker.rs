@@ -225,7 +225,7 @@ pub fn run_worker(input: &mut impl BufRead, output: &mut impl Write, env: &Worke
                         // A reported fallback ends this worker (§2.3.2: the
                         // failed attempt recovers like any dead session); the
                         // coordinator retires the slot and re-invokes.
-                        if matches!(outcome, Outcome::Fallback(_)) {
+                        if matches!(outcome, Outcome::Fallback(..)) {
                             return 1;
                         }
                     }
@@ -395,9 +395,16 @@ fn run_session(env: &WorkerEnv, job: &Job) -> Result<Outcome, String> {
         && let Some(crate_name) = crate_name(&job.args)
         && fallback_recorded(env, crate_name)
     {
-        return Ok(Outcome::Fallback(format!(
-            "`{crate_name}` falls back to stock LLVM: the plugin recorded its reason (§2.4.5)"
-        )));
+        // v5: the fallback frame carries the session's own timings — the
+        // attempt did the work (the incremental load, the typeck, the
+        // boundary save) and its wall is evidence like an Ok session's.
+        return Ok(Outcome::Fallback(
+            format!(
+                "`{crate_name}` falls back to stock LLVM: the plugin recorded its reason \
+                 (§2.4.5)"
+            ),
+            timings,
+        ));
     }
     if let Some(message) = fatal {
         return Err(message);

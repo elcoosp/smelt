@@ -787,6 +787,12 @@ pub fn drive_build(root: &Path) -> Result<BuildReport, RunError> {
 /// its measured stock re-invocation instead of exporting the ingot-link
 /// artifact of record. The plugin attempts still run (the selection records
 /// the test flow reads ride them); only the artifact of record stays stock.
+///
+/// # Errors
+///
+/// Returns [`RunError`] when the driver binary or the plugin dylib cannot
+/// be located/built, or when the build itself fails (the coordinator's
+/// compile or store error, carried verbatim).
 pub fn drive_build_stock_demand(root: &Path) -> Result<BuildReport, RunError> {
     let request = BuildRequest {
         root: root.to_path_buf(),
