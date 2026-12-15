@@ -921,6 +921,7 @@ impl BuildSession {
             unit_primary: &ingested.primary,
             unit_env: &pre_passes.unit_env,
             unit_externs: &pre_passes.proc_macro_pass.unit_externs,
+            unit_link_search: &pre_passes.proc_macro_pass.unit_link_search,
             unit_macro_reads: &pre_passes.proc_macro_pass.unit_macro_reads,
             out_dir: &dirs.out_dir,
             evidence_path: &fallbacks_path(&dirs.arena_path),
@@ -1202,12 +1203,37 @@ fn run_prepasses(
 /// `build_script::NamedKeys`).
 type ExternPairs = BTreeMap<usize, Vec<(String, PathBuf)>>;
 
+/// W48: one macro's own dep-closure members as the consumer fold receives
+/// them — (crate name, rlib path, rlib key) per member (see
+/// [`proc_macro::ProcMacroRun::closure`]).
+type ClosureExterns = Vec<(String, PathBuf, Key)>;
+
+/// W48: the per-macro closure members keyed (package, version) — the
+/// consumer fold propagates each macro's closure into its consumers'
+/// compiles (the W41 edge rule keys every join by the resolved version).
+type ClosuresByVersion = BTreeMap<(String, String), ClosureExterns>;
+
+/// W48: the per-unit extra `-L dependency=` search dirs (the proc-macro
+/// host's closure and dylib directories).
+type LinkSearch = BTreeMap<usize, Vec<PathBuf>>;
+
+/// The per-unit extra source reads (the proc-macro dylibs + the propagated
+/// closure rlibs the compile reads).
+type MacroReads = BTreeMap<usize, Vec<Key>>;
+
 /// The §3.1 W34 proc-macro host-path pre-pass result: the per-consumer
 /// `--extern` pairs and source read-list additions the build pass folds in,
 /// plus the report-row outcomes.
 struct ProcMacroPass {
     /// The per-consumer extra `--extern` pairs (crate name → host dylib path).
     unit_externs: ExternPairs,
+    /// W48: the per-consumer extra `-L dependency=` search dirs — the
+    /// proc-macro host's dep-closure directory a consumer whose macro
+    /// carries a registry dep closure searches, so rustc resolves a
+    /// closure member's own deps (and any member the explicit pairs
+    /// cannot bind, e.g. a name the unit's own resolution claims) through
+    /// the same artifacts of record.
+    unit_link_search: BTreeMap<usize, Vec<PathBuf>>,
     /// The per-consumer extra source reads (the dylib content keys).
     unit_macro_reads: BTreeMap<usize, Vec<Key>>,
     /// One outcome per proc-macro crate the workspace carries.
@@ -1254,6 +1280,10 @@ fn run_proc_macros(
     // version (the W41 edge rule), never the first plan answering to the
     // name.
     let mut dylib_by_version: BTreeMap<(String, String), (PathBuf, Key, String)> = BTreeMap::new();
+    // W48: each macro's own dep-closure members keyed (package, version) —
+    // the consumer fold propagates them (explicit `--extern` pairs + the
+    // closure's `-L` search dirs) into the consumer's compile.
+    let mut closure_by_version: ClosuresByVersion = BTreeMap::new();
     let mut outcomes: Vec<ProcMacroOutcome> = Vec::new();
     // The checkout identity is derived once per build (§3.1 checkout-local
     // keying folds it into a manifest-reading macro's expansion key), not
@@ -1284,14 +1314,23 @@ fn run_proc_macros(
                 plan.crate_name.clone(),
             ),
         );
+        closure_by_version.insert((plan.package.clone(), plan.version.clone()), run.closure);
         outcomes.push(run.outcome);
     }
     ctx.arena.commit()?;
     ctx.arena.flush()?;
-    let (unit_externs, unit_macro_reads) =
-        fold_consumer_externs(&dylib_by_version, ctx.graph, ctx.slice);
+    let host_dir = ctx.smelt_dir.join("proc-macro-host");
+    let deps_dir = host_dir.join("deps");
+    let (unit_externs, unit_link_search, unit_macro_reads) = fold_consumer_externs(
+        &dylib_by_version,
+        &closure_by_version,
+        &[deps_dir, host_dir],
+        ctx.graph,
+        ctx.slice,
+    );
     Ok(ProcMacroPass {
         unit_externs,
+        unit_link_search,
         unit_macro_reads,
         outcomes,
     })
@@ -1311,15 +1350,49 @@ fn run_proc_macros(
 /// exactly the name the consumer's source binds. W37: a bin unit consumes
 /// its proc-macros through the same fold — its `--extern` table binds the
 /// host dylib and its read-list folds the dylib's key.
+///
+/// W48 CONSUMER-SIDE PROPAGATION: the macro's own registry dep closure
+/// reaches the consumer's compile too. The expansion's tokens may name a
+/// crate the unit does not directly depend on (the macro generates
+/// `::dep_one::...` calls), and — the `serde_derive` re-export shape the
+/// recon named — a macro's METADATA records its own deps as non-private
+/// when its lib re-exports their items (`pub use
+/// serde_derive::Serialize`), so every consumer LOADING that macro's
+/// metadata must resolve those crates again. rustc's transitive dep walk
+/// resolves through the `-L` search paths ONLY (an explicit `--extern`
+/// binds the direct edges and the consumer's own prelude — it never serves
+/// a dep's metadata walk — the planted control's compile-fail detector
+/// fires exactly there), so the closure's rlib directory AND the host
+/// dylib directory join the consumer's `-L` search: the dylib dir serves a
+/// macro's dep on another macro (`serde` → `serde_derive`), the deps dir
+/// serves the closure rlibs and a member's own deps. A direct edge's
+/// binding is its OWN resolved version (the W41 edge rule), so the
+/// explicit-pair propagation fills only the names the unit does not
+/// already bind — a member that is also a direct dep keeps the unit's own
+/// resolution, never the macro's copy. Every propagated member's rlib key
+/// joins the consumer's `Source` reads (§3.1): the compile reads the
+/// metadata the closure compiled.
 fn fold_consumer_externs(
     dylib_by_version: &BTreeMap<(String, String), (PathBuf, Key, String)>,
+    closure_by_version: &ClosuresByVersion,
+    link_dirs: &[PathBuf],
     graph: &Graph,
     slice: &[usize],
-) -> (ExternPairs, BTreeMap<usize, Vec<Key>>) {
+) -> (ExternPairs, LinkSearch, MacroReads) {
     let mut unit_externs: ExternPairs = BTreeMap::new();
+    let mut unit_link_search: BTreeMap<usize, Vec<PathBuf>> = BTreeMap::new();
     let mut unit_macro_reads: BTreeMap<usize, Vec<Key>> = BTreeMap::new();
     for &index in slice {
         let unit = &graph.units()[index];
+        // The names the unit's own resolution binds first: every direct
+        // edge's dep name (the main path's rlib pairs and the proc-macro
+        // dylib pairs both bind these — a name here is never propagated
+        // over).
+        let mut bound: std::collections::BTreeSet<String> = unit
+            .deps
+            .iter()
+            .map(|dep| graph.units()[*dep].name.clone())
+            .collect();
         for dep in &unit.deps {
             let dep_unit = &graph.units()[*dep];
             if let Some((dylib_path, dylib_key, crate_name)) =
@@ -1328,10 +1401,31 @@ fn fold_consumer_externs(
                 let (name, path) = proc_macro::consumer_extern(crate_name, dylib_path);
                 unit_externs.entry(index).or_default().push((name, path));
                 unit_macro_reads.entry(index).or_default().push(*dylib_key);
+                // W48: the macro's closure members propagate to the
+                // consumer's compile — explicit `--extern` for every name
+                // the unit's own resolution does not bind, the closure's
+                // rlib directory as the `-L` search path beneath them.
+                if let Some(members) =
+                    closure_by_version.get(&(dep_unit.package.clone(), dep_unit.version.clone()))
+                {
+                    for (member_name, member_path, member_key) in members {
+                        if bound.insert(member_name.clone()) {
+                            unit_externs
+                                .entry(index)
+                                .or_default()
+                                .push((member_name.clone(), member_path.clone()));
+                            unit_macro_reads.entry(index).or_default().push(*member_key);
+                        }
+                    }
+                    unit_link_search
+                        .entry(index)
+                        .or_default()
+                        .extend(link_dirs.iter().cloned());
+                }
             }
         }
     }
-    (unit_externs, unit_macro_reads)
+    (unit_externs, unit_link_search, unit_macro_reads)
 }
 
 /// The §3.2 W32 build-script pre-pass result: the per-reader env the build
@@ -1457,6 +1551,10 @@ pub(crate) struct BuildPass<'a> {
     /// dylib's path here, so its compile resolves the macro through the
     /// CAS-keyed dylib. Empty for units without a proc-macro dependency.
     pub unit_externs: &'a ExternPairs,
+    /// The W48 per-unit extra `-L dependency=` search dirs: the proc-macro
+    /// host's dep-closure directory a consumer whose macro carries a
+    /// registry dep closure searches (see [`ProcMacroPass::unit_link_search`]).
+    pub unit_link_search: &'a BTreeMap<usize, Vec<PathBuf>>,
     /// The §3.1 per-unit extra source reads (W34): the content keys of the
     /// proc-macro dylibs a consumer depends on, folded into the consumer's
     /// `Source` read-list group so the consumer's result key folds the macro
