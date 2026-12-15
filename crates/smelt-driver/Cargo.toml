@@ -49,5 +49,9 @@ harness = false
 name = "covered_unit"
 harness = false
 
+[[bench]]
+name = "consumer_extern_propagation"
+harness = false
+
 [lints]
 workspace = true
