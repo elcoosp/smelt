@@ -180,14 +180,51 @@ fn the_run_command_answers_the_build_and_executes_the_fixture() {
     );
 
     // The build lifecycle's answer is the same answer the build command
-    // gives on the same fixture content.
+    // gives on the same fixture content — same units, same profiles, same
+    // rebuild decisions, same target kinds. The ARTIFACT shape is the one
+    // field the two commands legitimately differ on since W46's covered
+    // gate: the run lifecycle compiles with the forge emit's
+    // `-Cdebug-assertions=no` (the §2.1 flags group), every body of this
+    // fixture is inside the D-04 v1 subset there, and the linked ingots are
+    // the artifact of record; the build command's default flags leave the
+    // overflow-checked `*` in `libb::doubled` outside the subset, that crate
+    // falls back to stock honestly, and the demand propagation keeps `liba`
+    // on the stock path too (its rlib is a live consumer demand). Both
+    // shapes are asserted explicitly — the run's ingot-link artifact of
+    // record AND the build's measured stock fallback — so a regression in
+    // either direction fails here.
     assert_eq!(
         run_units.len(),
         build_units.len(),
         "run drives the same unit graph"
     );
     for (ran, built) in run_units.iter().zip(build_units.iter()) {
-        assert_eq!(ran, built, "the unit answer is the build command's");
+        let shape = |row: &UnitRow| {
+            (
+                row.package.clone(),
+                row.name.clone(),
+                row.profile.clone(),
+                row.status.clone(),
+                row.kind.clone(),
+            )
+        };
+        assert_eq!(
+            shape(ran),
+            shape(built),
+            "the unit answer is the build command's"
+        );
+    }
+    for unit in &run_units {
+        assert!(
+            unit.rlib_file.ends_with(".ingot-link"),
+            "the covered gate's artifact of record is the ingot link: {unit:?}"
+        );
+    }
+    for unit in &build_units {
+        assert!(
+            unit.rlib_file.ends_with(".rlib"),
+            "the default-flags build keeps the measured stock fallback: {unit:?}"
+        );
     }
 
     // The run's program output: the image executes the fixture's values.

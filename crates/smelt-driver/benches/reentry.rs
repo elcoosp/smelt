@@ -88,6 +88,7 @@ fn main() {
         outputs: vec![rlib.clone(), rmeta.clone()],
         plugin: None,
         env: BTreeMap::new(),
+        incremental: true,
     };
     let env = WorkerEnv {
         arena: arena_path,

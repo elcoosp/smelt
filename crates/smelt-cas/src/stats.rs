@@ -213,7 +213,9 @@ mod tests {
         assert_eq!(rows[1].count, 2);
         let after = snapshot();
         assert!(after.is_empty(), "the snapshot resets the accumulators");
-        assert_eq!(phase_count(), 16);
+        // W46: the covered close's `ingot_link` phase row joined the count
+        // (16 -> 17); the count assertion follows the live phase set.
+        assert_eq!(phase_count(), 17);
         add_bytes(STORE_COMMIT, 1);
         add_us(STORE_COMMIT, 1);
         bump(CONTENT_HASH);

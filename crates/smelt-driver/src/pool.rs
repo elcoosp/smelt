@@ -698,6 +698,16 @@ pub struct BuildRequest {
     /// unchecked word ops), and W13's release tier passes
     /// `-Copt-level=2`. Empty by default: the stock argv is unchanged.
     pub flags: Vec<String>,
+    /// W46 completion: the build carries a STOCK-ARTIFACT DEMAND — a
+    /// stock-artifact consumer follows the build, so every covered unit's
+    /// wave-end resolution keeps its measured stock re-invocation (the
+    /// artifact of record is the rlib, never the linked ingot). The `smelt
+    /// test` flow sets this: its harness sessions compile the crates from
+    /// real rlibs (`rustc --test --extern dep=<rlib>`), and an ingot-link
+    /// artifact of record cannot serve that link. The run/build flows stay
+    /// `false`: their covered closes are the feature (the dev image
+    /// executes the linked ingots).
+    pub stock_demand: bool,
     /// The profile axis the build compiles (§1.4: the unit DAG is
     /// `package × profile × target`; the ingest produces a lib unit per
     /// profile). The scheduler slices the graph to this profile's units.
@@ -1252,15 +1262,19 @@ fn run_proc_macros(
     let checkout = proc_macro::checkout_key(ctx.root)?;
     for plan in plans.values() {
         let prior_record = proc_macro::load_prior(ctx.records, &plan.package, &plan.version)?;
-        let exec = proc_macro::ProcMacroExec {
+        let mut exec = proc_macro::ProcMacroExec {
             arena_path: ctx.arena_path,
             driver: ctx.driver,
             smelt_dir: ctx.smelt_dir,
             incremental: ctx.incremental,
             worker_count: ctx.worker_count,
             checkout,
+            // W47: the macro's dep closure carries its own prior ledger —
+            // the reuse decision and the fresh records ride the same store
+            // the macro prior rides.
+            records: ctx.records,
         };
-        let run = proc_macro::execute(plan, prior_record.as_ref(), &exec, ctx.arena)?;
+        let run = proc_macro::execute(plan, prior_record.as_ref(), &mut exec, ctx.arena)?;
         proc_macro::store_prior(ctx.records, &plan.package, &plan.version, &run.prior)?;
         dylib_by_version.insert(
             (plan.package.clone(), plan.version.clone()),
@@ -1528,12 +1542,42 @@ fn proc_macro_slice(
     let plans = proc_macro::discover(root, fixture.graph.units(), slice, &fixture.lock, arena)?;
     let proc_macro_packages: std::collections::BTreeSet<(String, String)> =
         plans.keys().cloned().collect();
+    // W47: the pre-pass owns the macro crates' REGISTRY DEP CLOSURE too —
+    // a closure member the pre-pass compiles (to the rlib the macro job
+    // binds) leaves the scheduled slice, unless a scheduled unit outside
+    // the macro closure consumes it (the mixed shape: the member serves
+    // both the main pass and its own pre-pass copy, never aliased).
+    let dep_packages: std::collections::BTreeSet<(String, String)> = plans
+        .values()
+        .flat_map(|plan| {
+            plan.deps
+                .iter()
+                .map(|dep| (dep.package.clone(), dep.version.clone()))
+        })
+        .collect();
+    let units = fixture.graph.units();
+    let macro_only_dep: std::collections::BTreeSet<(String, String)> = dep_packages
+        .iter()
+        .filter(|(package, version)| {
+            !slice.iter().any(|&index| {
+                let unit = &units[index];
+                let key = (unit.package.clone(), unit.version.clone());
+                !proc_macro_packages.contains(&key)
+                    && !dep_packages.contains(&key)
+                    && unit.deps.iter().any(|&dep| {
+                        units[dep].package == *package && units[dep].version == *version
+                    })
+            })
+        })
+        .cloned()
+        .collect();
     let build_slice: Vec<usize> = slice
         .iter()
         .copied()
         .filter(|index| {
-            let unit = &fixture.graph.units()[*index];
-            !proc_macro_packages.contains(&(unit.package.clone(), unit.version.clone()))
+            let unit = &units[*index];
+            let key = (unit.package.clone(), unit.version.clone());
+            !proc_macro_packages.contains(&key) && !macro_only_dep.contains(&key)
         })
         .collect();
     Ok(ProcMacroDiscovery { plans, build_slice })
@@ -1706,37 +1750,37 @@ pub(crate) fn ingest_sources(
 
 /// Where one scheduled unit's source tree lives and what it is called in
 /// the canonical VFS surface.
-struct SourceRoot {
+pub(crate) struct SourceRoot {
     /// The disk directory the tree walks from (the package's checkout dir
     /// or the registry cache's extracted tree).
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     /// The canonical name prefix every file files under (`<package>` for a
     /// checkout-local tree, `<package>-<version>` for a registry tree —
     /// the pin is part of the name, so two checkouts of one workspace
     /// serve identical path surfaces).
-    prefix: PathBuf,
+    pub(crate) prefix: PathBuf,
     /// The crate root's path relative to `dir` (the manifest's `[lib]`
     /// / `[[bin]]` path override, or cargo's default: `src/lib.rs`,
     /// `src/main.rs`, `src/bin/<name>.rs`).
-    root_path: String,
+    pub(crate) root_path: String,
     /// The unit's target kind: a lib's tree may also walk the
     /// cargo-default `src/` when its override sits elsewhere (W35); a
     /// bin's tree is its root's directory alone.
-    kind: TargetKind,
+    pub(crate) kind: TargetKind,
     /// The package's OTHER target roots, relative to `dir` (W37): the
     /// exclusion set that keeps one unit's read-list free of another
     /// target's sources — a bin source is never a read of the lib unit,
     /// and vice versa. A skipped entry may be a file (`src/main.rs`) or a
     /// directory (`src/bin`, every file under it).
-    skip: Vec<String>,
+    pub(crate) skip: Vec<String>,
     /// The crate name the unit compiles under: unchanged for a
     /// checkout-local unit (the graph's own), the resolved manifest's lib
     /// name for a registry unit (dash-normalized where cargo normalizes).
-    crate_name: String,
+    pub(crate) crate_name: String,
     /// The edition the resolved manifest declares, when a manifest was
     /// read at resolution time (W36's registry units; the graph already
     /// carries the workspace manifests' editions).
-    edition: Edition,
+    pub(crate) edition: Edition,
 }
 
 /// The checkout-local half of [`resolve_source_root`]: the member and
@@ -2047,7 +2091,9 @@ fn lib_name_of(manifest: &Manifest, package: &str) -> Result<String, DriverError
 /// a compile error the VFS reports honestly, never a disk read. W37: the
 /// package's other target roots (`skip`) never enter the table — a unit's
 /// read-list covers its own crate, not its sibling targets'.
-fn ingest_tree(
+/// `pub(crate)` since W47: the macro pre-pass ingests a proc-macro crate's
+/// (and its registry dep closure's) full tree through this same surface.
+pub(crate) fn ingest_tree(
     arena: &mut MappedStore,
     source: &SourceRoot,
     skip: &[String],

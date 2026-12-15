@@ -134,6 +134,7 @@ fn request(dir: &Path) -> BuildRequest {
         plugin: None,
         flags: Vec::new(),
         profile: Profile::Dev,
+        stock_demand: false,
     }
 }
 

@@ -105,6 +105,7 @@ fn main() {
         plugin: None,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     };
 
     let first = run_build(&request).expect("the first build succeeds");

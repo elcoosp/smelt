@@ -1362,7 +1362,6 @@ fn harvest_covered_unit(
     records: &mut FileStore,
     slice: &mut [SliceUnit],
     position: usize,
-    base: &Instant,
     image: &mut Image,
 ) -> Result<(), DriverError> {
     let started = std::time::Instant::now();
@@ -1409,11 +1408,16 @@ fn harvest_covered_unit(
         .metadata
         .clone()
         .expect("the covered unit's attempt committed its metadata");
-    let now_us = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
     let unit = &mut slice[position];
-    if let Some(run) = &mut unit.fe_run {
-        run.commit_us = run.commit_us.max(now_us);
-    }
+    // W46 completion: the covered close does NOT move the FE run row's
+    // commit_us. The row's window is the §2.3.6 edge-rule contract —
+    // dispatch → the metadata commit (`close_fe_run` set it at the
+    // mid-flight observation the dependents' FE gates unlock on) — and the
+    // audit reads exactly that edge: inflating it to the close's time made
+    // every legitimately-gated dependent FE read as a `Race` violation (the
+    // m6 stale-save leg's audit). The close's own cost rides the
+    // `INGOT_LINK` phase row (bumped above), where the wave-end
+    // resolution's spend belongs.
     let rmeta = (unit.rmeta_path(pass.out_dir), metadata.1);
     unit.record = Some(UnitRecord {
         package,
@@ -1520,11 +1524,21 @@ fn resolve_covered_pending(
     let demand = propagate_stock_demand(slice, &children);
     // The stock flip: the stale ingot-link artifact (an inherited close's)
     // is removed and the CG re-invocation becomes this generation's
-    // record. Guarded: a flipped unit never queues twice. Returns whether
-    // the flip happened.
+    // record. Guarded: a flipped unit never flips twice (the decision loop
+    // reads `covered == Some(true)`). W46 completion: the flip does NOT
+    // queue the CG here — the unit rides the same gate every CG dispatch
+    // rides (`advance_unit`'s `FeCommitted` arm, `cg_open`), so a flipped
+    // unit's stock re-invocation waits for its dependencies' rlibs exactly
+    // like any stock unit. The immediate `ready_cg` push this replaces
+    // compiled a flipped unit against a producer's rlib that had not
+    // landed yet — the m8 bin shape (the app lib's re-invocation raced
+    // corelib's and rustc refused `corelib required to be available in
+    // rlib format`) and the m6 audit's own `Race { unit, dep }` violation.
+    // The next gate pass queues the re-invocation when its own gate opens;
+    // the stall handler re-runs this resolution until the wave is decided.
     let mut resolved = false;
-    let flip_to_stock = |slice: &mut [SliceUnit], state: &mut RunState, position: usize| -> bool {
-        if slice[position].cg_queued {
+    let flip_to_stock = |slice: &mut [SliceUnit], position: usize| -> bool {
+        if slice[position].covered != Some(true) || slice[position].cg_queued {
             return false;
         }
         if slice[position].stage == Stage::Done {
@@ -1533,8 +1547,6 @@ fn resolve_covered_pending(
             slice[position].stage = Stage::FeCommitted;
         }
         slice[position].covered = Some(false);
-        slice[position].cg_queued = true;
-        state.ready_cg.push_back(position);
         true
     };
     // The cycle's shared dev image, mapped once at the first covered
@@ -1557,7 +1569,7 @@ fn resolve_covered_pending(
     }
     if need_image && image.is_none() {
         for &position in parked.iter().chain(inherited.iter()) {
-            resolved |= flip_to_stock(slice, state, position);
+            resolved |= flip_to_stock(slice, position);
         }
         smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
         return resolved;
@@ -1580,8 +1592,13 @@ fn resolve_covered_pending(
             if !needs_decision {
                 continue;
             }
-            if demand[position] {
-                resolved |= flip_to_stock(slice, state, position);
+            // W46 completion: a build that carries the stock-artifact demand
+            // (the `smelt test` flow — its harness sessions compile the
+            // crates from real rlibs) flips every covered unit regardless of
+            // the slice's own demand edges: the consumer that follows is not
+            // a unit in this slice, so the propagation cannot see it.
+            if demand[position] || pass.request.stock_demand {
+                resolved |= flip_to_stock(slice, position);
                 continue;
             }
             if unit.stage == Stage::Done {
@@ -1592,16 +1609,14 @@ fn resolve_covered_pending(
             let Some(mapped) = image.as_mut() else {
                 continue;
             };
-            if let Err(error) =
-                harvest_covered_unit(pass, records, slice, position, &state.base, mapped)
-            {
+            if let Err(error) = harvest_covered_unit(pass, records, slice, position, mapped) {
                 // The link refused: the unit's CG reaches outside the
                 // emitted set. The stock path takes the unit back; the
                 // next iteration re-propagates the demand to its
                 // dependencies.
                 smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
                 let _ = error;
-                resolved |= flip_to_stock(slice, state, position);
+                resolved |= flip_to_stock(slice, position);
                 flipped = true;
                 break;
             }
@@ -1785,6 +1800,7 @@ fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
                 .get(&pass.slice_units[position])
                 .cloned()
                 .unwrap_or_default(),
+            incremental: true,
         },
         rmeta,
         attempts: 0,
@@ -1832,6 +1848,7 @@ fn cg_job(pass: &BuildPass<'_>, position: usize) -> Pending {
             outputs,
             plugin: None,
             env: pass.unit_env.get(&graph_index).cloned().unwrap_or_default(),
+            incremental: true,
         },
         rmeta: rmeta_of(&artifact),
         attempts: 0,

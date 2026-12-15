@@ -243,7 +243,7 @@ pub fn run_at(root: &Path) -> Result<String, TestError> {
 pub fn run_at_with(root: &Path, options: &TestOptions) -> Result<String, TestError> {
     // §1.4 step 2's inputs start with the build lifecycle: the lib
     // sessions' selection records are the changed set's current side.
-    let report = crate::run::drive_build(root)?;
+    let report = crate::run::drive_build_stock_demand(root)?;
     let mut store = crate::run::open_records(root)?;
     let crates = crate::run::crate_order(&report.units);
 

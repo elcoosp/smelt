@@ -146,6 +146,7 @@ fn corpus_two_evidence(dir: &Path) -> FileStore {
         // W12 acceptance): overflow-checked MIR records a fallback reason.
         flags: vec!["-Cdebug-assertions=no".to_owned()],
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     })
     .expect("the CORPUS-2 build succeeds");
     assert!(

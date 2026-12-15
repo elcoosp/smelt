@@ -1198,7 +1198,11 @@ fn request(
 ///
 /// Returns [`Error::Ingest`] when the name is not in the lockfile (the
 /// resolved graph — nothing is guessed) or is ambiguous without a pin.
-fn resolve_lock(lock: &Lockfile, dep: &LockDependency) -> Result<usize, Error> {
+///
+/// Public for the driver's W47 macro pre-pass: a proc-macro crate's own
+/// registry dependencies resolve through this same lock edge (the W36/W44
+/// pinned-cache resolution rides it recursively), never a name guess.
+pub fn resolve_lock(lock: &Lockfile, dep: &LockDependency) -> Result<usize, Error> {
     let candidates: Vec<usize> = lock
         .packages
         .iter()

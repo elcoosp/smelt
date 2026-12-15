@@ -98,6 +98,7 @@ fn request(dir: &Path, plugin: &Path) -> smelt_driver::BuildRequest {
         plugin: Some(plugin.to_path_buf()),
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     }
 }
 

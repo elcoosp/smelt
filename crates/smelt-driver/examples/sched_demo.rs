@@ -64,6 +64,7 @@ fn main() {
         plugin: None,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     };
     println!(
         "smelt-driver sched demo — §2.3.6 two-phase FE/CG scheduler over the two-crate fixture \

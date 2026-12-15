@@ -138,6 +138,7 @@ fn request(dir: &Path) -> BuildRequest {
         plugin: None,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     }
 }
 
@@ -440,6 +441,11 @@ fn the_proc_macro_outcome_record_roundtrips_through_the_ledger() {
     let prior = smelt_driver::ProcMacroPrior {
         source: Key::of(b"macrocrate/src/lib.rs"),
         dylib: Key::of(b"the compiled dylib bytes"),
+        tree: smelt_driver::tree_fold(&[(
+            std::path::PathBuf::from("macrocrate/src/lib.rs"),
+            Key::of(b"macrocrate/src/lib.rs"),
+        )]),
+        deps: vec![Key::of(b"the linked dep rlib")],
         reads: {
             let mut list = smelt_cas::ReadList::new();
             list.push(smelt_cas::Group::Source, Key::of(b"macrocrate/src/lib.rs"));

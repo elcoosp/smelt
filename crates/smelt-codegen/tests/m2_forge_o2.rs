@@ -122,6 +122,7 @@ fn build_with(
         plugin: Some(plugin.to_path_buf()),
         flags: tier_flags(release),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     })
     .expect("the build succeeds")
 }

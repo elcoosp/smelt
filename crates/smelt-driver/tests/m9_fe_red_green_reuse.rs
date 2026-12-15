@@ -163,6 +163,7 @@ fn request(dir: &Path, plugin: &Path) -> BuildRequest {
         plugin: Some(plugin.to_path_buf()),
         flags: covered_flags(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     }
 }
 

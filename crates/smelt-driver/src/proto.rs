@@ -31,8 +31,11 @@ use smelt_cas::{Key, ReadList};
 /// `build.rs` wrote `$OUT_DIR/gen.rs` compiles with `OUT_DIR` set to the
 /// canonical VFS path the generated file is served from). v4 adds the
 /// `ok` reply's per-session phase timings (§5 W45: the per-cycle warm
-/// breakdown's worker-side rows — `vfs_materialize`, `session_wall`).
-pub const PROTO_VERSION: u32 = 4;
+/// breakdown's worker-side rows — `vfs_materialize`, `session_wall`). v5
+/// adds the per-job incremental flag (W47: a dep-closure rlib job rides no
+/// incremental store — the session path would embed into the rlib's
+/// metadata bytes and break the checkout-free artifact identity).
+pub const PROTO_VERSION: u32 = 5;
 
 /// One compile job the coordinator hands a worker.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +62,13 @@ pub struct Job {
     /// `include!(concat!(env!("OUT_DIR"), …))` resolve through the CAS
     /// arena, not the disk. Empty for units without a build script.
     pub env: BTreeMap<String, String>,
+    /// Whether the session rides the per-root RAM incremental store (§2.3.5,
+    /// D-07) — every lib/FE session does. W47: a dep-closure rlib job does
+    /// NOT: its reuse mechanism is the input-keyed ledger, and the
+    /// incremental session path embeds into rlib metadata bytes, which would
+    /// break the checkout-free artifact identity the W37/W41 precedent
+    /// keeps (a macro dylib never embeds it; an rlib does).
+    pub incremental: bool,
 }
 
 /// What a worker reports after one job.
@@ -145,6 +155,8 @@ pub fn write_request(pipe: &mut impl Write, request: &Request) -> std::io::Resul
                 write_string(pipe, name)?;
                 write_string(pipe, value)?;
             }
+            // v5: the per-job incremental flag (W47).
+            write_string_len(pipe, usize::from(job.incremental))?;
             Ok(())
         }
     }
@@ -213,12 +225,15 @@ pub fn read_request(pipe: &mut impl BufRead) -> std::io::Result<Request> {
                 let value = read_string(pipe)?;
                 env.insert(name, value);
             }
+            // v5: the per-job incremental flag (W47).
+            let incremental = read_count(pipe)? == 1;
             Ok(Request::Run(Job {
                 args,
                 sources,
                 outputs,
                 plugin,
                 env,
+                incremental,
             }))
         }
         other => Err(bad(&format!("unknown request `{other}`"))),
@@ -417,6 +432,7 @@ mod tests {
             outputs: vec![PathBuf::from("target/smelt/out/libliba.rlib")],
             plugin: Some("libsmelt_codegen.so".to_owned()),
             env,
+            incremental: true,
         };
         assert_eq!(
             roundtrip_request(&Request::Run(job.clone())),

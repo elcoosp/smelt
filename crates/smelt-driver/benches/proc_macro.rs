@@ -195,6 +195,7 @@ fn bench_build(dir: &Path) {
         plugin: None,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     };
     let mut walls = Vec::with_capacity(CALLS);
     for call in 0..CALLS {

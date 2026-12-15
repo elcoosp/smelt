@@ -169,6 +169,7 @@ pub fn speculate_unit(
         // not speculate build scripts, so the speculated unit carries no
         // per-job env (§3.2 W32).
         env: std::collections::BTreeMap::new(),
+        incremental: true,
     };
 
     // One idle slot (§1.4 2b: "on an idle worker, OFF the command's

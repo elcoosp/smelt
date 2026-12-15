@@ -130,6 +130,7 @@ fn request_for(dir: &Path) -> BuildRequest {
         plugin: None,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     }
 }
 

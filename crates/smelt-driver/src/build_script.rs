@@ -1238,6 +1238,7 @@ fn compile_script(
         outputs: vec![host_bin.to_path_buf()],
         plugin: None,
         env: BTreeMap::new(),
+        incremental: true,
     };
     pool.send(0, &job)?;
     let outcome = loop {
@@ -1350,6 +1351,7 @@ fn compile_build_dep(
         outputs: vec![out.clone()],
         plugin: None,
         env: BTreeMap::new(),
+        incremental: true,
     };
     let mut pool = Pool::new(
         exec.driver,

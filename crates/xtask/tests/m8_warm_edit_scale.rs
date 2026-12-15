@@ -365,6 +365,7 @@ fn the_poll_tick_row_records_the_fe_boundary_latency() {
         plugin: None,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     };
     let report = smelt_driver::run_build(&request).expect("the corpus builds cold");
     let audit = report.trace.audit();
@@ -571,6 +572,7 @@ fn a_plugin_row_without_evidence_refuses() {
         plugin: None,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     };
     smelt_driver::run_build(&request).expect("the stock cold build primes the stores");
     let leaf = members.last().expect("the corpus has a leaf").clone();

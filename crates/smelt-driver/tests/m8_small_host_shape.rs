@@ -84,6 +84,7 @@ fn no_plugin_request(dir: &Path, tag: &str) -> BuildRequest {
         plugin: None,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     }
 }
 
@@ -178,6 +179,7 @@ fn the_overlap_witness_holds_at_workers_2() {
         plugin: None,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     };
     let report = run_build(&request).expect("the cascade builds at width 2");
     assert_eq!(report.units.len(), 3);

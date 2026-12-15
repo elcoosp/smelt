@@ -799,6 +799,7 @@ impl WatchSession {
             plugin: None,
             flags: vec![crate::run::FORGE_FLAG.to_owned()],
             profile: smelt_cas::Profile::Dev,
+            stock_demand: false,
         })
     }
 }

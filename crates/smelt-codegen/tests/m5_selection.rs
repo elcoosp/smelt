@@ -146,6 +146,7 @@ fn lib_selections(dir: &Path) -> BTreeMap<String, SelectionRecord> {
         plugin: None, // beside the driver binary: the plugin attempt runs
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     })
     .expect("the build succeeds");
     read_selections(dir)

@@ -67,6 +67,7 @@ fn main() {
         plugin: None,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     };
     println!(
         "smelt-driver poll demo — the FE-boundary commit latency against the {} ms poll cadence \

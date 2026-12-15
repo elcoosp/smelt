@@ -775,6 +775,27 @@ pub fn drive_build(root: &Path) -> Result<BuildReport, RunError> {
         plugin: Some(plugin_dylib()?),
         flags: vec![FORGE_FLAG.to_owned()],
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
+    };
+    run_build(&request).map_err(RunError::from)
+}
+
+/// The build the `smelt test` flow drives: the same covered-flags lifecycle
+/// with the STOCK-ARTIFACT DEMAND set (W46 completion) — the harness
+/// sessions that follow compile the crates from real rlibs (`rustc --test
+/// --extern dep=<rlib>`), so every covered unit's wave-end resolution keeps
+/// its measured stock re-invocation instead of exporting the ingot-link
+/// artifact of record. The plugin attempts still run (the selection records
+/// the test flow reads ride them); only the artifact of record stays stock.
+pub fn drive_build_stock_demand(root: &Path) -> Result<BuildReport, RunError> {
+    let request = BuildRequest {
+        root: root.to_path_buf(),
+        workers: worker_count(),
+        driver: Some(driver_binary()?),
+        plugin: Some(plugin_dylib()?),
+        flags: vec![FORGE_FLAG.to_owned()],
+        profile: smelt_cas::Profile::Dev,
+        stock_demand: true,
     };
     run_build(&request).map_err(RunError::from)
 }

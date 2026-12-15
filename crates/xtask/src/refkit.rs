@@ -384,6 +384,7 @@ fn poll_leg(corpus_root: &Path, stock_driver: &Path, crates: usize) -> RefKitLeg
         plugin: None,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     };
     let started = Instant::now();
     let report = match smelt_driver::run_build(&request) {

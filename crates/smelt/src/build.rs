@@ -194,6 +194,7 @@ fn execute_at(root: &Path, no_plugin: bool) -> Result<(BuildReport, String), Dri
         plugin,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     };
     let report = smelt_driver::run_build(&request)?;
     // §2.2.6: the command leases its answer at answer time; the guard's

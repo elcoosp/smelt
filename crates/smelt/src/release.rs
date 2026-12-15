@@ -249,6 +249,7 @@ pub fn release_at(root: &Path) -> Result<ReleaseExport, ReleaseError> {
             .map(|flag| (*flag).to_owned())
             .collect(),
         profile: smelt_cas::Profile::Release,
+        stock_demand: false,
     };
     let report = run_build(&request)?;
 

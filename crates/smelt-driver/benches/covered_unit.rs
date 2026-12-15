@@ -8,7 +8,7 @@
 //! three cycles cost: the cold covered cycle (the FE attempts + the gate's
 //! image link), the warm no-op (the reuse gate's own cost), and the
 //! edited warm cycle (the FE window against the loaded dep-graph — the
-//! §8 decode floor, R4's ~700 µs CStore decode, the honest residual
+//! §8 decode floor, R4's ~700 µs `CStore` decode, the honest residual
 //! inside stock rustc).
 //!
 //! Run with `cargo bench -p smelt-driver --bench covered_unit` or
@@ -72,9 +72,13 @@ fn write_fixture(dir: &Path) {
     .expect("the libb manifest writes");
     let mut liba = String::new();
     for index in 0..LEAF_BODIES {
-        liba.push_str(&format!(
-            "pub fn leaf_{index}() -> u32 {{\n    {index}\n}}\n\n"
-        ));
+        // `write!` over the same buffer (the pedantic gate refuses a
+        // `format!` freshly allocated only to be pushed onto a `String`).
+        std::fmt::Write::write_fmt(
+            &mut liba,
+            format_args!("pub fn leaf_{index}() -> u32 {{\n    {index}\n}}\n\n"),
+        )
+        .expect("the leaf body formats");
     }
     liba.push_str("pub fn anchor() -> i32 {\n    17\n}\n");
     fs::write(dir.join("liba/src/lib.rs"), liba).expect("the liba source writes");
@@ -106,6 +110,7 @@ fn request(dir: &Path, plugin: &Path) -> BuildRequest {
         plugin: Some(plugin.to_path_buf()),
         flags: vec!["-Cdebug-assertions=no".to_owned()],
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     }
 }
 

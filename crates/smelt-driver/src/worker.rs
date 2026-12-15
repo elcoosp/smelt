@@ -347,7 +347,12 @@ fn run_session(env: &WorkerEnv, job: &Job) -> Result<Outcome, String> {
     if let Some(plugin) = &job.plugin {
         args.push(format!("-Zcodegen-backend={plugin}"));
     }
-    args.push(format!("-Cincremental={}", incremental.display()));
+    // W47: a job that declines the incremental store compiles one-shot —
+    // the session path would embed into rlib metadata bytes (a dep-closure
+    // rlib must stay checkout-free; a dylib never embeds it).
+    if job.incremental {
+        args.push(format!("-Cincremental={}", incremental.display()));
+    }
 
     let mut callbacks = SessionCallbacks { vfs: vfs.clone() };
     // The session wall (§5 W45's second worker-side row): the whole

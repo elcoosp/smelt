@@ -145,6 +145,7 @@ fn build(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
         ))),
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     };
     let report = smelt_driver::run_build(&request)?;
     for unit in &report.units {

@@ -1726,6 +1726,7 @@ pub fn probe_warm_edit(opts: &WarmEditOpts) -> Result<CorpusReading, BoundsError
         plugin: plugin_path.clone(),
         flags: opts.flags.clone(),
         profile: Profile::Dev,
+        stock_demand: false,
     };
     // The warm path (§5 W45's S2): `resident` opens ONE `BuildSession` and
     // drives every cycle through it — the open store and the live worker
@@ -2170,6 +2171,7 @@ pub fn probe_cascade(opts: &CascadeOpts) -> Result<CorpusReading, BoundsError> {
         plugin: None,
         flags: Vec::new(),
         profile: Profile::Dev,
+        stock_demand: false,
     };
     // The cold build primes the stores; a fresh corpus rebuilds every
     // unit — the premise every cascade cycle stands on.

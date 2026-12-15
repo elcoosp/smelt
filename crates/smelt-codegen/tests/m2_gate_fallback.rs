@@ -120,6 +120,7 @@ fn build(root: &Path, driver: &Path, plugin: &Path) -> smelt_driver::BuildReport
         // only refusal reason this stage must see is the plant.
         flags: vec!["-Coverflow-checks=off".to_owned()],
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     })
     .expect("the planted build succeeds through the fallback")
 }

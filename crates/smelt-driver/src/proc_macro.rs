@@ -52,18 +52,52 @@
 //! resolution is the registry cache on disk, the compile is a spawned
 //! worker, the `--extern` is a real consumer binding.
 //!
+//! W47 (§5 Phase P9) joins the W42 residual — a macro crate's OWN registry
+//! dependencies (the `serde_derive` shape: `syn`/`quote`/`proc-macro2`) and
+//! multi-file macro trees:
+//!
+//! * the compile job's VFS table carries the crate's FULL source tree (the
+//!   W35 surface, `ingest_tree` reused): `mod` resolution, `#[path]`, and
+//!   `include_str!` resolve from the CAS; a read outside the tree refuses
+//!   the compile honestly, never a disk escape;
+//! * the macro crate's own registry dependency closure resolves
+//!   recursively through the W36/W44 pinned-cache resolution (`resolve_lock`
+//!   over the lock's rows, `decide_registry_source` against the cache,
+//!   post-order so a dep's own deps compile first), each member compiles to
+//!   a version-suffixed rlib through a real worker (`proc-macro-host/deps/`),
+//!   and the macro job carries `--extern <name>=<rlib>` for every closure
+//!   member — the join a macro that links its deps cannot compile without;
+//! * each dep rlib rides its own prior ledger keyed by its whole input
+//!   identity (tree + edition + features + the dep rlibs it linked), so a
+//!   warm cycle restores the closure from the CAS without re-spawning, and
+//!   a dep edit re-compiles exactly its reach: the rlib, the macro (the
+//!   prior's dep identity moved), and the consumer;
+//! * the macro's recorded ledger folds the dep rlib keys it linked (§3.1
+//!   "every read ... becomes part of the result's key", for the compile
+//!   inputs the join added), so the expansion key tracks the closure and a
+//!   key that forgets it is refused (the §3.6 oracle, INV-01).
+//!
+//! Named residual (not this order): a CHECKOUT-LOCAL macro's dependencies
+//! are the scheduled slice's own units — their rlibs do not exist at
+//! pre-pass time, so a checkout-local macro that links a workspace member
+//! still compiles dep-less and fails loudly (the detector's shape); and a
+//! registry macro whose dep closure carries two versions of one package
+//! compiles each version through its own job, but the per-macro closure is
+//! not deduplicated across TWO macro crates (each macro compiles its own
+//! copy). Both stay named boundaries, never guessed bindings.
+//!
 //! INV-07: every noun here is a real external interface — a spawned worker
 //! compiling a real proc-macro crate, a real `--extern` the consumer session
 //! binds — never a simulation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use smelt_cas::{
-    Edition, FileStore, Key, MappedStore, ReadList, SandboxOp, SandboxReport, Store, Tag,
-    drive_sandbox,
+    Edition, FileStore, Group, Key, MappedStore, ReadList, SandboxOp, SandboxReport, Store, Tag,
+    TargetKind, drive_sandbox,
 };
 
 use crate::build_script::{decide_registry_source, registry_cache_sources};
@@ -130,35 +164,218 @@ pub struct ProcMacroPlan {
     /// `--extern` name a consumer binds. The lib-name precedent (W36) holds:
     /// a true rename from the package name refuses at recognition.
     pub crate_name: String,
+    /// W47: the crate's FULL source tree under its canonical names (the W35
+    /// surface, `ingest_tree` reused) — every file the compile may read, the
+    /// lib root and the manifest included, sorted, so `mod` resolution and
+    /// `include_str!` serve from the CAS. The compile job's VFS table is
+    /// this map.
+    pub tree: Vec<(PathBuf, Key)>,
+    /// W47: the resolved feature set the graph's unit carries for this
+    /// package (the W40 closure fixpoint) — the `--cfg feature="…"` args the
+    /// compile rides.
+    pub features: BTreeSet<String>,
+    /// W47: the macro crate's own registry dependency closure, resolved
+    /// recursively through the W36/W44 pinned-cache resolution (the lock's
+    /// rows against the local cache), topo-ordered (a dep's own deps before
+    /// it). Empty for a zero-dependency macro (the W42 shape) and for a
+    /// checkout-local macro (the named residual: member rlibs do not exist
+    /// at pre-pass time).
+    pub deps: Vec<MacroDepPlan>,
+}
+
+/// W47: one registry-sourced crate in a proc-macro crate's own dependency
+/// closure, resolved through the W36/W44 pinned-cache resolution (the
+/// lock's exact row against the local cargo registry cache, recursively
+/// through the dep's own rows). The closure compiles post-order — a dep's
+/// own deps before it — and each member's rlib binds its consumers'
+/// `--extern` maps.
+#[derive(Clone, Debug)]
+pub struct MacroDepPlan {
+    /// The package the dep crate belongs to.
+    pub package: String,
+    /// The version the lock resolves the package under (the W41/W42 keying:
+    /// two versions of one package never alias — the slot, the rlib path,
+    /// and the plans map bind the resolved version).
+    pub version: String,
+    /// The crate name rustc compiles the dep under (the lib target's name,
+    /// dashes normalized — the W36 name-keyed precedent; a true rename
+    /// refuses at resolution).
+    pub crate_name: String,
+    /// The edition the resolved cache tree's manifest declares (the W35
+    /// per-manifest rule — never a guessed default).
+    pub edition: Edition,
+    /// The lib root's content key: the compile job's argv input.
+    pub source_key: Key,
+    /// The lib root's canonical VFS name (`<package>-<version>/…`).
+    pub source_name: PathBuf,
+    /// The manifest's content key (registered beside the tree, so a
+    /// manifest-reading dep resolves the read through the CAS).
+    pub manifest_key: Key,
+    /// The full source tree under canonical names (the W35 surface), the
+    /// manifest included, sorted.
+    pub tree: Vec<(PathBuf, Key)>,
+    /// The resolved feature set the graph's unit carries (the W40 closure
+    /// fixpoint) — the cfgs the compile rides.
+    pub features: BTreeSet<String>,
+    /// The dep's own lock-row dependencies, resolved to (package, version)
+    /// — the edges the compile job's `--extern` set binds and the topo
+    /// order follows.
+    pub deps: Vec<(String, String)>,
 }
 
 /// The stored prior run for one proc-macro crate (§3.1 "key by content +
 /// recorded reads"): the source content key, the compiled host dylib's
-/// content key, and the reads the worker's VFS recorded. The dylib bytes
-/// themselves live in the CAS under their sandbox result key
+/// content key, the W47 tree identity (the fold over the crate's full
+/// source tree, so a multi-file tree's any-file edit moves it) and dep
+/// closure identity (the rlib keys the macro linked, in dependency order —
+/// so a dep edit moves it), and the reads the worker's VFS recorded. The
+/// dylib bytes themselves live in the CAS under their sandbox result key
 /// ([`Tag::Sandbox`]); this record is the ledger that points at them and
 /// carries the read-list the next build's reuse decision re-opens.
 #[derive(Clone, Debug)]
 pub struct ProcMacroPrior {
-    /// The `src/lib.rs` content key the last run compiled.
+    /// The `src/lib.rs` content key the last run compiled (the compile
+    /// argv's input).
     pub source: Key,
     /// The compiled host proc-macro dylib's content key.
     pub dylib: Key,
+    /// W47: the tree identity the last run compiled — the fold over the
+    /// crate's full source tree (sorted canonical names × content keys),
+    /// the lib root and manifest included. A pre-W47 record carries the
+    /// unset marker (the empty `smelt macro tree 0` domain), which never
+    /// matches a live tree and honestly re-compiles once.
+    pub tree: Key,
+    /// W47: the dep closure's rlib content keys the dylib linked, in
+    /// dependency (topo) order. A pre-W47 record carries none; the gate
+    /// compares this list against the freshly compiled closure.
+    pub deps: Vec<Key>,
     /// The reads the worker's VFS recorded for the compile: every source the
     /// session opened, grouped the way `smelt why` diffs them. The sandbox
-    /// result key folds this list in (§3.1).
+    /// result key folds this list in (§3.1). W47: the dep rlib keys the
+    /// macro linked ride here too (the compile inputs the join added).
     pub reads: ReadList,
+}
+
+/// The marker a pre-W47 prior record carries in its tree slot: a fixed
+/// domain key over no input, which no live tree fold can produce.
+fn tree_unset() -> Key {
+    Key::domain("smelt macro tree 0", &[])
 }
 
 impl ProcMacroPrior {
     /// Encode the prior record for the records store: the source key, the
-    /// dylib content key, then the recorded read-list (length-prefixed, so a
-    /// short body is detected on decode).
+    /// dylib content key, the W47 tree fold, the W47 dep closure keys, then
+    /// the recorded read-list (each length-prefixed, so a short body is
+    /// detected on decode).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(self.source.as_bytes());
         out.extend_from_slice(self.dylib.as_bytes());
+        out.extend_from_slice(self.tree.as_bytes());
+        out.extend_from_slice(
+            &u64::try_from(self.deps.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        for key in &self.deps {
+            out.extend_from_slice(key.as_bytes());
+        }
+        let reads = self.reads.encode();
+        out.extend_from_slice(&u64::try_from(reads.len()).unwrap_or(u64::MAX).to_le_bytes());
+        out.extend_from_slice(&reads);
+        out
+    }
+
+    /// Decode a prior record. The W47 shape (tree + deps + reads) is tried
+    /// first; a body that exactly fits the pre-W47 shape (source, dylib,
+    /// reads) decodes with the unset tree marker and no dep keys — the
+    /// reuse gate then honestly re-compiles once against the live
+    /// identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns a string when neither shape fits or the embedded read-list is
+    /// corrupt.
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if let Ok(prior) = Self::decode_w47(bytes) {
+            return Ok(prior);
+        }
+        let mut cursor = 0;
+        let source = take_key(bytes, &mut cursor)?;
+        let dylib = take_key(bytes, &mut cursor)?;
+        let len = usize::try_from(take_u64(bytes, &mut cursor)?)
+            .map_err(|_| "the proc-macro read-list length overflowed".to_owned())?;
+        let reads_bytes = take_raw(bytes, &mut cursor, len)?;
+        let reads = ReadList::decode(reads_bytes).map_err(|error| error.to_string())?;
+        if cursor != bytes.len() {
+            return Err("the proc-macro prior record is long".to_owned());
+        }
+        Ok(Self {
+            source,
+            dylib,
+            tree: tree_unset(),
+            deps: Vec::new(),
+            reads,
+        })
+    }
+
+    /// The W47-shape parse: exact, so a legacy body never decodes as a
+    /// plausible-but-wrong W47 record.
+    fn decode_w47(bytes: &[u8]) -> Result<Self, String> {
+        let mut cursor = 0;
+        let source = take_key(bytes, &mut cursor)?;
+        let dylib = take_key(bytes, &mut cursor)?;
+        let tree = take_key(bytes, &mut cursor)?;
+        let count = usize::try_from(take_u64(bytes, &mut cursor)?)
+            .map_err(|_| "the proc-macro dep count overflowed".to_owned())?;
+        // No pre-allocation from the untrusted count: a legacy body's bytes
+        // masquerade as a huge dep list, and the bound-checks below — not a
+        // `with_capacity` — are what refuse them.
+        let mut deps = Vec::new();
+        for _ in 0..count {
+            deps.push(take_key(bytes, &mut cursor)?);
+        }
+        let len = usize::try_from(take_u64(bytes, &mut cursor)?)
+            .map_err(|_| "the proc-macro read-list length overflowed".to_owned())?;
+        let reads_bytes = take_raw(bytes, &mut cursor, len)?;
+        let reads = ReadList::decode(reads_bytes).map_err(|error| error.to_string())?;
+        if cursor != bytes.len() {
+            return Err("the proc-macro prior record is long".to_owned());
+        }
+        Ok(Self {
+            source,
+            dylib,
+            tree,
+            deps,
+            reads,
+        })
+    }
+}
+
+/// W47: the stored prior run for one dep-closure member — the input
+/// identity the rlib compiled from ([`macro_dep_input_key`]), the compiled
+/// rlib's content key, and the reads the worker's VFS recorded. The rlib
+/// bytes live in the CAS under their [`Tag::Sandbox`] key; this ledger is
+/// what the next build's reuse decision re-opens.
+#[derive(Clone, Debug)]
+pub struct MacroDepPrior {
+    /// The input identity the last run compiled from.
+    pub source: Key,
+    /// The compiled rlib's content key.
+    pub rlib: Key,
+    /// The reads the worker's VFS recorded for the compile.
+    pub reads: ReadList,
+}
+
+impl MacroDepPrior {
+    /// Encode the prior record: the input key, the rlib content key, then
+    /// the recorded read-list (length-prefixed).
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(self.source.as_bytes());
+        out.extend_from_slice(self.rlib.as_bytes());
         let reads = self.reads.encode();
         out.extend_from_slice(&u64::try_from(reads.len()).unwrap_or(u64::MAX).to_le_bytes());
         out.extend_from_slice(&reads);
@@ -174,17 +391,76 @@ impl ProcMacroPrior {
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         let mut cursor = 0;
         let source = take_key(bytes, &mut cursor)?;
-        let dylib = take_key(bytes, &mut cursor)?;
+        let rlib = take_key(bytes, &mut cursor)?;
         let len = usize::try_from(take_u64(bytes, &mut cursor)?)
-            .map_err(|_| "the proc-macro read-list length overflowed".to_owned())?;
+            .map_err(|_| "the macro dep read-list length overflowed".to_owned())?;
         let reads_bytes = take_raw(bytes, &mut cursor, len)?;
         let reads = ReadList::decode(reads_bytes).map_err(|error| error.to_string())?;
+        if cursor != bytes.len() {
+            return Err("the macro dep prior record is long".to_owned());
+        }
         Ok(Self {
             source,
-            dylib,
+            rlib,
             reads,
         })
     }
+}
+
+/// W47: the fixed-address key the dep-closure member's prior record lives
+/// under, keyed (package, version) — two versions of one package never
+/// alias one prior slot (the W41/W42 keying precedent).
+#[must_use]
+pub fn macro_dep_prior_key(package: &str, version: &str) -> Key {
+    Key::domain(
+        "smelt macrodep prior 1",
+        &[package.as_bytes(), version.as_bytes()],
+    )
+}
+
+/// W47: the input identity one dep-closure member's rlib compiles from —
+/// the resolved (package, version), the edition, the resolved features,
+/// the full source tree (sorted canonical names × content keys), and the
+/// dep rlib keys its own compile links. The reuse gate compares exactly
+/// this identity: any moved input (a tree byte, a feature, a dep edit)
+/// re-compiles the member.
+#[must_use]
+pub fn macro_dep_input_key(dep: &MacroDepPlan, extern_keys: &[Key]) -> Key {
+    let mut feed = Vec::new();
+    feed.extend_from_slice(dep.package.as_bytes());
+    feed.push(0);
+    feed.extend_from_slice(dep.version.as_bytes());
+    feed.push(0);
+    feed.push(dep.edition.code());
+    for feature in &dep.features {
+        feed.extend_from_slice(feature.as_bytes());
+        feed.push(0);
+    }
+    for (name, key) in &dep.tree {
+        feed.extend_from_slice(name.as_os_str().as_encoded_bytes());
+        feed.push(0);
+        feed.extend_from_slice(key.as_bytes());
+    }
+    for key in extern_keys {
+        feed.extend_from_slice(key.as_bytes());
+    }
+    Key::domain("smelt macrodep input 1", &[&feed])
+}
+
+/// W47: the tree identity a macro prior carries — the fold over the
+/// crate's full source tree, sorted canonical names × content keys, the
+/// lib root and manifest included. Any file's edit moves it (the W35
+/// multi-file surface made every file a compile input; the W42 gate keyed
+/// the lib root alone, which a submodule edit slips past).
+#[must_use]
+pub fn tree_fold(tree: &[(PathBuf, Key)]) -> Key {
+    let mut feed = Vec::new();
+    for (name, key) in tree {
+        feed.extend_from_slice(name.as_os_str().as_encoded_bytes());
+        feed.push(0);
+        feed.extend_from_slice(key.as_bytes());
+    }
+    Key::domain("smelt macro tree 1", &[&feed])
 }
 
 /// One proc-macro crate's answer in a [`smelt_driver::BuildReport`]: the
@@ -331,7 +607,16 @@ pub(crate) fn discover(
             let manifest_bytes = fs::read(&manifest_path).map_err(|error| {
                 io_error(&format!("reading {}", manifest_path.display()), &error)
             })?;
-            if !manifest_is_proc_macro(String::from_utf8_lossy(&manifest_bytes).as_ref()) {
+            let manifest = smelt_cas::Manifest::parse(&manifest_bytes)
+                .map_err(|error| DriverError::Ingest(error.to_string()))?;
+            let Some(spec) = manifest
+                .targets
+                .iter()
+                .find(|spec| spec.kind == smelt_cas::TargetKind::Lib)
+            else {
+                continue;
+            };
+            if !spec.proc_macro {
                 continue;
             }
             // The manifest joins the compile job's VFS table under its canonical
@@ -344,13 +629,48 @@ pub(crate) fn discover(
             if !arena.contains(&manifest_key)? {
                 arena.insert(manifest_key, Tag::Blob.pack(false), &manifest_bytes)?;
             }
-            let source_path = root.join(&unit.package).join("src/lib.rs");
+            // W47: the crate's FULL source tree joins the compile job's table
+            // (the W35 surface, `ingest_tree` reused) — `mod` resolution and
+            // `include_str!` serve from the CAS, and any file's edit moves the
+            // tree identity the reuse gate keys.
+            let lib_path = spec.path.clone().unwrap_or_else(|| "src/lib.rs".to_owned());
+            let tree = crate::pool::ingest_tree(
+                arena,
+                &crate::pool::SourceRoot {
+                    dir: root.join(&unit.package),
+                    prefix: PathBuf::from(&unit.package),
+                    root_path: lib_path.clone(),
+                    kind: TargetKind::Lib,
+                    skip: Vec::new(),
+                    crate_name: unit.name.replace('-', "_"),
+                    edition: unit.edition,
+                },
+                &[],
+            )?;
+            let source_path = root.join(&unit.package).join(&lib_path);
             let bytes = fs::read(&source_path)
                 .map_err(|error| io_error(&format!("reading {}", source_path.display()), &error))?;
             let source_key = Key::of(&bytes);
             if !arena.contains(&source_key)? {
                 arena.insert(source_key, Tag::Blob.pack(false), &bytes)?;
             }
+            let mut tree = tree;
+            tree.push((manifest_name_of(&unit.package), manifest_key));
+            tree.sort();
+            tree.dedup();
+            let features = graph_units
+                .iter()
+                .find(|candidate| {
+                    candidate.package == unit.package
+                        && candidate.version == unit.version
+                        && candidate.kind == TargetKind::Lib
+                })
+                .map(|candidate| candidate.features.clone())
+                .unwrap_or_default();
+            // The named residual: a checkout-local macro's own dependencies are
+            // the scheduled slice's units — their rlibs do not exist at
+            // pre-pass time, so the closure stays empty and a macro that links
+            // one fails loudly (the detector's shape), never a guessed binding.
             let version = unit.version.clone();
             plans.insert(
                 (unit.package.clone(), version.clone()),
@@ -359,10 +679,13 @@ pub(crate) fn discover(
                     version,
                     source_key,
                     manifest_key,
-                    source_name: source_name_of(&unit.package),
+                    source_name: PathBuf::from(&unit.package).join(&lib_path),
                     manifest_name: manifest_name_of(&unit.package),
                     edition: unit.edition,
                     crate_name: unit.name.replace('-', "_"),
+                    tree,
+                    features,
+                    deps: Vec::new(),
                 },
             );
             continue;
@@ -373,7 +696,7 @@ pub(crate) fn discover(
         // joins the §3.1 host path (the W36/W44 resolution decides the pinned
         // tree, never a neighbor guess), everything else stays on the main
         // lib path the scheduler compiles.
-        let plan = registry_plan(unit, lock, arena)?;
+        let plan = registry_plan(unit, lock, graph_units, arena)?;
         if let Some(plan) = plan {
             plans.insert((plan.package.clone(), plan.version.clone()), plan);
         }
@@ -398,9 +721,97 @@ pub(crate) fn discover(
 /// Returns [`DriverError::Io`] for unreadable cache trees, and
 /// [`DriverError::Ingest`] for a resolution the lock and the cache cannot
 /// answer, a manifest the lock never pinned, or a true lib rename.
+/// Read one pinned cache tree's manifest and validate it against the lock's
+/// pin: a mis-extracted or renamed tree never compiles under a guessed name.
+fn pinned_manifest(
+    dir: &Path,
+    package: &str,
+    version: &str,
+) -> Result<(smelt_cas::Manifest, Vec<u8>), DriverError> {
+    let manifest_path = dir.join("Cargo.toml");
+    let manifest_bytes = fs::read(&manifest_path)
+        .map_err(|error| io_error(&format!("reading {}", manifest_path.display()), &error))?;
+    let manifest = smelt_cas::Manifest::parse(&manifest_bytes)
+        .map_err(|error| DriverError::Ingest(error.to_string()))?;
+    if manifest.package != package || manifest.version != version {
+        return Err(DriverError::Ingest(format!(
+            "the registry cache tree {} declares {} {} but the lock pins {package}              {version} — refusing rather than compiling a tree the lock never named",
+            dir.display(),
+            manifest.package,
+            manifest.version
+        )));
+    }
+    Ok((manifest, manifest_bytes))
+}
+
+/// The resolved feature set the graph's unit carries for `(package,
+/// version)` (the W40 closure fixpoint) — the cfgs a compile rides.
+fn features_of(graph_units: &[smelt_cas::Unit], package: &str, version: &str) -> BTreeSet<String> {
+    graph_units
+        .iter()
+        .find(|candidate| {
+            candidate.package == package
+                && candidate.version == version
+                && candidate.kind == TargetKind::Lib
+        })
+        .map(|candidate| candidate.features.clone())
+        .unwrap_or_default()
+}
+
+/// Ingest one registry cache tree's FULL source surface (the W35 walk over
+/// the pinned tree) plus its manifest, under the `<package>-<version>`
+/// canonical prefix — the shared body of the macro plan's recognition and
+/// the dep closure's per-member resolution. Returns the manifest key and the
+/// sorted tree table the compile job's VFS serves.
+fn ingest_registry_surface(
+    arena: &mut MappedStore,
+    dir: &Path,
+    prefix: &Path,
+    lib_path: &str,
+    crate_name: &str,
+    edition: Edition,
+    manifest_bytes: &[u8],
+) -> Result<(Key, Vec<(PathBuf, Key)>), DriverError> {
+    let mut tree = crate::pool::ingest_tree(
+        arena,
+        &crate::pool::SourceRoot {
+            dir: dir.to_path_buf(),
+            prefix: prefix.to_path_buf(),
+            root_path: lib_path.to_owned(),
+            kind: TargetKind::Lib,
+            skip: Vec::new(),
+            crate_name: crate_name.to_owned(),
+            edition,
+        },
+        &[],
+    )?;
+    let manifest_key = Key::of(manifest_bytes);
+    if !arena.contains(&manifest_key)? {
+        arena.insert(manifest_key, Tag::Blob.pack(false), manifest_bytes)?;
+    }
+    tree.push((prefix.join("Cargo.toml"), manifest_key));
+    tree.sort();
+    tree.dedup();
+    Ok((manifest_key, tree))
+}
+
+/// Read one registry crate's lib root (the manifest's declared path or the
+/// cargo default) into the arena under its content key.
+fn read_lib_root(arena: &mut MappedStore, dir: &Path, lib_path: &str) -> Result<Key, DriverError> {
+    let source_path = dir.join(lib_path);
+    let bytes = fs::read(&source_path)
+        .map_err(|error| io_error(&format!("reading {}", source_path.display()), &error))?;
+    let source_key = Key::of(&bytes);
+    if !arena.contains(&source_key)? {
+        arena.insert(source_key, Tag::Blob.pack(false), &bytes)?;
+    }
+    Ok(source_key)
+}
+
 fn registry_plan(
     unit: &smelt_cas::Unit,
     lock: &smelt_cas::Lockfile,
+    graph_units: &[smelt_cas::Unit],
     arena: &mut MappedStore,
 ) -> Result<Option<ProcMacroPlan>, DriverError> {
     let row = lock
@@ -427,22 +838,8 @@ fn registry_plan(
     let cache = registry_cache_sources(&unit.package)?;
     let pinned =
         decide_registry_source(&unit.package, Some(&unit.version), &lock.packages, &cache)?;
+    let (manifest, manifest_bytes) = pinned_manifest(&pinned.dir, &unit.package, &unit.version)?;
     let manifest_path = pinned.dir.join("Cargo.toml");
-    let manifest_bytes = fs::read(&manifest_path)
-        .map_err(|error| io_error(&format!("reading {}", manifest_path.display()), &error))?;
-    let manifest = smelt_cas::Manifest::parse(&manifest_bytes)
-        .map_err(|error| DriverError::Ingest(error.to_string()))?;
-    if manifest.package != unit.package || manifest.version != unit.version {
-        return Err(DriverError::Ingest(format!(
-            "the registry cache tree {} declares {} {} but the lock pins {} {} — \
-             refusing rather than compiling a tree the lock never named",
-            pinned.dir.display(),
-            manifest.package,
-            manifest.version,
-            unit.package,
-            unit.version
-        )));
-    }
     let Some(spec) = manifest
         .targets
         .iter()
@@ -472,18 +869,47 @@ fn registry_plan(
     // W36 registry prefix — the same path surface the main ingest serves the
     // tree under, so the compile's read-list names survive across checkouts.
     let lib_path = spec.path.clone().unwrap_or_else(|| "src/lib.rs".to_owned());
-    let source_path = pinned.dir.join(&lib_path);
-    let bytes = fs::read(&source_path)
-        .map_err(|error| io_error(&format!("reading {}", source_path.display()), &error))?;
-    let source_key = Key::of(&bytes);
-    if !arena.contains(&source_key)? {
-        arena.insert(source_key, Tag::Blob.pack(false), &bytes)?;
-    }
-    let manifest_key = Key::of(&manifest_bytes);
-    if !arena.contains(&manifest_key)? {
-        arena.insert(manifest_key, Tag::Blob.pack(false), &manifest_bytes)?;
-    }
+    let source_key = read_lib_root(arena, &pinned.dir, &lib_path)?;
+    // W47: the crate's FULL source tree joins the compile job's table (the
+    // W35 surface, `ingest_tree` reused) — a multi-file macro tree (the
+    // serde_derive shape) resolves its `mod` declarations from the CAS.
     let prefix = PathBuf::from(format!("{}-{}", unit.package, unit.version));
+    let (manifest_key, tree) = ingest_registry_surface(
+        arena,
+        &pinned.dir,
+        &prefix,
+        &lib_path,
+        &crate_name,
+        manifest.edition,
+        &manifest_bytes,
+    )?;
+    let features = features_of(graph_units, &unit.package, &unit.version);
+    // W47: the macro crate's own registry dependency closure resolves
+    // recursively through the W36/W44 pinned-cache resolution — post-order,
+    // so a dep's own deps resolve before it and the compile order is ready.
+    // The closure starts from the macro's OWN dependency rows: the macro
+    // crate itself compiles through the W34/W42 dylib job, never as a
+    // closure member (a proc-macro crate-type lib compile would refuse the
+    // `#[proc_macro]` attributes).
+    let mut closure = DepClosure {
+        lock,
+        graph_units,
+        arena,
+        plans: BTreeMap::new(),
+        visiting: BTreeSet::new(),
+        order: Vec::new(),
+    };
+    for dep in &row.dependencies {
+        let index = smelt_cas::resolve_lock(lock, dep)
+            .map_err(|error| DriverError::Ingest(error.to_string()))?;
+        let dep_row = &lock.packages[index];
+        closure.resolve(&dep_row.name, &dep_row.version)?;
+    }
+    let deps = closure
+        .order
+        .iter()
+        .map(|key| closure.plans.remove(key).expect("the plan resolved"))
+        .collect();
     Ok(Some(ProcMacroPlan {
         package: unit.package.clone(),
         version: unit.version.clone(),
@@ -493,33 +919,155 @@ fn registry_plan(
         manifest_name: prefix.join("Cargo.toml"),
         edition: manifest.edition,
         crate_name,
+        tree,
+        features,
+        deps,
     }))
 }
 
-/// Whether a parsed manifest declares a `[lib] proc-macro = true` target. The
-/// scan is line-oriented (the same shape `build.rs` recognition takes) so it
-/// does not depend on a toml model of the proc-macro flag. A `[lib]` table
-/// whose `proc-macro` key is `true` (with optional surrounding whitespace)
-/// matches; anything else does not.
-fn manifest_is_proc_macro(manifest: &str) -> bool {
-    let mut in_lib_table = false;
-    for raw in manifest.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_lib_table = line == "[lib]";
-            continue;
-        }
-        if in_lib_table && let Some(rest) = line.strip_prefix("proc-macro") {
-            let rest = rest.trim_start();
-            if let Some(value) = rest.strip_prefix('=') {
-                return value.trim() == "true";
+/// W47: the recursive resolver for a proc-macro crate's own registry
+/// dependency closure. Every member resolves through the W36/W44 pinned
+/// cache (the lock's exact row against the local cargo registry cache,
+/// never a neighbor guess), post-order (a dep's own deps before it), keyed
+/// (package, version) end to end. Refusals are the honest boundaries: a
+/// non-registry dep row (git/path — vendor it), a cache tree the lock
+/// never named, a true lib rename, a lib-less dep, and a cycle.
+struct DepClosure<'a> {
+    lock: &'a smelt_cas::Lockfile,
+    graph_units: &'a [smelt_cas::Unit],
+    arena: &'a mut MappedStore,
+    plans: BTreeMap<(String, String), MacroDepPlan>,
+    visiting: BTreeSet<(String, String)>,
+    order: Vec<(String, String)>,
+}
+
+impl DepClosure<'_> {
+    /// Post-order: each direct dep row resolves (and its own closure with
+    /// it) before the caller's member — the compile order the rlib jobs
+    /// ride, deduplicated per (package, version).
+    fn resolve_direct_deps(
+        &mut self,
+        package: &str,
+        version: &str,
+    ) -> Result<Vec<(String, String)>, DriverError> {
+        let row = self
+            .lock
+            .packages
+            .iter()
+            .find(|row| row.name == package && row.version == version)
+            .ok_or_else(|| {
+                DriverError::Ingest(format!(
+                    "the macro crate's dependency {package} {version} has no lockfile \
+                     row — the closure resolves the lock's rows, never a guess"
+                ))
+            })?;
+        let mut deps_resolved: Vec<(String, String)> = Vec::new();
+        for dep in &row.dependencies {
+            let index = smelt_cas::resolve_lock(self.lock, dep)
+                .map_err(|error| DriverError::Ingest(error.to_string()))?;
+            let dep_row = &self.lock.packages[index];
+            self.resolve(&dep_row.name, &dep_row.version)?;
+            let dep_key = (dep_row.name.clone(), dep_row.version.clone());
+            if !deps_resolved.contains(&dep_key) {
+                deps_resolved.push(dep_key);
             }
         }
+        Ok(deps_resolved)
     }
-    false
+
+    fn resolve(&mut self, package: &str, version: &str) -> Result<(), DriverError> {
+        let key = (package.to_owned(), version.to_owned());
+        if self.plans.contains_key(&key) {
+            return Ok(());
+        }
+        if !self.visiting.insert(key.clone()) {
+            return Err(DriverError::Ingest(format!(
+                "the macro crate's registry dependency closure is cyclic at {package} \
+                 {version} — a resolved lock cannot cycle, so this is a lock the \
+                 engine must refuse"
+            )));
+        }
+        let row = self
+            .lock
+            .packages
+            .iter()
+            .find(|row| row.name == package && row.version == version)
+            .ok_or_else(|| {
+                DriverError::Ingest(format!(
+                    "the macro crate's dependency {package} {version} has no lockfile \
+                     row — the closure resolves the lock's rows, never a guess"
+                ))
+            })?;
+        if !row
+            .source
+            .as_deref()
+            .is_some_and(|source| source.starts_with("registry"))
+        {
+            return Err(DriverError::Ingest(format!(
+                "the macro crate's dependency {package} {version} resolves to a {} \
+                 source — a macro's own registry dependencies join through the \
+                 registry half; a git- or path-resolved macro dep must be vendored \
+                 into the closure (the named boundary, not this order)",
+                row.source.as_deref().unwrap_or("path")
+            )));
+        }
+        let deps_resolved = self.resolve_direct_deps(package, version)?;
+        let cache = registry_cache_sources(package)?;
+        let pinned = decide_registry_source(package, Some(version), &self.lock.packages, &cache)?;
+        let (manifest, manifest_bytes) = pinned_manifest(&pinned.dir, package, version)?;
+        let manifest_path = pinned.dir.join("Cargo.toml");
+        let Some(spec) = manifest
+            .targets
+            .iter()
+            .find(|spec| spec.kind == smelt_cas::TargetKind::Lib)
+        else {
+            return Err(DriverError::Ingest(format!(
+                "the macro crate's dependency {package} {version} carries no lib \
+                 target — the closure compiles lib rlibs only"
+            )));
+        };
+        let crate_name = spec.name.replace('-', "_");
+        if crate_name != package && crate_name != package.replace('-', "_") {
+            return Err(DriverError::Ingest(format!(
+                "the registry manifest {} names its lib {} but the lock resolves \
+                 package {package} under {version} — the closure compiles \
+                 name-keyed units only (the W36 precedent)",
+                manifest_path.display(),
+                spec.name
+            )));
+        }
+        let lib_path = spec.path.clone().unwrap_or_else(|| "src/lib.rs".to_owned());
+        let prefix = PathBuf::from(format!("{package}-{version}"));
+        let source_key = read_lib_root(self.arena, &pinned.dir, &lib_path)?;
+        let (manifest_key, tree) = ingest_registry_surface(
+            self.arena,
+            &pinned.dir,
+            &prefix,
+            &lib_path,
+            &crate_name,
+            manifest.edition,
+            &manifest_bytes,
+        )?;
+        let features = features_of(self.graph_units, package, version);
+        self.visiting.remove(&key);
+        self.order.push(key.clone());
+        self.plans.insert(
+            key,
+            MacroDepPlan {
+                package: package.to_owned(),
+                version: version.to_owned(),
+                crate_name,
+                edition: manifest.edition,
+                source_key,
+                source_name: prefix.join(&lib_path),
+                manifest_key,
+                tree,
+                features,
+                deps: deps_resolved,
+            },
+        );
+        Ok(())
+    }
 }
 
 /// Load the stored prior record for `(package, version)`, when one is on
@@ -607,8 +1155,12 @@ pub(crate) struct ProcMacroExec<'a> {
     /// How many workers the compile pool may hold.
     pub worker_count: usize,
     /// The checkout identity ([`checkout_key`] over the workspace root) the
-    /// sandbox key folds in exactly when the macro reads its manifest.
+    /// §3.1 checkout-local keying folds in for manifest-reading macros.
     pub checkout: Key,
+    /// W47: the records store the dep closure's prior ledger rides — the
+    /// reuse decision and the fresh records live beside the macro's own
+    /// prior.
+    pub records: &'a mut FileStore,
 }
 
 /// Execute one proc-macro crate: decide reuse through [`decide`], and on a
@@ -624,25 +1176,42 @@ pub(crate) struct ProcMacroExec<'a> {
 pub(crate) fn execute(
     plan: &ProcMacroPlan,
     prior: Option<&ProcMacroPrior>,
-    exec: &ProcMacroExec<'_>,
+    exec: &mut ProcMacroExec<'_>,
     arena: &mut MappedStore,
 ) -> Result<ProcMacroRun, DriverError> {
     let host_dylib = host_dylib_path(exec.smelt_dir, &plan.crate_name, &plan.version);
+    fs::create_dir_all(
+        host_dylib
+            .parent()
+            .expect("the host dylib path has a parent"),
+    )
+    .map_err(|error| io_error("the proc-macro-host dir failed", &error))?;
+
+    // W47: the macro's own registry dep closure compiles first — topo order
+    // (the plans are post-order), each rlib a real worker job whose
+    // `--extern` set binds the closure members it links. The reuse ledger
+    // keys each rlib by its whole input identity ([`macro_dep_input_key`]),
+    // so a dep edit re-compiles exactly its reach.
+    let (macro_externs, dep_keys) = compile_dep_closure(plan, exec, arena)?;
+    let tree_fold = tree_fold(&plan.tree);
 
     // The decision layer (§3.1): the prior's recorded reads against the
     // current source content. No prior ⇒ the first run must execute to
-    // discover the reads. The proc-macro host path is the stock path by
-    // construction (§3.1 "falls back to stock rustc" is satisfied — no plugin
-    // is attempted), so `backend_failed` is always false here and the
-    // §2.4.5 fallback record is not in play. The manifest-reader
-    // classification rides the prior's recorded reads (a read the compile
-    // served is in the ledger; the ledger is the classification's ground
-    // truth), and the checkout identity is the real workspace root's — the
-    // §3.1 "keyed checkout-local" carve-out the sandbox key folds in
-    // exactly when the macro read its manifest.
+    // discover the reads. The W47 gate extends the W42 source check with the
+    // tree identity (a multi-file tree's any-file edit moves it) and the dep
+    // closure identity (a dep edit moves its rlib key) — a stale identity
+    // re-compiles, never a stale expansion. The proc-macro host path is the
+    // stock path by construction (§3.1 "falls back to stock rustc" is
+    // satisfied — no plugin is attempted), so `backend_failed` is always
+    // false here and the §2.4.5 fallback record is not in play. The
+    // manifest-reader classification rides the prior's recorded reads (a
+    // read the compile served is in the ledger; the ledger is the
+    // classification's ground truth), and the checkout identity is the real
+    // workspace root's — the §3.1 "keyed checkout-local" carve-out the
+    // sandbox key folds in exactly when the macro read its manifest.
     let mut reuse_rejections = Vec::new();
     let reuse = prior.and_then(|prior| {
-        if prior.source == plan.source_key {
+        if prior.source == plan.source_key && prior.tree == tree_fold && prior.deps == dep_keys {
             let op = SandboxOp {
                 macro_dylib: prior.dylib,
                 input: plan.source_key,
@@ -668,36 +1237,36 @@ pub(crate) fn execute(
         }
     });
 
-    let (ran, hit, dylib_key, reads, violations) = if let Some((dylib_key, reads)) = reuse {
+    let (ran, hit, dylib_key, reads, violations) = if let Some((dylib_key, prior_reads)) = reuse {
         // Reuse: the cached dylib serves from the CAS without a spawn.
         // Restore the dylib to its host path so the consumer's `--extern`
         // resolves the artifact of record (the same restore shape the
         // scheduler's `restore_rlib_from_cas` takes for rlibs).
         restore_dylib(arena, &dylib_key, &host_dylib)?;
-        (false, true, dylib_key, reads, Vec::new())
+        (false, true, dylib_key, prior_reads, Vec::new())
     } else {
         // Compile the proc-macro crate to a host dylib through a real worker
         // (stock rustc, the same compiler_entrypoint loop every lib unit
         // rides). `--crate-type proc-macro` + `--extern proc_macro` is the
-        // cargo proc-macro compile shape.
-        fs::create_dir_all(
-            host_dylib
-                .parent()
-                .expect("the host dylib path has a parent"),
-        )
-        .map_err(|error| io_error("the proc-macro-host dir failed", &error))?;
-        let report = compile_dylib(plan, exec, &host_dylib)?;
+        // cargo proc-macro compile shape; the W47 `--extern` set joins the
+        // dep closure.
+        let report = compile_dylib(plan, exec, &host_dylib, &macro_externs)?;
         let dylib_bytes = fs::read(&host_dylib)
             .map_err(|error| io_error(&format!("reading {}", host_dylib.display()), &error))?;
         let dylib_key = Key::of(&dylib_bytes);
         if !arena.contains(&dylib_key)? {
             arena.insert(dylib_key, Tag::Sandbox.pack(false), &dylib_bytes)?;
         }
-        // The sandbox result key folds the dylib content key and the worker's
-        // recorded reads in (§3.1 "every read ... becomes part of the result's
-        // key"). A fresh compile with no prior carries no gate evidence; a
+        let mut reads = report.reads;
+        // W47: the macro's ledger folds the dep rlibs it linked (§3.1 "every
+        // read ... becomes part of the result's key", for the compile inputs
+        // the join added).
+        for key in &dep_keys {
+            reads.push(Group::Source, *key);
+        }
+        // A fresh compile with no prior carries no gate evidence; a
         // recompile over a rejected prior carries the refusal's violations.
-        (true, false, dylib_key, report.reads, reuse_rejections)
+        (true, false, dylib_key, reads, reuse_rejections)
     };
 
     // The §3.1 result key over the chosen reads: the decision layer
@@ -725,6 +1294,8 @@ pub(crate) fn execute(
     let prior = ProcMacroPrior {
         source: plan.source_key,
         dylib: dylib_key,
+        tree: tree_fold,
+        deps: dep_keys,
         reads: reads.clone(),
     };
     let outcome = ProcMacroOutcome {
@@ -745,6 +1316,96 @@ pub(crate) fn execute(
     })
 }
 
+/// The `--extern` pairs one macro compile job binds: crate name → rlib path.
+type MacroExterns = Vec<(String, PathBuf)>;
+/// The closure's rlib content keys, in dependency (topo) order — the macro
+/// prior's dep identity.
+type RlibKeys = Vec<Key>;
+
+/// Compile (or ledger-restore) the macro plan's own registry dep closure:
+/// topo order (the plans are post-order), each member's rlib a real worker
+/// job whose `--extern` set binds the closure members it links. The reuse
+/// ledger keys each rlib by its whole input identity
+/// ([`macro_dep_input_key`]) — a dep edit re-compiles exactly its reach:
+/// the rlib, the macro whose prior carried its key, the consumer. Returns
+/// the closure map ((package, version) → crate name, rlib path, rlib key)
+/// and the rlib keys in dependency order (the macro prior's dep identity).
+fn compile_dep_closure(
+    plan: &ProcMacroPlan,
+    exec: &mut ProcMacroExec<'_>,
+    arena: &mut MappedStore,
+) -> Result<(MacroExterns, RlibKeys), DriverError> {
+    let deps_dir = exec.smelt_dir.join("proc-macro-host").join("deps");
+    fs::create_dir_all(&deps_dir)
+        .map_err(|error| io_error("the proc-macro-host deps dir failed", &error))?;
+    let mut closure: BTreeMap<(String, String), (String, PathBuf, Key)> = BTreeMap::new();
+    let mut dep_keys: Vec<Key> = Vec::new();
+    for dep in &plan.deps {
+        let externs: Vec<(String, PathBuf)> = dep
+            .deps
+            .iter()
+            .map(|(package, version)| {
+                let (crate_name, path, _) = &closure[&(package.clone(), version.clone())];
+                (crate_name.clone(), path.clone())
+            })
+            .collect();
+        let extern_keys: Vec<Key> = dep
+            .deps
+            .iter()
+            .map(|(package, version)| closure[&(package.clone(), version.clone())].2)
+            .collect();
+        let dep_prior = load_dep_prior(exec.records, &dep.package, &dep.version)?;
+        let input = macro_dep_input_key(dep, &extern_keys);
+        let rlib_path = dep_rlib_path(exec.smelt_dir, &dep.crate_name, &dep.version);
+        let rlib_key = if dep_prior
+            .as_ref()
+            .is_some_and(|prior| prior.source == input)
+        {
+            let dep_prior = dep_prior.as_ref().expect("the prior matched the gate");
+            // Reuse: the cached rlib serves from the CAS without a spawn.
+            restore_dylib(arena, &dep_prior.rlib, &rlib_path)?;
+            dep_prior.rlib
+        } else {
+            let report = compile_dep_rlib(dep, exec, &rlib_path, &externs)?;
+            let bytes = fs::read(&rlib_path)
+                .map_err(|error| io_error(&format!("reading {}", rlib_path.display()), &error))?;
+            let key = Key::of(&bytes);
+            if !arena.contains(&key)? {
+                arena.insert(key, Tag::Sandbox.pack(false), &bytes)?;
+            }
+            store_dep_prior(
+                exec.records,
+                &dep.package,
+                &dep.version,
+                &MacroDepPrior {
+                    source: input,
+                    rlib: key,
+                    reads: report.reads,
+                },
+            )?;
+            key
+        };
+        closure.insert(
+            (dep.package.clone(), dep.version.clone()),
+            (dep.crate_name.clone(), rlib_path, rlib_key),
+        );
+        dep_keys.push(rlib_key);
+    }
+    // The macro job's `--extern` set: EVERY closure member (the macro links
+    // its direct deps, and rustc loads the transitive members through the
+    // same map — the join this order exists for).
+    let macro_externs: Vec<(String, PathBuf)> = plan
+        .deps
+        .iter()
+        .map(|dep| {
+            let (crate_name, path, _) =
+                closure[&(dep.package.clone(), dep.version.clone())].clone();
+            (crate_name, path)
+        })
+        .collect();
+    Ok((macro_externs, dep_keys))
+}
+
 /// The §3.1 manifest-reader classification: the macro read its manifest iff
 /// the manifest's content key appears in the recorded `Source` reads. The
 /// compile job registers the manifest beside the source, so a macro whose
@@ -755,15 +1416,167 @@ pub fn manifest_reader(reads: &ReadList, manifest_key: &Key) -> bool {
     reads.group(smelt_cas::Group::Source).contains(manifest_key)
 }
 
+/// Load the stored prior record for one dep-closure member `(package,
+/// version)`, when one is on file.
+///
+/// # Errors
+///
+/// Returns [`DriverError::Io`] when the records store fails, or when a
+/// stored record is corrupt (a short or mismatched body).
+pub(crate) fn load_dep_prior(
+    records: &mut FileStore,
+    package: &str,
+    version: &str,
+) -> Result<Option<MacroDepPrior>, DriverError> {
+    let key = macro_dep_prior_key(package, version);
+    let Some((tag, bytes)) = records.get(&key)? else {
+        return Ok(None);
+    };
+    let (kind, _) = Tag::unpack(tag).ok_or_else(|| {
+        DriverError::Io(format!("the macro dep prior for {package} has a bad tag"))
+    })?;
+    if kind != Tag::Manifest {
+        return Err(DriverError::Io(format!(
+            "the macro dep prior for {package} is not a manifest"
+        )));
+    }
+    MacroDepPrior::decode(&bytes)
+        .map(Some)
+        .map_err(|error| DriverError::Io(format!("the macro dep prior for {package}: {error}")))
+}
+
+/// Store the prior record for one dep-closure member `(package, version)`
+/// under its fixed-address key.
+///
+/// # Errors
+///
+/// Propagates the records store's insert failure.
+pub(crate) fn store_dep_prior(
+    records: &mut FileStore,
+    package: &str,
+    version: &str,
+    prior: &MacroDepPrior,
+) -> Result<(), DriverError> {
+    let key = macro_dep_prior_key(package, version);
+    records.insert(key, Tag::Manifest.pack(false), &prior.encode())?;
+    Ok(())
+}
+
+/// The rlib path one dep-closure member compiles to: the pre-pass's own
+/// deps directory, the version-suffixed name the W41/W42 keying keeps
+/// collision-free.
+#[must_use]
+fn dep_rlib_path(smelt_dir: &Path, crate_name: &str, version: &str) -> PathBuf {
+    smelt_dir.join("proc-macro-host").join("deps").join(format!(
+        "lib{}-{}.rlib",
+        crate_name.replace('-', "_"),
+        version.replace('-', "_")
+    ))
+}
+
+/// Compile one dep-closure member to `rlib_path` through a real worker: a
+/// short-lived pool sends one `--crate-type lib --emit=link` job (the same
+/// `compiler_entrypoint` loop every lib unit rides), with `--extern` pairs
+/// for the closure members the member links and `--cfg feature="…"` for its
+/// resolved feature set. The source tree is served from the shared CAS
+/// arena the worker reopens at `arena_path`. Returns the worker's reported
+/// outputs and the source reads its VFS recorded.
+fn compile_dep_rlib(
+    dep: &MacroDepPlan,
+    exec: &ProcMacroExec<'_>,
+    rlib_path: &Path,
+    externs: &[(String, PathBuf)],
+) -> Result<Report, DriverError> {
+    let mut pool = Pool::new(
+        exec.driver,
+        exec.arena_path,
+        exec.incremental,
+        exec.worker_count.max(1),
+    );
+    let mut args = vec![
+        // The edition is the crate manifest's own (W35's per-manifest rule).
+        format!("--edition={}", dep.edition.label()),
+        "--crate-name".to_owned(),
+        dep.crate_name.clone(),
+        "--crate-type".to_owned(),
+        "lib".to_owned(),
+        "--emit=link".to_owned(),
+        "-o".to_owned(),
+        rlib_path.display().to_string(),
+        // The closure's rlib directory: `--extern` binds the direct edges,
+        // and rustc resolves a dep's own deps through the `-L` search path
+        // (the main path's own rule, `pool.rs::rustc_args`).
+        "-L".to_owned(),
+        format!(
+            "dependency={}",
+            exec.smelt_dir
+                .join("proc-macro-host")
+                .join("deps")
+                .display()
+        ),
+    ];
+    // W40: the resolved feature set rides the argv, sorted (the unit's set
+    // is a `BTreeSet`) — the cfgs cargo would pass.
+    for feature in &dep.features {
+        args.push("--cfg".to_owned());
+        args.push(format!("feature=\"{feature}\""));
+    }
+    // W47: the closure members the member links join as explicit `--extern`
+    // pairs — no search path, so two versions of one crate can never alias.
+    for (name, path) in externs {
+        args.push("--extern".to_owned());
+        args.push(format!("{name}={}", path.display()));
+    }
+    args.push(dep.source_name.display().to_string());
+    let job = Job {
+        args,
+        sources: dep.tree.iter().cloned().collect(),
+        outputs: vec![rlib_path.to_path_buf()],
+        plugin: None,
+        env: BTreeMap::new(),
+        incremental: false,
+    };
+    pool.send(0, &job)?;
+    let outcome = loop {
+        if let Some((0, result)) = pool.poll(POLL_TICK) {
+            break result.map_err(|error| io_error("the macro dep worker died", &error))?;
+        }
+    };
+    pool.shutdown()?;
+    match outcome {
+        Outcome::Ok(report) => {
+            if report.outputs.iter().any(|path| path == rlib_path) {
+                Ok(report)
+            } else {
+                Err(DriverError::Worker(format!(
+                    "the macro dep crate {} compiled but produced no rlib",
+                    dep.package
+                )))
+            }
+        }
+        Outcome::Fallback(reason) => Err(DriverError::Worker(format!(
+            "the macro dep crate {} fell back unexpectedly: {reason}",
+            dep.package
+        ))),
+        Outcome::Err(message) => Err(DriverError::Worker(format!(
+            "the macro dep crate {} failed to compile: {message}",
+            dep.package
+        ))),
+    }
+}
+
 /// Compile a package's proc-macro crate to `host_dylib` through a real worker:
 /// a short-lived pool sends one `--crate-type proc-macro --extern proc_macro`
 /// job, polls its outcome, and shuts down. The source is served from the
 /// shared CAS arena the worker reopens at `arena_path`. Returns the worker's
-/// reported outputs and the source reads its VFS recorded.
+/// reported outputs and the source reads its VFS recorded. W47: the job's
+/// VFS table is the crate's FULL source tree, and the `--extern` set joins
+/// the macro's own registry dep closure (`externs`).
 fn compile_dylib(
     plan: &ProcMacroPlan,
     exec: &ProcMacroExec<'_>,
     host_dylib: &Path,
+    externs: &[(String, PathBuf)],
 ) -> Result<Report, DriverError> {
     let mut pool = Pool::new(
         exec.driver,
@@ -775,36 +1588,59 @@ fn compile_dylib(
     // dylib; `--extern proc_macro` (no path) lets rustc resolve the std
     // `proc_macro` dylib from the sysroot (a proc-macro crate links
     // `proc_macro` as a host dylib, not an rlib — the same resolution cargo's
-    // proc-macro compile relies on). The source and the manifest ride under
-    // their canonical VFS names; the bytes come from the CAS arena through
-    // the VFS. The manifest is table-only: a macro whose source never opens
-    // it records no read (§3.1 keys content-only), while a manifest-reading
-    // one resolves its `include_str!("../Cargo.toml")` through the loader's
-    // normalized lookup and the served read joins the ledger.
+    // proc-macro compile relies on). The crate's full tree rides under its
+    // canonical VFS names; the bytes come from the CAS arena through the VFS.
+    // The manifest is table-only: a macro whose source never opens it records
+    // no read (§3.1 keys content-only), while a manifest-reading one resolves
+    // its `include_str!("../Cargo.toml")` through the loader's normalized
+    // lookup and the served read joins the ledger.
+    let mut args = vec![
+        // The edition is the crate manifest's own (W35's per-manifest
+        // rule): a registry crate's resolved edition, a member's declared
+        // one — never a guessed default.
+        format!("--edition={}", plan.edition.label()),
+        "--crate-name".to_owned(),
+        plan.crate_name.clone(),
+        "--crate-type".to_owned(),
+        "proc-macro".to_owned(),
+        "--emit=link".to_owned(),
+        "-o".to_owned(),
+        host_dylib.display().to_string(),
+        "--extern".to_owned(),
+        "proc_macro".to_owned(),
+        // W47: the closure's rlib directory — `--extern` binds the direct
+        // edges only, and rustc resolves a dep's own deps through the `-L`
+        // search path (the main path's own rule, `pool.rs::rustc_args`).
+        "-L".to_owned(),
+        format!(
+            "dependency={}",
+            exec.smelt_dir
+                .join("proc-macro-host")
+                .join("deps")
+                .display()
+        ),
+    ];
+    // W40: the resolved feature set rides the argv, sorted — the cfgs cargo
+    // would pass to the macro crate.
+    for feature in &plan.features {
+        args.push("--cfg".to_owned());
+        args.push(format!("feature=\"{feature}\""));
+    }
+    // W47: the macro's own registry dep closure joins as explicit
+    // `--extern` pairs — the join a macro that links its deps cannot
+    // compile without, and the residual the W42 delivery named.
+    for (name, path) in externs {
+        args.push("--extern".to_owned());
+        args.push(format!("{name}={}", path.display()));
+    }
+    args.push(plan.source_name.display().to_string());
     let job = Job {
-        args: vec![
-            // The edition is the crate manifest's own (W35's per-manifest
-            // rule): a registry crate's resolved edition, a member's declared
-            // one — never a guessed default.
-            format!("--edition={}", plan.edition.label()),
-            "--crate-name".to_owned(),
-            plan.crate_name.clone(),
-            "--crate-type".to_owned(),
-            "proc-macro".to_owned(),
-            "--emit=link".to_owned(),
-            "-o".to_owned(),
-            host_dylib.display().to_string(),
-            "--extern".to_owned(),
-            "proc_macro".to_owned(),
-            plan.source_name.display().to_string(),
-        ],
-        sources: BTreeMap::from([
-            (plan.source_name.clone(), plan.source_key),
-            (plan.manifest_name.clone(), plan.manifest_key),
-        ]),
+        args,
+        sources: plan.tree.iter().cloned().collect(),
         outputs: vec![host_dylib.to_path_buf()],
         plugin: None,
         env: BTreeMap::new(),
+        incremental: true,
     };
     pool.send(0, &job)?;
     let outcome = loop {
@@ -911,16 +1747,142 @@ mod tests {
         let prior = ProcMacroPrior {
             source: Key::of(b"macrocrate/src/lib.rs"),
             dylib: Key::of(b"the compiled dylib bytes"),
+            tree: tree_fold(&[(
+                PathBuf::from("macrocrate/src/lib.rs"),
+                Key::of(b"macrocrate/src/lib.rs"),
+            )]),
+            deps: vec![Key::of(b"dep rlib one"), Key::of(b"dep rlib two")],
             reads,
         };
         let bytes = prior.encode();
         let decoded = ProcMacroPrior::decode(&bytes).expect("the prior decodes");
         assert_eq!(decoded.source, prior.source);
         assert_eq!(decoded.dylib, prior.dylib);
+        assert_eq!(decoded.tree, prior.tree, "the tree identity roundtrips");
+        assert_eq!(
+            decoded.deps, prior.deps,
+            "the dep closure identity roundtrips"
+        );
         assert_eq!(
             decoded.reads.key(),
             prior.reads.key(),
             "the recorded reads roundtrip"
+        );
+    }
+
+    #[test]
+    fn the_pre_w47_prior_record_still_decodes() {
+        // The W42 record shape: source, dylib, reads — no tree fold, no dep
+        // keys. It decodes with the unset tree marker and no dep identity,
+        // so the W47 gate honestly re-compiles once against the live tree.
+        let mut reads = ReadList::new();
+        reads.push(Group::Source, Key::of(b"macrocrate/src/lib.rs"));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(Key::of(b"macrocrate/src/lib.rs").as_bytes());
+        bytes.extend_from_slice(Key::of(b"the compiled dylib bytes").as_bytes());
+        let encoded = reads.encode();
+        bytes.extend_from_slice(
+            &u64::try_from(encoded.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        bytes.extend_from_slice(&encoded);
+        let decoded = ProcMacroPrior::decode(&bytes).expect("the legacy prior decodes");
+        assert_eq!(decoded.tree, tree_unset(), "the unset tree marker rides");
+        assert!(
+            decoded.deps.is_empty(),
+            "the legacy record carries no dep closure identity"
+        );
+    }
+
+    #[test]
+    fn the_tree_fold_moves_on_any_tree_file_edit() {
+        let lib = Key::of(b"lib.rs bytes");
+        let manifest = Key::of(b"Cargo.toml bytes");
+        let one = tree_fold(&[
+            (PathBuf::from("m/Cargo.toml"), manifest),
+            (PathBuf::from("m/src/lib.rs"), lib),
+        ]);
+        // The same tree folds identically.
+        assert_eq!(
+            one,
+            tree_fold(&[
+                (PathBuf::from("m/Cargo.toml"), manifest),
+                (PathBuf::from("m/src/lib.rs"), lib),
+            ])
+        );
+        // A submodule's edit (its content key moved) moves the fold — the
+        // W42 gate keyed the lib root alone, which this edit slips past.
+        let edited_inner = tree_fold(&[
+            (PathBuf::from("m/Cargo.toml"), manifest),
+            (PathBuf::from("m/src/lib.rs"), lib),
+            (PathBuf::from("m/src/deep.rs"), Key::of(b"EDITED")),
+        ]);
+        let original_inner = tree_fold(&[
+            (PathBuf::from("m/Cargo.toml"), manifest),
+            (PathBuf::from("m/src/lib.rs"), lib),
+            (PathBuf::from("m/src/deep.rs"), Key::of(b"ORIGINAL")),
+        ]);
+        assert_ne!(one, edited_inner, "a tree edit moves the identity");
+        assert_ne!(edited_inner, original_inner, "the fold keys content");
+    }
+
+    #[test]
+    fn the_macro_dep_input_key_moves_on_any_input_edit() {
+        let dep = MacroDepPlan {
+            package: "dep-one".to_owned(),
+            version: "1.0.0".to_owned(),
+            crate_name: "dep_one".to_owned(),
+            edition: Edition::E2018,
+            source_key: Key::of(b"dep src"),
+            source_name: PathBuf::from("dep-one-1.0.0/src/lib.rs"),
+            manifest_key: Key::of(b"dep manifest"),
+            tree: vec![(
+                PathBuf::from("dep-one-1.0.0/src/lib.rs"),
+                Key::of(b"dep src"),
+            )],
+            features: BTreeSet::new(),
+            deps: Vec::new(),
+        };
+        let base = macro_dep_input_key(&dep, &[]);
+        assert_eq!(
+            base,
+            macro_dep_input_key(&dep, &[]),
+            "the identity is stable"
+        );
+        // A dep's own dep edit (its rlib key moved) moves the input identity.
+        assert_ne!(
+            base,
+            macro_dep_input_key(&dep, &[Key::of(b"a moved dep rlib")]),
+            "a dep edit re-compiles the member that links it"
+        );
+        // The slot keys (package, version): two versions never alias.
+        let mut other = dep.clone();
+        other.version = "2.0.0".to_owned();
+        assert_ne!(
+            base,
+            macro_dep_input_key(&other, &[]),
+            "the version is part of the input identity"
+        );
+    }
+
+    #[test]
+    fn the_macro_dep_prior_key_is_stable_and_distinct() {
+        let a = macro_dep_prior_key("dep-one", "1.0.0");
+        assert_eq!(
+            a,
+            macro_dep_prior_key("dep-one", "1.0.0"),
+            "the slot is stable"
+        );
+        assert_ne!(
+            a,
+            macro_dep_prior_key("dep-one", "2.0.0"),
+            "the version is part of the slot identity"
+        );
+        assert_ne!(
+            a,
+            macro_dep_prior_key("dep-two", "1.0.0"),
+            "distinct packages file under distinct slots"
         );
     }
 
@@ -938,23 +1900,6 @@ mod tests {
         // proc-macro package never alias one prior slot.
         let other = proc_macro_prior_key("macrocrate", "2.0.0");
         assert_ne!(a, other, "the version is part of the slot identity");
-    }
-
-    #[test]
-    fn manifest_is_proc_macro_recognizes_the_lib_flag() {
-        assert!(manifest_is_proc_macro(
-            "[package]\nname = \"m\"\n\n[lib]\nproc-macro = true\n"
-        ));
-        assert!(!manifest_is_proc_macro(
-            "[package]\nname = \"m\"\nedition = \"2021\"\n"
-        ));
-        assert!(!manifest_is_proc_macro(
-            "[package]\nname = \"m\"\n\n[lib]\nproc-macro = false\n"
-        ));
-        // The flag inside another table does not match.
-        assert!(!manifest_is_proc_macro(
-            "[dependencies]\nproc-macro = true\n"
-        ));
     }
 
     #[test]

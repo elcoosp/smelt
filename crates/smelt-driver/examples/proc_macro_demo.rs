@@ -176,6 +176,7 @@ fn main() {
         plugin: None,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
     };
     let request = request_for(dir.clone());
 
