@@ -509,6 +509,14 @@ pub(crate) struct ProcMacroRun {
     pub outcome: ProcMacroOutcome,
     pub dylib_path: PathBuf,
     pub prior: ProcMacroPrior,
+    /// W48: the macro's own dep-closure members as the consumer fold
+    /// receives them — (crate name, rlib path, rlib key) for every member
+    /// the pre-pass compiled. The pool propagates these into each
+    /// consumer's compile (`--extern` pairs + the closure's `-L` search
+    /// dir), so the consumer's rustc resolves the crates the expansion (or
+    /// the members' metadata, the re-export shape) names — not just the
+    /// direct edges.
+    pub closure: Vec<(String, PathBuf, Key)>,
 }
 
 /// The fixed-address key the prior proc-macro record for `(package,
@@ -1192,7 +1200,7 @@ pub(crate) fn execute(
     // `--extern` set binds the closure members it links. The reuse ledger
     // keys each rlib by its whole input identity ([`macro_dep_input_key`]),
     // so a dep edit re-compiles exactly its reach.
-    let (macro_externs, dep_keys) = compile_dep_closure(plan, exec, arena)?;
+    let (macro_externs, dep_keys, closure) = compile_dep_closure(plan, exec, arena)?;
     let tree_fold = tree_fold(&plan.tree);
 
     // The decision layer (§3.1): the prior's recorded reads against the
@@ -1313,6 +1321,7 @@ pub(crate) fn execute(
         outcome,
         dylib_path: host_dylib,
         prior,
+        closure,
     })
 }
 
@@ -1322,19 +1331,26 @@ type MacroExterns = Vec<(String, PathBuf)>;
 /// prior's dep identity.
 type RlibKeys = Vec<Key>;
 
+/// The macro's own dep-closure members as the consumer fold receives them:
+/// (crate name, rlib path, rlib key) for every member. The pool propagates
+/// these into each consumer's compile (the W48 `--extern` pairs + the
+/// closure's `-L` search dir).
+type ClosureMembers = Vec<(String, PathBuf, Key)>;
+
 /// Compile (or ledger-restore) the macro plan's own registry dep closure:
 /// topo order (the plans are post-order), each member's rlib a real worker
 /// job whose `--extern` set binds the closure members it links. The reuse
 /// ledger keys each rlib by its whole input identity
 /// ([`macro_dep_input_key`]) — a dep edit re-compiles exactly its reach:
 /// the rlib, the macro whose prior carried its key, the consumer. Returns
-/// the closure map ((package, version) → crate name, rlib path, rlib key)
-/// and the rlib keys in dependency order (the macro prior's dep identity).
+/// the closure map ((package, version) → crate name, rlib path, rlib key),
+/// the rlib keys in dependency order (the macro prior's dep identity), and
+/// the whole closure's members (the W48 consumer-side propagation's data).
 fn compile_dep_closure(
     plan: &ProcMacroPlan,
     exec: &mut ProcMacroExec<'_>,
     arena: &mut MappedStore,
-) -> Result<(MacroExterns, RlibKeys), DriverError> {
+) -> Result<(MacroExterns, RlibKeys, ClosureMembers), DriverError> {
     let deps_dir = exec.smelt_dir.join("proc-macro-host").join("deps");
     fs::create_dir_all(&deps_dir)
         .map_err(|error| io_error("the proc-macro-host deps dir failed", &error))?;
@@ -1403,7 +1419,10 @@ fn compile_dep_closure(
             (crate_name, path)
         })
         .collect();
-    Ok((macro_externs, dep_keys))
+    // W48: the whole closure as the consumer fold receives it — every
+    // member's (crate name, rlib path, rlib key), the propagation's data.
+    let members: ClosureMembers = closure.into_values().collect();
+    Ok((macro_externs, dep_keys, members))
 }
 
 /// The §3.1 manifest-reader classification: the macro read its manifest iff
