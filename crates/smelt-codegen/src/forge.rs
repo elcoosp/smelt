@@ -119,17 +119,60 @@ impl CrateIngots {
 /// the fallback and re-invokes stock rustc (§2.4.5), never a wrong key and
 /// never a partial crate.
 pub fn crate_ingots(tcx: TyCtxt<'_>) -> Result<CrateIngots, String> {
+    crate_ingots_with(tcx, &|_| None).map(|(ingots, _, _)| ingots)
+}
+
+/// The retention-parameterized emit (W50 NOUN B — the plan's "selective
+/// dep-node retention (only dirty subgraph loaded)" at the engine's own
+/// evidence layer): `prior(key)` names the bytes a prior session's emit
+/// already carries at the body's compile key. A key the evidence store
+/// carries vouches for the whole emit — the same MIR folds to the same
+/// compile identity, the same identity emits byte-identical ingots under
+/// the same keys (W12's determinism contract) — so the body RETAINS the
+/// prior record instead of re-lowering and re-emitting; the unchanged
+/// bodies' evidence stays at its content-addressed place, and the lazy
+/// query-cache materialization the re-lowering drives runs for the dirty
+/// subgraph alone. The retained bytes decode with an INV-01 check (the
+/// header must vouch for its key); any decode miss or vouch failure
+/// fails the crate honestly (§2.4.5 — never a wrong byte).
+///
+/// Retention is a DEV-tier mechanism: the release tier's pass pipeline
+/// splices same-crate callees from the lowered SSA, so a retained body
+/// would starve the inline pass — the release tier keeps the
+/// every-body lower and emits the full set. The warm-edit corpora and
+/// the covered-arm fixtures run the dev tier.
+///
+/// Returns the ingot set plus the per-session evidence counts
+/// (`retained`, `derived`) the backend notes for the per-cycle
+/// breakdown.
+///
+/// # Errors
+///
+/// Returns the first unsupported construct's reason (the caller records
+/// the fallback and re-invokes stock rustc, §2.4.5, never a wrong key
+/// and never a partial crate), a retained record's decode failure, or a
+/// vouch failure.
+pub fn crate_ingots_with(
+    tcx: TyCtxt<'_>,
+    prior: &dyn Fn(Key) -> Option<Vec<u8>>,
+) -> Result<(CrateIngots, u64, u64), String> {
     let tier = tier_of(tcx);
     let target = target_of(tcx)?;
     let panic = panic_of(tcx)?;
     let producer = producer_id();
+    let retain = tier == Tier::Dev;
 
     let mut bodies: Vec<_> = tcx.mir_keys(()).iter().copied().collect();
     bodies.sort_by_key(|def| def.local_def_index);
     // The lowering first: the `-O2` pipeline's inline pass splices
     // same-crate callees that are on file, so every body lowers before
-    // any of them optimizes.
+    // any of them optimizes. A retained body contributes no SSA — the
+    // callees map carries the lowered subset, which the pipeline (a
+    // release-tier edge) never consults when retention is off there.
     let mut lowered = Vec::with_capacity(bodies.len());
+    let mut ingots: Vec<(Key, Ingot)> = Vec::with_capacity(bodies.len());
+    let mut retained_count = 0u64;
+    let mut derived_count = 0u64;
     for def in bodies {
         // Const/static initializers lower to no ingot — the emitter
         // covers the bodies codegen executes (§2.4.3), and `optimized_mir`
@@ -139,17 +182,33 @@ pub fn crate_ingots(tcx: TyCtxt<'_>) -> Result<CrateIngots, String> {
             Some(_) => continue,
         }
         let body = tcx.optimized_mir(def);
-        let ssa = lower_body(tcx, def, body)?;
         let compile_id = body_identity(tcx, body);
         let symbol = symbol_of(tcx, def.to_def_id());
-        lowered.push((compile_id, ssa, symbol));
+        // The compile key is the identity inputs' derivation (no SSA
+        // bytes): the vouch the retention reads through.
+        let key = smelt_cas::compile_key(&compile_id, tier, target, panic, producer);
+        if retain && let Some(bytes) = prior(key) {
+            let ingot = Ingot::from_bytes(&bytes)
+                .map_err(|error| format!("the retained ingot failed to decode: {error}"))?;
+            if Key::from_bytes(ingot.header().key) != key {
+                return Err(format!(
+                    "the retained ingot's header does not vouch for its key (INV-01): \
+                     {key:?}"
+                ));
+            }
+            ingots.push((key, ingot));
+            retained_count += 1;
+            continue;
+        }
+        let ssa = lower_body(tcx, def, body)?;
+        lowered.push((compile_id, ssa, symbol, key));
+        derived_count += 1;
     }
     let callees: std::collections::BTreeMap<u64, Body> = lowered
         .iter()
-        .map(|(_, ssa, symbol)| (*symbol, ssa.clone()))
+        .map(|(_, ssa, symbol, _)| (*symbol, ssa.clone()))
         .collect();
-    let mut ingots = Vec::with_capacity(lowered.len());
-    for (compile_id, mut ssa, symbol) in lowered {
+    for (compile_id, mut ssa, symbol, key) in lowered {
         // §2.4.3 (W13): the release tier runs the plan's pass pipeline
         // over the same SSA, in the plan's order, before the emit; the
         // dev tier emits as lowered. A pipeline pass that broke SSA is an
@@ -159,9 +218,9 @@ pub fn crate_ingots(tcx: TyCtxt<'_>) -> Result<CrateIngots, String> {
         }
         let ingot = emit(&ssa, &compile_id, tier, symbol, target, panic, producer)
             .map_err(|error| format!("the emit refused the body: {error}"))?;
-        ingots.push((Key::from_bytes(ingot.header().key), ingot));
+        ingots.push((key, ingot));
     }
-    Ok(CrateIngots::new(ingots))
+    Ok((CrateIngots::new(ingots), retained_count, derived_count))
 }
 
 /// The §2.4.3 `-O2` pipeline over one lowered body: the five plan-named

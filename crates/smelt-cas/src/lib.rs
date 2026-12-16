@@ -110,6 +110,7 @@ mod sandbox;
 mod sched;
 mod segment;
 mod selection;
+pub mod session_clock;
 mod sim;
 mod speculate;
 pub mod stats;

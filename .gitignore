@@ -27,3 +27,7 @@ core
 # The gate49 evidence logs (the CORPUS-RG build + the W46 warm-edit gate
 # record) — delivered in the zip beside the perf/ artifacts.
 /gate49-logs
+
+# The gate50 evidence logs (the W50 diagnosis + retention gate record) —
+# delivered in the zip beside the perf/ artifacts.
+/gate50-logs

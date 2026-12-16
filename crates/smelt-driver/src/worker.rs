@@ -360,14 +360,23 @@ fn run_session(env: &WorkerEnv, job: &Job) -> Result<Outcome, String> {
     // dep-graph load, and the backend work the session drove — timed
     // exactly as the session spans it.
     let session_started = std::time::Instant::now();
+    // W50 NOUN A: the session clock opens here, so every backend-side
+    // row (the front-end span the backend observed, the save, the
+    // publish) measures against this session's start. The rows drain
+    // into the report's timings below — the per-cycle breakdown renders
+    // them beside the W49 BEFORE row.
+    smelt_cas::session_clock::session_start();
     let ran = catch_fatal_errors(|| {
         rustc_driver_impl::compiler_entrypoint(&args, &mut callbacks);
     });
     let session_wall_us = smelt_cas::stats::elapsed_us(session_started.elapsed());
-    let timings = vec![
+    let mut timings = vec![
         ("vfs_materialize".to_owned(), vfs_materialize_us),
         ("session_wall".to_owned(), session_wall_us),
     ];
+    for (name, us) in smelt_cas::session_clock::drain() {
+        timings.push((name, us));
+    }
     let fatal = ran
         .as_ref()
         .err()

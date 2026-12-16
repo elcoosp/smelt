@@ -148,6 +148,16 @@ impl CodegenBackend for SmeltBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        // W50 NOUN A: the point the front-end handed control to the
+        // backend — the span that carried the incremental dep-graph load,
+        // the parse, the expansion, and the re-typeck the red-green
+        // decision drove. The row rides the session clock to the report's
+        // timings, so the per-cycle breakdown can split the front-end
+        // span from the evidence + save below; the session wall then
+        // decomposes exactly: front-end (load incl.) + evidence + save +
+        // publish + tail.
+        let evidence_started = std::time::Instant::now();
+        smelt_cas::session_clock::note_at_session_start("fe_attempt");
         let crate_name = tcx.crate_name(LOCAL_CRATE).to_string();
         // §2.4.2 (W10b): the compile identity is derived from the live
         // MIR before the fallback aborts the session, and the per-crate
@@ -212,7 +222,24 @@ impl CodegenBackend for SmeltBackend {
         // Either way the stock re-invocation follows (§2.4.5) unless the
         // build path consumes the linked ingots as the artifact of record
         // (W46's gate) — the fallback diagnostic names which class fired.
-        let ingots_result = crate::forge::crate_ingots(tcx);
+        // W50 NOUN B: the emit runs with the evidence store as the
+        // retention carrier — a key the prior emit already carries
+        // retains its record (the dirty subgraph alone re-lowers and
+        // re-emits), and the per-session counts ride the session clock
+        // to the per-cycle breakdown. The store opens ONCE for the
+        // derivation; a failed open re-derives everything, never a
+        // wrong byte.
+        let prior_store = crate::handle::prior_ingot_store().unwrap_or_else(|_error| None);
+        let prior: &dyn Fn(smelt_cas::Key) -> Option<Vec<u8>> = match &prior_store {
+            Some(store) => &|key| store.get(&key).ok().flatten().map(|(_tag, bytes)| bytes),
+            None => &|_| None,
+        };
+        let ingots_result =
+            crate::forge::crate_ingots_with(tcx, prior).map(|(ingots, retained, derived)| {
+                smelt_cas::session_clock::note_count("evidence_retained", retained);
+                smelt_cas::session_clock::note_count("evidence_derived", derived);
+                ingots
+            });
         let tier = crate::identity::tier_of(tcx);
         // §2.3.5 (W46 NOUN B): the front-end attempt's incremental
         // dep-graph outlives the session. rustc's own end-of-session save
@@ -225,6 +252,7 @@ impl CodegenBackend for SmeltBackend {
         // save refuses a session that carries errors, and the warm cycle's
         // next attempt re-opens the graph its predecessor saved, so only
         // the edited body's queries re-execute (the §4.1 red-green order).
+        smelt_cas::session_clock::note("fe_evidence", evidence_started);
         save_and_publish_dep_graph(tcx);
         match ingots_result {
             Ok(ingots) => {
@@ -340,9 +368,17 @@ fn derive_identity_record(tcx: TyCtxt<'_>, crate_name: &str) -> Option<IdentityR
 /// save is invisible). A failed rename degrades honestly: the graph is
 /// absent, the next attempt re-typecks, nothing serves stale bytes.
 fn save_and_publish_dep_graph(tcx: TyCtxt<'_>) {
+    // W50 NOUN A: the save's own wall — `tcx.finish()` encodes the
+    // dep-graph and the query cache the successor's load decodes, so the
+    // row is the encode half of the load+save pair the W47 campaign
+    // measured at ~28 µs/body.
+    let save_started = std::time::Instant::now();
     tcx.finish();
+    smelt_cas::session_clock::note("incr_save", save_started);
     if let Some(session) = tcx.incr_comp_session {
+        let publish_started = std::time::Instant::now();
         finalize_incremental_session(session);
+        smelt_cas::session_clock::note("incr_publish", publish_started);
     }
 }
 

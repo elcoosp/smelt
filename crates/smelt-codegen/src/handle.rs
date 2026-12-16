@@ -415,6 +415,35 @@ pub fn record_ingots(crate_name: &str, ingots: &CrateIngots) -> Result<(), Strin
     commit_locked(path, |store| record_ingots_at(store, crate_name, ingots))
 }
 
+/// The prior emit's evidence store, opened ONCE for the derivation (W50
+/// NOUN B's selective retention): the derivation consults it per body,
+/// and one read view serves the whole walk — a per-body re-open would
+/// ride the structural open walk per body and turn the warm cycle into
+/// the store-open cost the W45 resident path eliminated. `None` when the
+/// coordinator named no store or the open failed torn: the caller
+/// re-derives everything, never serves a wrong byte (INV-01).
+///
+/// # Errors
+///
+/// Returns the store's failure, rendered with its context.
+pub fn prior_ingot_store() -> Result<Option<FileStore>, String> {
+    let Some(path) = fallbacks_path() else {
+        return Ok(None);
+    };
+    for attempt in 0..=2 {
+        match FileStore::open(path) {
+            Ok(store) => return Ok(Some(store)),
+            Err(Error::Torn) if attempt < 2 => {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    20 * u64::try_from(attempt + 1).unwrap_or(1),
+                ));
+            }
+            Err(error) => return Err(format!("the evidence store failed to open: {error}")),
+        }
+    }
+    Ok(None)
+}
+
 /// Write the crate's covered-emit record (§5 W46's coverage telemetry)
 /// into `store`: the 32-byte content key of the identity derivation this
 /// attempt's full-coverage ingot index belongs to, under

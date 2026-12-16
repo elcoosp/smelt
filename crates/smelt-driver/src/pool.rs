@@ -1011,7 +1011,21 @@ fn assemble_breakdown(
     // RAM-arena materialization, `session_wall` the rustc session itself.
     // A row is pushed even when no session reported it (us 0, count 0) —
     // the per-cycle row reads absence and ≈0 alike as the honest zero.
-    for name in ["vfs_materialize", "session_wall"] {
+    // W50 NOUN A adds the incremental load path's own rows: `fe_attempt`
+    // (the front-end span the backend observed — the load, the parse, the
+    // expansion, the re-typeck), `incr_save` (the dep-graph + query-cache
+    // encode `tcx.finish()` holds), and `incr_publish` (the `-working`→
+    // `-final` rename).
+    for name in [
+        "vfs_materialize",
+        "session_wall",
+        "fe_attempt",
+        "fe_evidence",
+        "incr_save",
+        "incr_publish",
+        "evidence_retained",
+        "evidence_derived",
+    ] {
         let (us, count) = answer.worker_timings.get(name).copied().unwrap_or((0, 0));
         phases.push(smelt_cas::stats::PhaseRow {
             phase: name,
