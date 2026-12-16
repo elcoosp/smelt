@@ -26,11 +26,16 @@
 //!   outcome. The commit rides the cas open path the plan's pre-touch
 //!   already serves (`MAP_POPULATE` + `MADV_WILLNEED`, `smelt-cas`
 //!   `mapped.rs` §2.3.6).
-//! * **CG(u)** is the stock re-invocation (§2.4.5): `--emit=link`, the rlib
-//!   artifact of record. It gates on its dependencies' CG — the stock
-//!   loader reads their rlibs from disk — and never rewrites the
-//!   `.rmeta`, so the attempt's committed metadata stays the canonical
-//!   content at the arena address and the warm no-op path stays warm.
+//! * **CG(u)** is the stock re-invocation (§2.4.5): `--emit=link,metadata`
+//!   (W50 — the rlib artifact of record PLUS the session's own `.rmeta`, so
+//!   the out-dir pair stays internally consistent at the CG generation; the
+//!   attempt's stale `.rmeta` would shadow the fresh rlib in every `-L`
+//!   metadata walk — CORPUS-50's depth-2 plugin-path cold build refused
+//!   there, E0460). It gates on its dependencies' CG — the stock loader
+//!   reads their rlibs from disk — and re-commits the pair at the CG
+//!   harvest, so the reuse vouches and the FE gates read the generation
+//!   the files carry. A bin keeps `--emit=link` (its metadata emit is an
+//!   empty file nothing gates on).
 //! * **`QoS` (§2.3.6).** Slots split P/E: FE dispatches only onto P-class
 //!   slots; CG prefers E-class slots, whose worker processes lower their
 //!   own priority (`nice` + `SCHED_BATCH` on Linux,
@@ -1859,12 +1864,23 @@ fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
     }
 }
 
-/// The CG re-invocation's job (§2.4.5): stock rustc, `--emit=link` — the
-/// rlib artifact of record for a lib, the extension-free executable for a
-/// bin (W37: the bin's stock link, `--crate-type=bin`, plugin absent —
-/// the plugin is the lib forge path, and a bin compiles through the stock
-/// path), and never a second `.rmeta` to rewrite the arena's canonical
-/// attempt metadata.
+/// The CG re-invocation's job (§2.4.5): stock rustc — the rlib artifact of
+/// record for a lib, the extension-free executable for a bin (W37: the
+/// bin's stock link, `--crate-type=bin`, plugin absent — the plugin is the
+/// lib forge path, and a bin compiles through the stock path).
+///
+/// W50 (the CORPUS-50 plugin-path cold build's E0460): the lib
+/// re-invocation emits `link,metadata` — its OWN `.rmeta`, one
+/// internally-consistent (rlib, rmeta) pair at the CG generation. The
+/// attempt's stale `.rmeta` beside the fresh rlib shadowed the matching
+/// rlib in every `-L` metadata walk (rustc's locator prefers the
+/// standalone `.rmeta`), so a depth-2 transitive resolution read the
+/// attempt's generation against the CG's expectation and refused
+/// (`found possibly newer version`). The pair re-commits at the CG
+/// harvest (`metadata_key`'s address — the attempt's copy stays in the
+/// CAS history), so the reuse vouches and the FE gates read the
+/// generation the files carry. A bin keeps `--emit=link`: its metadata
+/// emit is an empty file nothing gates on.
 fn cg_job(pass: &BuildPass<'_>, position: usize) -> Pending {
     let graph_index = pass.slice_units[position];
     let unit = &pass.graph.units()[graph_index];
@@ -1875,6 +1891,11 @@ fn cg_job(pass: &BuildPass<'_>, position: usize) -> Pending {
         .get(&graph_index)
         .cloned()
         .unwrap_or_default();
+    let emit = if unit.kind == TargetKind::Bin {
+        "link"
+    } else {
+        "link,metadata"
+    };
     let (artifact, outputs) = if unit.kind == TargetKind::Bin {
         let exe = pass.out_dir.join(&unit.name);
         (exe.clone(), vec![exe])
@@ -1885,7 +1906,7 @@ fn cg_job(pass: &BuildPass<'_>, position: usize) -> Pending {
         (rlib.clone(), vec![rlib])
     };
     let dep_pairs = dep_pairs_of(pass, position);
-    let mut args = rustc_args(unit, primary, &dep_pairs, pass.out_dir, "link");
+    let mut args = rustc_args(unit, primary, &dep_pairs, pass.out_dir, emit);
     args.extend(script_cfg_args(pass, graph_index));
     args.extend(link_search_args(pass, graph_index));
     args.extend(disambiguation_args(&disambiguator));
@@ -2676,6 +2697,37 @@ fn process_outcome(
             &report,
         ),
         (NodePhase::Cg, Outcome::Ok(report)) => {
+            // W50: the lib re-invocation emitted its own `.rmeta`
+            // (`--emit=link,metadata`) — re-commit the pair at the CG's
+            // generation before the harvest writes the record, so the
+            // record's metadata key, the arena address, and the file all
+            // carry the same content (the attempt's copy stays in the CAS
+            // history; the container's mid-flight window is over — the
+            // real rlib landed).
+            if slice[position].kind != TargetKind::Bin {
+                let path = slice[position].rmeta_path(pass.out_dir);
+                let bytes = fs::read(&path).map_err(|error| {
+                    io_error(
+                        &format!(
+                            "the CG re-invocation's .rmeta at {} could not be read",
+                            path.display()
+                        ),
+                        &error,
+                    )
+                })?;
+                if bytes.first_chunk::<4>() != Some(&RMETA_MAGIC) {
+                    return Err(DriverError::Io(
+                        "the CG re-invocation's .rmeta is not a metadata file".to_owned(),
+                    ));
+                }
+                let key = Key::of(&bytes);
+                let rlib = slice[position].rlib_path(pass.out_dir);
+                arena
+                    .insert(metadata_key(&rlib), Tag::Metadata.pack(false), &bytes)
+                    .map_err(DriverError::from)?;
+                arena.commit().map_err(DriverError::from)?;
+                slice[position].metadata = Some((path, key));
+            }
             let (outcome, record, rlib_key) = harvest_unit(
                 pass,
                 records,

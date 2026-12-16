@@ -746,14 +746,32 @@ fn fresh_plugin_corpus(
 
 /// Recursively copy one directory tree (the plugin variant's fresh corpus
 /// dir, copied from the stock probe's so both variants measure the same
-/// bytes).
+/// bytes). Symlinks ride as symlinks (CORPUS-RG's checkout carries one —
+/// ripgrep's `HomebrewFormula` link): a `fs::copy` over a directory
+/// symlink refuses ("neither a regular file nor a symlink to a regular
+/// file"), and the snapshot must match the corpus byte-for-byte, link
+/// included.
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("the copy target creates");
     for entry in std::fs::read_dir(from).expect("the source reads") {
         let entry = entry.expect("the entry reads");
         let target = to.join(entry.file_name());
-        if entry.file_type().expect("the entry type reads").is_dir() {
+        let kind = entry.file_type().expect("the entry type reads");
+        if kind.is_dir() {
             copy_tree(&entry.path(), &target);
+        } else if kind.is_symlink() {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(
+                    std::fs::read_link(entry.path()).expect("the link reads"),
+                    &target,
+                )
+                .expect("the symlink recreates");
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::copy(entry.path(), &target).expect("the file copies");
+            }
         } else {
             std::fs::copy(entry.path(), &target).expect("the file copies");
         }
@@ -874,15 +892,33 @@ fn run_corpus_tier(
         for entry in std::fs::read_dir(dir).map_err(|error| Failure::Run(error.to_string()))? {
             let entry = entry.map_err(|error| Failure::Run(error.to_string()))?;
             let target = plugin_dir.join(entry.file_name());
-            if entry
+            let kind = entry
                 .file_type()
-                .map_err(|error| Failure::Run(error.to_string()))?
-                .is_dir()
-            {
+                .map_err(|error| Failure::Run(error.to_string()))?;
+            if kind.is_dir() {
                 copy_tree(&entry.path(), &target);
             } else {
-                std::fs::copy(entry.path(), &target)
-                    .map_err(|error| Failure::Run(error.to_string()))?;
+                // A symlink (CORPUS-RG's `HomebrewFormula`) rides as a
+                // symlink; a regular file copies by content.
+                if kind.is_symlink() {
+                    #[cfg(unix)]
+                    {
+                        std::os::unix::fs::symlink(
+                            std::fs::read_link(entry.path())
+                                .map_err(|error| Failure::Run(error.to_string()))?,
+                            &target,
+                        )
+                        .map_err(|error| Failure::Run(error.to_string()))?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::fs::copy(entry.path(), &target)
+                            .map_err(|error| Failure::Run(error.to_string()))?;
+                    }
+                } else {
+                    std::fs::copy(entry.path(), &target)
+                        .map_err(|error| Failure::Run(error.to_string()))?;
+                }
             }
         }
         warm.plugin_corpus_dir = Some(plugin_dir);

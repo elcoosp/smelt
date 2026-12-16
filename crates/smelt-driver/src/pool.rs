@@ -1021,6 +1021,8 @@ fn assemble_breakdown(
         "session_wall",
         "fe_attempt",
         "fe_evidence",
+        "prior_store_open",
+        "retention_walk",
         "incr_save",
         "incr_publish",
         "evidence_retained",
@@ -2750,13 +2752,31 @@ fn sync_implicit_lib(manifest: &mut Manifest, package_dir: &Path) {
         }
         return;
     }
-    if !has_lib
-        && manifest.targets.len() == 1
-        && manifest.targets[0].kind == TargetKind::Lib
-        && manifest.targets[0].name == manifest.package
-        && manifest.targets[0].path.is_none()
-    {
-        manifest.targets.clear();
+    remove_phantom_lib(manifest);
+}
+
+/// W50 (the CORPUS-RG probe's ingest refusal): the parser's phantom
+/// implicit lib must not survive a manifest that DECLARES other targets —
+/// ripgrep's root manifest declares `[[bin]] rg` + `[[test]] integration`
+/// beside the implicit default, so the `len() == 1` guard the W49 shape
+/// wrote never fired and the slice scheduled a lib compile of a
+/// `src/lib.rs` the package does not own ("manifest ripgrep declares no
+/// lib target"). The phantom is the parser's own implicit shape
+/// (`name == package`, `path == None`); it is removed whenever the file
+/// is absent, and a manifest left with no lib target at all is bin-only.
+/// An explicit `[lib]` (a declared path, or a name the package does not
+/// own) never matches the phantom shape and is cargo's own error.
+fn remove_phantom_lib(manifest: &mut Manifest) {
+    let phantom = |spec: &smelt_cas::TargetSpec| {
+        spec.kind == TargetKind::Lib
+            && spec.name == manifest.package
+            && spec.path.is_none()
+    };
+    manifest.targets.retain(|spec| !phantom(spec));
+    if !manifest.targets.iter().any(|spec| spec.kind == TargetKind::Lib) {
+        // No lib target remains: the lock row's default lib unit must skip
+        // this package (the bins ride discovery, which runs after this
+        // rewrite — bin_only gates the default row, not the targets).
         manifest.bin_only = true;
     }
 }
@@ -2781,14 +2801,8 @@ fn with_discovered_bins(root: &Path, member: &str, mut manifest: Manifest) -> Ma
     // and the phantom must not schedule a lib compile of a file that does
     // not exist. The explicit-`[lib]`-without-file shape is cargo's own
     // error; this rewrite never touches a manifest that declared a lib.
-    if !package_dir.join("src/lib.rs").is_file()
-        && manifest.targets.len() == 1
-        && manifest.targets[0].kind == TargetKind::Lib
-        && manifest.targets[0].name == manifest.package
-        && manifest.targets[0].path.is_none()
-    {
-        manifest.targets.clear();
-        manifest.bin_only = true;
+    if !package_dir.join("src/lib.rs").is_file() {
+        remove_phantom_lib(&mut manifest);
     }
     // The implicit lib (cargo's autolib): `src/lib.rs` is a lib target even
     // when the manifest only declares bins. The spec carries no path — the

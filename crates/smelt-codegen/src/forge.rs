@@ -173,6 +173,11 @@ pub fn crate_ingots_with(
     let mut ingots: Vec<(Key, Ingot)> = Vec::with_capacity(bodies.len());
     let mut retained_count = 0u64;
     let mut derived_count = 0u64;
+    // W50 NOUN A: the walk's own wall (the identity fold + the key
+    // derivation + the per-body retention consult) rides the session clock
+    // as its own row — the open/walk split names where the warm cycle's
+    // evidence span went.
+    let walk_started = std::time::Instant::now();
     for def in bodies {
         // Const/static initializers lower to no ingot — the emitter
         // covers the bodies codegen executes (§2.4.3), and `optimized_mir`
@@ -204,6 +209,7 @@ pub fn crate_ingots_with(
         lowered.push((compile_id, ssa, symbol, key));
         derived_count += 1;
     }
+    smelt_cas::session_clock::note("retention_walk", walk_started);
     let callees: std::collections::BTreeMap<u64, Body> = lowered
         .iter()
         .map(|(_, ssa, symbol, _)| (*symbol, ssa.clone()))

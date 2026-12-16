@@ -430,18 +430,27 @@ pub fn prior_ingot_store() -> Result<Option<FileStore>, String> {
     let Some(path) = fallbacks_path() else {
         return Ok(None);
     };
-    for attempt in 0..=2 {
-        match FileStore::open(path) {
-            Ok(store) => return Ok(Some(store)),
-            Err(Error::Torn) if attempt < 2 => {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    20 * u64::try_from(attempt + 1).unwrap_or(1),
-                ));
+    // W50 NOUN A: the open's own wall rides the session clock as its own
+    // row — the derivation's read view is the whole store's ingest (read +
+    // index), and the warm cycle's decomposition needs the open/walk split
+    // to name where the span went.
+    let open_started = std::time::Instant::now();
+    let opened = (|| {
+        for attempt in 0..=2 {
+            match FileStore::open(path) {
+                Ok(store) => return Ok(Some(store)),
+                Err(Error::Torn) if attempt < 2 => {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        20 * u64::try_from(attempt + 1).unwrap_or(1),
+                    ));
+                }
+                Err(error) => return Err(format!("the evidence store failed to open: {error}")),
             }
-            Err(error) => return Err(format!("the evidence store failed to open: {error}")),
         }
-    }
-    Ok(None)
+        Ok(None)
+    })();
+    smelt_cas::session_clock::note("prior_store_open", open_started);
+    opened
 }
 
 /// Write the crate's covered-emit record (§5 W46's coverage telemetry)
