@@ -773,6 +773,17 @@ pub struct BuildSession {
     records: FileStore,
     /// The live worker pool — spawned once, warm across cycles.
     pool: Pool,
+    /// The CANONICAL build root (W50 NOUN C2a): a relative root is legal
+    /// driver input (the xtask probe passes the CLI's `--warm-corpus-dir`
+    /// argument through), and the §3.2 build-script spawn sets the
+    /// script's cwd OUTSIDE the caller's tree — the registry cache's
+    /// extracted tree `script_dir_of` resolves — so a relative path
+    /// derived from the root resolves against the CHILD's cwd (the chdir
+    /// precedes the exec) and refuses with ENOENT. The boundary
+    /// normalizes the root ONCE at open; every path the build derives —
+    /// the stores, the host bins, the `CC` shim env, the spawn cwd
+    /// candidates — is absolute, whatever cwd the caller held.
+    root: PathBuf,
 }
 
 impl BuildSession {
@@ -787,7 +798,16 @@ impl BuildSession {
     /// Returns the layout's, the stores', and the pool's errors — the same
     /// edges [`run_build`] honors, moved here.
     pub fn begin(request: &BuildRequest) -> Result<Self, DriverError> {
-        let dirs = prepare_build_dirs(request)?;
+        // The W50 boundary: the canonical root, resolved once. A caller
+        // may hold any cwd; the build's derived paths must not depend on
+        // it (the build-script spawn chdirs to the script's tree — see
+        // the `root` field's doc).
+        let mut request = request.clone();
+        request.root = request
+            .root
+            .canonicalize()
+            .map_err(|error| io_error("the build root failed to resolve", &error))?;
+        let dirs = prepare_build_dirs(&request)?;
         let arena = open_arena(&dirs.arena_path)?;
         let records = open_records(&dirs.records_path)?;
         let incremental = incremental_root(&request.root);
@@ -803,6 +823,7 @@ impl BuildSession {
             arena,
             records,
             pool,
+            root: request.root,
         })
     }
 
@@ -823,10 +844,12 @@ impl BuildSession {
             arena,
             records,
             pool,
+            root,
         } = self;
+        let root: &Path = root;
         let mut stages: Vec<smelt_cas::stats::PhaseRow> = Vec::new();
         let started = Instant::now();
-        let mut fixture = ingest_fixture(&request.root)?;
+        let mut fixture = ingest_fixture(&root)?;
         stage_row(&mut stages, "ingest_manifests", started);
 
         // Ingest by content: every source is hashed into the shared arena, so
@@ -841,7 +864,7 @@ impl BuildSession {
             fixture.root_package.as_deref(),
         );
         let ingest_started = Instant::now();
-        let mut ingested = ingest_sources(&mut *arena, &request.root, &mut fixture, &slice)?;
+        let mut ingested = ingest_sources(&mut *arena, &root, &mut fixture, &slice)?;
         stage_row(&mut stages, "ingest_sources", ingest_started);
         // §3.2 W32: graph ingestion recognizes a package's `build.rs` — discover
         // the build scripts the workspace carries and ingest each script into the
@@ -856,7 +879,7 @@ impl BuildSession {
             .filter(|index| fixture.graph.units()[*index].kind == TargetKind::Lib)
             .collect();
         let build_script_plans = build_script::discover(
-            &request.root,
+            &root,
             fixture.graph.units(),
             &lib_slice,
             &mut *arena,
@@ -866,7 +889,7 @@ impl BuildSession {
         // registry-sourced) and the proc-macro packages leave the compiled
         // slice — see `proc_macro_slice`.
         let prepass_started = Instant::now();
-        let discovery = proc_macro_slice(&request.root, &fixture, &slice, &mut *arena)?;
+        let discovery = proc_macro_slice(&root, &fixture, &slice, &mut *arena)?;
         let (proc_macro_plans, build_slice) = (discovery.plans, discovery.build_slice);
         stage_row(&mut stages, "discover_prepass", prepass_started);
         let arena_stage = Instant::now();
@@ -878,13 +901,13 @@ impl BuildSession {
         // last generation recorded, then explain each unit against its current
         // inputs (§1.4 build step 1: "if cert==last_answer ... already built").
         let cert_started = Instant::now();
-        let cert_key = generation_certificate_key(&request.root);
+        let cert_key = generation_certificate_key(&root);
         let certificate = load_certificate(records, &cert_key)?;
         let prior = load_record(records, certificate.map(|cert| cert.latest))?;
         stage_row(&mut stages, "cert_load", cert_started);
 
         let driver = request.driver.clone().unwrap_or_else(driver_binary);
-        let incremental = incremental_root(&request.root);
+        let incremental = incremental_root(&root);
 
         // §3.2 W32 + §3.1 W34: the two pre-passes — the build scripts' real
         // spawned processes (rerun-or-reuse, `OUT_DIR` → CAS) and the
@@ -900,7 +923,7 @@ impl BuildSession {
                 records: &mut *records,
                 arena: &mut *arena,
                 unit_sources: &mut ingested.files,
-                root: &request.root,
+                root: &root,
                 arena_path: &dirs.arena_path,
                 records_path: &dirs.records_path,
                 driver: &driver,

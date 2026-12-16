@@ -12,7 +12,14 @@ cd "$ROOT"
 LIST="$(mktemp)"
 git ls-files > "$LIST"
 # The explicit untracked enumeration: the delivery's own artifacts.
-for f in ship.toml .github/pr-body.md W50-FINAL-STATE.md; do
+for f in ship.toml .github/pr-body.md W50-FINAL-STATE.md \
+    crates/smelt-cas/src/session_clock.rs \
+    crates/smelt-driver/src/pool.rs \
+    crates/smelt-driver/src/build_script.rs \
+    crates/smelt-driver/tests/m9_relative_root_spawn.rs \
+    crates/smelt-driver/tests/m9_warm_load_reduction.rs \
+    crates/smelt-driver/tests/m9_warm_load_diagnosis.rs \
+    crates/smelt-driver/examples/warm_load_reduction_demo.rs; do
     [ -f "$f" ] && echo "$f" >> "$LIST"
 done
 # The gate evidence logs + the scripts (untracked by design, delivered in

@@ -1669,7 +1669,16 @@ fn spawn_script(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .output()
-        .map_err(|error| io_error("the build-script process failed to spawn", &error))?;
+        .map_err(|error| {
+            io_error(
+                &format!(
+                    "the build-script process failed to spawn (bin {} / cwd {})",
+                    host_bin.display(),
+                    manifest_dir.display()
+                ),
+                &error,
+            )
+        })?;
     if !output.status.success() {
         return Err(DriverError::Worker(format!(
             "the build script for {} exited {}",
