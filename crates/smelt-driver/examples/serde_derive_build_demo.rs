@@ -304,6 +304,31 @@ fn request(dir: &Path) -> BuildRequest {
     }
 }
 
+/// The registry resolution reads `CARGO_HOME` at build time; the demo pins
+/// the fixture cache around each `run_build` and restores the previous
+/// value (the `registry_proc_macro_demo` precedent). SAFETY: `CARGO_HOME`
+/// is process state this demo owns — the demo builds run on this thread,
+/// and nothing else in the process reads the variable between the set and
+/// the restore.
+fn with_cache<F, T>(cache: &Path, body: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    let previous = std::env::var_os("CARGO_HOME");
+    // SAFETY: see the fn doc — the demo is single-threaded and restores the
+    // previous value before returning.
+    unsafe { std::env::set_var("CARGO_HOME", cache) };
+    let value = body();
+    // SAFETY: same ownership as above.
+    unsafe {
+        match previous {
+            Some(home) => std::env::set_var("CARGO_HOME", home),
+            None => std::env::remove_var("CARGO_HOME"),
+        }
+    }
+    value
+}
+
 fn main() {
     let base = std::env::temp_dir().join(format!("smelt-w48-demo-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
@@ -314,14 +339,16 @@ fn main() {
     // binds the dylib through its derive-feature re-export, and the
     // consumer invokes the derive (the compile-or-fail proof).
     let dir = base.join("real-cold");
+    fs::create_dir_all(&dir).unwrap();
     let cache = write_real_fixture(&dir);
-    let _ = run_build(&request(&dir)).expect("the real serde_derive build succeeds");
+    let _ = with_cache(&cache, || run_build(&request(&dir)))
+        .expect("the real serde_derive build succeeds");
     println!("real serde_derive closure, cold build:");
     for (name, version) in [
-        ("syn", "2_0_104"),
-        ("quote", "1_0_40"),
-        ("proc_macro2", "1_0_101"),
-        ("unicode_ident", "1_0_19"),
+        ("syn", "2.0.104"),
+        ("quote", "1.0.40"),
+        ("proc_macro2", "1.0.101"),
+        ("unicode_ident", "1.0.19"),
     ] {
         let rlib = dir
             .join("target/smelt/proc-macro-host/deps")
@@ -335,7 +362,7 @@ fn main() {
     );
 
     // Phase 2 — the warm cycle reuses the closure and the dylib.
-    let _ = run_build(&request(&dir)).expect("the warm build succeeds");
+    let _ = with_cache(&cache, || run_build(&request(&dir))).expect("the warm build succeeds");
     println!("warm build: the closure and the dylib served from the CAS");
 
     // Phase 3 — the macro body edit re-compiles the dylib and reaches both
@@ -350,14 +377,16 @@ fn main() {
              //! (a body edit the W48 demo drives)",
         );
     fs::write(&lib_path, edited).unwrap();
-    let _ = run_build(&request(&dir)).expect("the edit build succeeds");
+    let _ = with_cache(&cache, || run_build(&request(&dir))).expect("the edit build succeeds");
     println!("macro body edit: serde and the consumer re-compiled");
 
     // Phase 4 — the referencing expansion: the consumer's compile resolves
     // the macro's own dep through the propagated pairs + the `-L` search.
     let ref_dir = base.join("referencing-expansion");
-    write_referencing_fixture(&ref_dir);
-    let _ = run_build(&request(&ref_dir)).expect("the referencing build succeeds");
+    fs::create_dir_all(&ref_dir).unwrap();
+    let ref_cache = write_referencing_fixture(&ref_dir);
+    let _ = with_cache(&ref_cache, || run_build(&request(&ref_dir)))
+        .expect("the referencing build succeeds");
     println!("referencing expansion: dep_one resolved consumer-side");
 
     fs::remove_dir_all(&base).unwrap();
