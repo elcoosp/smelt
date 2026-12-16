@@ -96,7 +96,11 @@ pub fn speculate_unit(
     package: &str,
 ) -> Result<SpeculationOutcome, DriverError> {
     let mut fixture = ingest_fixture(&request.root)?;
-    let lib_units = schedule(&fixture.graph, request.profile);
+    let lib_units = schedule(
+        &fixture.graph,
+        request.profile,
+        fixture.root_package.as_deref(),
+    );
     // Speculation is the FE attempt (§1.4 2b): a lib unit only. W37's bin
     // units are CG-only — nothing gates on a bin's metadata, so a bin never
     // speculates; the lib name filters the slice position.

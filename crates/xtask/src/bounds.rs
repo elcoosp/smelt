@@ -1314,6 +1314,12 @@ pub struct WarmEditOpts {
     /// INV-12 command names them; empty compiles the default dev flags
     /// (whose checked MIR ops honestly refuse — the refused arm's shape).
     pub flags: Vec<String>,
+    /// W49: the leaf's source file, corpus-root-relative — the
+    /// receipt-carrying corpus's declared `[[bin]]` path
+    /// (`crates/core/main.rs`). `None` keeps the generated-corpus shape
+    /// (`<leaf>/src/lib.rs`); the leaf field stays the unit name both
+    /// shapes assert the report against.
+    pub leaf_path: Option<String>,
 }
 
 /// One measured warm cycle's isolated wall and phase breakdown (§5 W45's
@@ -2051,7 +2057,7 @@ fn run_warm_cycles(
     // wall, granularity, phase breakdown, and plugin evidence delta.
     let mut cycles: Vec<CycleRow> = Vec::with_capacity(opts.reps);
     for cycle in 0..(opts.warmups + opts.reps) {
-        edit_member_body(&opts.root, &opts.leaf, cycle)?;
+        edit_member_body(&opts.root, &opts.leaf, opts.leaf_path.as_ref(), cycle)?;
         let started = Instant::now();
         let report = driver
             .run(&request(&opts.root))
@@ -2196,7 +2202,7 @@ pub fn probe_cascade(opts: &CascadeOpts) -> Result<CorpusReading, BoundsError> {
     let mut warmup_anomalies = 0_usize;
     for cycle in 0..(opts.warmups + opts.reps) {
         for member in &opts.touched {
-            edit_member_body(&opts.root, member, cycle)?;
+            edit_member_body(&opts.root, member, None, cycle)?;
         }
         let started = Instant::now();
         let report = run_build(&request(&opts.root))
@@ -2275,11 +2281,20 @@ pub fn assert_rebuilt_everything(report: &BuildReport) -> Result<usize, BoundsEr
 }
 
 /// One warm cycle's source edit: append a fresh probe function to the
-/// member's body — deterministic content per cycle, so every cycle's
+/// leaf's source file — deterministic content per cycle, so every cycle's
 /// source key differs and the rebuild is a behaviour edit at unit
-/// granularity.
-fn edit_member_body(root: &Path, member: &str, cycle: usize) -> Result<(), BoundsError> {
-    let source = root.join(member).join("src/lib.rs");
+/// granularity. The file rides `WarmEditOpts.leaf_path` (W49's
+/// receipt-corpus `[[bin]]` paths) or the generated-corpus member default.
+fn edit_member_body(
+    root: &Path,
+    member: &str,
+    leaf_path: Option<&String>,
+    cycle: usize,
+) -> Result<(), BoundsError> {
+    let source = leaf_path.map_or_else(
+        || root.join(member).join("src/lib.rs"),
+        |relative| root.join(relative),
+    );
     let mut text = fs::read_to_string(&source)
         .map_err(|error| BoundsError::Io(format!("{}: {error}", source.display())))?;
     let _ = writeln!(
@@ -2356,6 +2371,64 @@ pub fn rg_status(materialized: &Path) -> Result<CorpusStatus, BoundsError> {
         warm_edit: ruling.verdict,
         reason: ruling.reason,
     })
+}
+
+/// The warm-edit leaf a receipt-carrying corpus probes: the unit whose
+/// body the §4.3 cycle edits, and the file the edit lands on. On
+/// CORPUS-RG every lib member has a dependent (the `grep` facade, the
+/// `rg` bin), so the root package's bin — the one unit nothing depends
+/// on — is the only leaf whose warm edit can hold INV-04's
+/// exactly-one-unit granularity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeafTarget {
+    /// The unit name the build report answers (the bin target's name —
+    /// `rg`, dashes normalized the way the driver normalizes crate names).
+    pub unit_name: String,
+    /// The leaf's source file, corpus-root-relative (`crates/core/main.rs`
+    /// — the declared `[[bin]]` path, not a member's `src/lib.rs`).
+    pub source_path: PathBuf,
+}
+
+/// The leaf the corpus-tier warm-edit probe edits on a materialized
+/// corpus: a receipt (`smelt-corpus.json`, the `xtask corpus rg`
+/// materialization's own record) names the corpus a CORPUS-RG-shaped one,
+/// and its root package's `[[bin]]` target is the leaf — unit name and
+/// declared source path. A corpus dir without a receipt keeps the
+/// generated-corpus leaf path (`None` — the caller's members rule).
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when the root manifest cannot be read or
+/// parsed, or when a receipt-carrying corpus's root package declares no
+/// bin target (the leaf cannot resolve).
+pub fn rg_probe_leaf(corpus_root: &Path) -> Result<Option<LeafTarget>, BoundsError> {
+    if !corpus_root.join(crate::corpus::RECEIPT_NAME).is_file() {
+        return Ok(None);
+    }
+    let manifest_path = corpus_root.join("Cargo.toml");
+    let bytes = fs::read(&manifest_path)
+        .map_err(|error| BoundsError::Io(format!("{}: {error}", manifest_path.display())))?;
+    let manifest = smelt_cas::Manifest::parse(&bytes)
+        .map_err(|error| BoundsError::Io(format!("{}: {error}", manifest_path.display())))?;
+    let spec = manifest
+        .targets
+        .iter()
+        .find(|spec| spec.kind == smelt_cas::TargetKind::Bin)
+        .ok_or_else(|| {
+            BoundsError::Io(format!(
+                "{}: the root package declares no bin target — the receipt-carrying \
+                 corpus's warm-edit leaf cannot resolve",
+                manifest_path.display()
+            ))
+        })?;
+    let path = spec
+        .path
+        .clone()
+        .unwrap_or_else(|| format!("src/bin/{}.rs", spec.name));
+    Ok(Some(LeafTarget {
+        unit_name: spec.name.clone(),
+        source_path: PathBuf::from(path),
+    }))
 }
 
 /// The JSON string escaping the report needs: quotes, backslashes, and

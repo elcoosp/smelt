@@ -72,6 +72,7 @@ fn main() {
     let started = Instant::now();
     let stock = probe_warm_edit(&WarmEditOpts {
         flags: Vec::new(),
+        leaf_path: None,
         resident: false,
         root: stock_dir.clone(),
         leaf: leaf.clone(),
@@ -97,6 +98,7 @@ fn main() {
     let started = Instant::now();
     let plugin = probe_warm_edit(&WarmEditOpts {
         flags: Vec::new(),
+        leaf_path: None,
         resident: false,
         root: plugin_dir.clone(),
         leaf: plugin_leaf,

@@ -120,6 +120,18 @@ pub struct BuildScriptPlan {
     /// The reader lib unit's graph index whose key the `OUT_DIR` digest
     /// joins.
     pub reader: usize,
+    /// W49: the directory the script's tree lives in — the checkout's
+    /// member dir or the registry cache's extracted tree. The spawn's
+    /// `CARGO_MANIFEST_DIR` and the rerun-if-changed resolution read it;
+    /// a registry-sourced script's tree is not the fixture-shaped
+    /// `root/<package>` a corpus carries.
+    pub dir: PathBuf,
+    /// W49: the script's whole include surface — every file in the script's
+    /// tree, at the canonical VFS path (`<package>/<relative>`), keyed by
+    /// content. `include!`/`#[path]` in a `build.rs` resolve siblings
+    /// (`crossbeam-utils`' `include!("no_atomic.rs")`), so the script
+    /// compile's job serves the tree, not the script alone.
+    pub sources: BTreeMap<PathBuf, Key>,
 }
 
 /// The stored prior run for one package's build script (§3.2 "Outputs
@@ -146,6 +158,14 @@ pub struct BuildScriptPrior {
     /// The `OUT_DIR` files the last run wrote, canonical name → content key,
     /// sorted by name so the digest is stable.
     pub files: Vec<(String, Key)>,
+    /// W49: the `cargo:rustc-cfg` names the last run emitted, in
+    /// declaration order — the reader compiles with `--cfg` for each, and a
+    /// reuse serves the same names without a spawn (the script key leads
+    /// the read-list, so a changed script reruns and re-derives).
+    pub cfgs: Vec<String>,
+    /// W49: the `cargo:rustc-env` constants the last run emitted — the
+    /// reader's `env!()` reads them, so a reuse serves the raw values.
+    pub envs: Vec<(String, String)>,
 }
 
 impl BuildScriptPrior {
@@ -175,6 +195,8 @@ impl BuildScriptPrior {
         encode_named_keys(&mut out, &self.declared_files);
         encode_named_keys(&mut out, &self.declared_envs);
         encode_named_keys(&mut out, &self.files);
+        encode_str_list(&mut out, &self.cfgs);
+        encode_str_pairs(&mut out, &self.envs);
         out
     }
 
@@ -190,12 +212,16 @@ impl BuildScriptPrior {
         let declared_files = decode_named_keys(bytes, &mut cursor)?;
         let declared_envs = decode_named_keys(bytes, &mut cursor)?;
         let files = decode_named_keys(bytes, &mut cursor)?;
+        let cfgs = decode_str_list(bytes, &mut cursor)?;
+        let envs = decode_str_pairs(bytes, &mut cursor)?;
         Ok(Self {
             script,
             declared_files,
             declared_envs,
             out_dir,
             files,
+            cfgs,
+            envs,
         })
     }
 }
@@ -261,6 +287,9 @@ pub(crate) struct BuildScriptRun {
     pub outcome: BuildScriptOutcome,
     pub reader_sources: Vec<(PathBuf, Key)>,
     pub reader_env: BTreeMap<String, String>,
+    /// W49: the `cargo:rustc-cfg` names the reader compiles with — a fresh
+    /// run's parsed directives, or the prior record's on a reuse.
+    pub reader_cfgs: Vec<String>,
     pub prior: BuildScriptPrior,
 }
 
@@ -387,9 +416,9 @@ fn parse_dep_manifest(
 /// crate name under one `--extern`.
 pub(crate) fn resolve_build_deps(
     root: &Path,
+    manifest_dir: &Path,
     package: &str,
 ) -> Result<Vec<BuildDepPlan>, DriverError> {
-    let manifest_dir = root.join(package);
     let manifest_path = manifest_dir.join("Cargo.toml");
     let bytes = fs::read(&manifest_path)
         .map_err(|error| io_error(&format!("reading {}", manifest_path.display()), &error))?;
@@ -870,7 +899,16 @@ pub(crate) fn discover(
     let mut plans: BTreeMap<usize, BuildScriptPlan> = BTreeMap::new();
     for &index in lib_units {
         let unit = &graph_units[index];
-        let script_path = root.join(&unit.package).join("build.rs");
+        // W49: the script's tree is wherever the unit's source resolves —
+        // the checkout's member dir (the fixture corpora: the package's own
+        // directory; a real workspace: its member path), or the registry
+        // cache's extracted tree (W36's pinned resolution). The fixture
+        // shape stays first so every earlier caller is unchanged.
+        let script_dir = script_dir_of(root, unit)?;
+        let Some(script_dir) = script_dir else {
+            continue;
+        };
+        let script_path = script_dir.join("build.rs");
         if !script_path.is_file() {
             continue;
         }
@@ -880,6 +918,21 @@ pub(crate) fn discover(
         if !arena.contains(&script_key)? {
             arena.insert(script_key, Tag::Blob.pack(false), &bytes)?;
         }
+        // W49: the script's include surface — the whole tree the script
+        // sits in, each file at its canonical VFS path under the script's
+        // prefix. The build.rs itself leads.
+        let prefix = script_name_of(&unit.package);
+        let script_prefix = prefix.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut sources = BTreeMap::from([(prefix.clone(), script_key)]);
+        for relative in walk_tree_files(&script_dir, Path::new(""))? {
+            let bytes = fs::read(script_dir.join(&relative))
+                .map_err(|error| io_error(&format!("reading {}", relative.display()), &error))?;
+            let key = Key::of(&bytes);
+            if !arena.contains(&key)? {
+                arena.insert(key, Tag::Blob.pack(false), &bytes)?;
+            }
+            sources.insert(script_prefix.join(&relative), key);
+        }
         plans.insert(
             index,
             BuildScriptPlan {
@@ -887,10 +940,69 @@ pub(crate) fn discover(
                 script_key,
                 script_name: script_name_of(&unit.package),
                 reader: index,
+                dir: script_dir,
+                sources,
             },
         );
     }
     Ok(plans)
+}
+
+/// Every regular file under `dir`, as paths relative to it, in sorted
+/// order — a deterministic walk so the script's ingested surface never
+/// depends on the filesystem's enumeration order (W49).
+fn walk_tree_files(dir: &Path, prefix: &Path) -> Result<Vec<PathBuf>, DriverError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|error| io_error(&format!("walking {}", dir.display()), &error))?;
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| io_error(&format!("walking {}", dir.display()), &error))?;
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .map(PathBuf::from)
+            .ok_or_else(|| DriverError::Io(format!("{} has no file name", path.display())))?;
+        let relative = prefix.join(&name);
+        let file_type = entry
+            .file_type()
+            .map_err(|error| io_error(&format!("walking {}", path.display()), &error))?;
+        if file_type.is_dir() {
+            subdirs.push((path, relative));
+        } else if file_type.is_file() {
+            files.push(relative);
+        }
+    }
+    subdirs.sort();
+    for (path, relative) in subdirs {
+        for inner in walk_tree_files(&path, &relative)? {
+            files.push(inner);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// The tree directory one lib unit's `build.rs` lives in, mirroring
+/// [`crate::pool`]'s source resolution: the declared-path map, the
+/// fixture-shaped `root/<package>` directory, then the registry cache's
+/// pinned tree. `None` when the package resolves nowhere (the build-script
+/// pass never guesses a tree).
+fn script_dir_of(root: &Path, unit: &smelt_cas::Unit) -> Result<Option<PathBuf>, DriverError> {
+    if let Some(dir) = registry_cache_sources(&unit.package)?
+        .into_iter()
+        .find(|tree| tree.version == unit.version)
+        .map(|tree| tree.dir)
+        .filter(|dir| dir.join("Cargo.toml").is_file() && dir.join("build.rs").is_file())
+    {
+        return Ok(Some(dir));
+    }
+    let package_dir = root.join(&unit.package);
+    if package_dir.join("Cargo.toml").is_file() && package_dir.join("build.rs").is_file() {
+        return Ok(Some(package_dir));
+    }
+    Ok(None)
 }
 
 /// Load the stored prior record for `package`, when one is on file.
@@ -956,7 +1068,7 @@ fn current_declared(plan: &BuildScriptPlan, prior: &BuildScriptPrior, root: &Pat
         declared.push(Group::Source, Key::of(&bytes));
     }
     for (name, _) in &prior.declared_envs {
-        let value = sandbox_env(name, plan, root).unwrap_or_default();
+        let value = sandbox_env(name, plan, plan.dir.as_path()).unwrap_or_default();
         declared.push(Group::Env, Key::of(value.as_bytes()));
     }
     declared
@@ -1103,7 +1215,7 @@ pub(crate) fn execute(
         // the script compile. The reuse path skips the walk: the deps ride
         // the script's own lifecycle (they only matter when the script
         // runs, and the fixture pins them vendored).
-        let build_deps = resolve_build_deps(exec.root, &plan.package)?;
+        let build_deps = resolve_build_deps(exec.root, &plan.dir, &plan.package)?;
         let mut externs: Vec<(String, PathBuf)> = Vec::new();
         for dep in &build_deps {
             externs.push(compile_build_dep(dep, &externs, exec, arena)?);
@@ -1133,17 +1245,20 @@ pub(crate) fn execute(
             .map_err(|error| io_error("the build-script OUT_DIR failed", &error))?;
         let stdout = spawn_script(&host_bin, &out_dir_tmp, plan, exec)?;
         let directives = parse_directives(&stdout);
+        let (rustc_cfgs, rustc_envs) = rustc_directives_of(&directives);
         // Harvest the OUT_DIR contents into the CAS (content-addressed),
         // and compute the digest that joins the reader's key.
         let files = harvest_out_dir(&out_dir_tmp, arena)?;
         let out_dir_key = out_dir_digest(&files);
-        let (declared_files, declared_envs) = declared_from_run(plan, &directives, exec.root);
+        let (declared_files, declared_envs) = declared_from_run(plan, &directives);
         let prior = BuildScriptPrior {
             script: plan.script_key,
             declared_files,
             declared_envs,
             out_dir: out_dir_key,
             files,
+            cfgs: rustc_cfgs,
+            envs: rustc_envs,
         };
         // The temp OUT_DIR's bytes are now in the CAS; the reader's compile
         // reaches them through the VFS at the canonical path. The temp dir
@@ -1164,6 +1279,13 @@ pub(crate) fn execute(
     }
     let mut reader_env = BTreeMap::new();
     reader_env.insert("OUT_DIR".to_owned(), reader_out.display().to_string());
+    // W49: the script's `cargo:rustc-env` constants ride the reader's env
+    // map (env!() reads them through the session) — a fresh run re-derives
+    // them from its own stdout, a reuse serves what its prior recorded.
+    for (name, value) in &new_prior.envs {
+        reader_env.insert(name.clone(), value.clone());
+    }
+    let reader_cfgs = new_prior.cfgs.clone();
 
     // The reader key folds the OUT_DIR digest in (§3.2). The decision's
     // reader_key (when one ran) already carries the join; a reuse recomputes
@@ -1185,6 +1307,7 @@ pub(crate) fn execute(
         outcome,
         reader_sources,
         reader_env,
+        reader_cfgs,
         prior: new_prior,
     })
 }
@@ -1234,7 +1357,9 @@ fn compile_script(
     args.push(plan.script_name.display().to_string());
     let job = Job {
         args,
-        sources: BTreeMap::from([(plan.script_name.clone(), plan.script_key)]),
+        // W49: the script's whole include surface rides the job (the
+        // `include!` siblings the script resolves).
+        sources: plan.sources.clone(),
         outputs: vec![host_bin.to_path_buf()],
         plugin: None,
         env: BTreeMap::new(),
@@ -1430,13 +1555,26 @@ fn walk_rs(dir: &Path, found: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<(), Driver
 /// exec carries the CAS paths, so a build script whose `cc`-crate build
 /// dependency compiles a `.c` routes every native compile through the CAS.
 /// Returns the stdout the script printed.
+/// The absolute rustc binary this driver's PATH carries — the toolchain
+/// the worker sessions compile under, resolved once per script spawn.
+fn rustc_on_path() -> Option<PathBuf> {
+    let dirs = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&dirs) {
+        let candidate = dir.join("rustc");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn spawn_script(
     host_bin: &Path,
     out_dir: &Path,
     plan: &BuildScriptPlan,
     exec: &BuildScriptExec<'_>,
 ) -> Result<String, DriverError> {
-    let manifest_dir = exec.root.join(&plan.package);
+    let manifest_dir = plan.dir.clone();
     // The target facts cargo provides a real build script: the host triple
     // (one `rustc -vV` per process, cached) and the profile's opt/debug. A
     // `cc`-crate build dependency reads all four to configure its compile;
@@ -1447,6 +1585,8 @@ fn spawn_script(
         Profile::Dev => ("0", "true"),
         Profile::Release => ("2", "false"),
     };
+    // W49: the toolchain's own rustc, resolved once per script spawn.
+    let rustc_bin = rustc_on_path().unwrap_or_else(|| PathBuf::from("rustc"));
     let mut command = Command::new(host_bin);
     command
         .current_dir(&manifest_dir)
@@ -1462,7 +1602,61 @@ fn spawn_script(
         .env("HOST", host)
         .env("OPT_LEVEL", opt_level)
         .env("DEBUG", debug)
-        .env("PATH", "/usr/bin:/bin");
+        // W49: the compiler a build script probes (`libc`'s and `anyhow`'s
+        // version checks shell `rustc --version`) — cargo passes `RUSTC`
+        // and keeps the toolchain on the script's PATH. The driver resolves
+        // the toolchain's own rustc from ITS PATH (the env var cargo sets
+        // for its own scripts does not reach this process) and serves the
+        // same toolchain the worker sessions compile under.
+        // The `CARGO_CFG_*` target facts cargo provides (`serde_json`'s
+        // build script reads the arch and pointer width to pick its limb
+        // width) — the same facts the host triple composes from.
+        .env("CARGO_CFG_TARGET_ARCH", std::env::consts::ARCH)
+        .env("CARGO_CFG_TARGET_OS", std::env::consts::OS)
+        .env("CARGO_CFG_TARGET_FAMILY", std::env::consts::FAMILY)
+        .env(
+            "CARGO_CFG_TARGET_ENV",
+            match std::env::consts::DLL_SUFFIX {
+                ".dll" => "msvc",
+                _ => "gnu",
+            },
+        )
+        .env("CARGO_CFG_TARGET_ENDIAN", "little")
+        .env(
+            "CARGO_CFG_TARGET_POINTER_WIDTH",
+            match std::env::consts::ARCH {
+                "x86_64" | "aarch64" | "powerpc64" | "s390x" | "riscv64gc" | "loongarch64" => "64",
+                _ => "32",
+            },
+        )
+        .env(
+            "CARGO_CFG_UNIX",
+            if std::env::consts::FAMILY == "unix" {
+                "1"
+            } else {
+                ""
+            },
+        )
+        .env(
+            "CARGO_CFG_WINDOWS",
+            if std::env::consts::OS == "windows" {
+                "1"
+            } else {
+                ""
+            },
+        )
+        .env("RUSTC", &rustc_bin)
+        .env(
+            "PATH",
+            format!(
+                "{}:/usr/bin:/bin",
+                rustc_bin
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default()
+                    .display()
+            ),
+        );
     // §3.3 W33: inject the `cc`-shim as `CC` so the build script's `cc`-crate
     // build dependency routes every native compile through the CAS. The shim
     // reopens the arena (to store/restore the `.o`) and the records store
@@ -1497,6 +1691,13 @@ enum Directive {
     RerunIfChanged(String),
     /// `cargo:rerun-if-env-changed=<name>` — an env value whose change reruns.
     RerunIfEnvChanged(String),
+    /// `cargo:rustc-cfg=<cfg>` — a cfg the reader compiles with (W49:
+    /// `serde_json`'s `fast_arithmetic` shape — a registry build script's
+    /// cfg is load-bearing when no source fallback exists).
+    RustcCfg(String),
+    /// `cargo:rustc-env=<name>=<value>` — an env constant the reader's
+    /// `env!()` reads (W49).
+    RustcEnv(String, String),
 }
 
 /// Parse the `cargo:` directives a build script's stdout carries. Only the
@@ -1512,9 +1713,106 @@ fn parse_directives(stdout: &str) -> Vec<Directive> {
             directives.push(Directive::RerunIfChanged(path.to_owned()));
         } else if let Some(name) = rest.strip_prefix("rerun-if-env-changed=") {
             directives.push(Directive::RerunIfEnvChanged(name.to_owned()));
+        } else if let Some(cfg) = rest.strip_prefix("rustc-cfg=") {
+            directives.push(Directive::RustcCfg(cfg.to_owned()));
+        } else if let Some((name, value)) = rest
+            .strip_prefix("rustc-env=")
+            .and_then(|env| env.split_once('='))
+        {
+            directives.push(Directive::RustcEnv(name.to_owned(), value.to_owned()));
         }
     }
     directives
+}
+
+/// Length-prefix a string list into the prior record's body (W49).
+fn encode_str_list(out: &mut Vec<u8>, items: &[String]) {
+    out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+    for item in items {
+        out.extend_from_slice(&(item.len() as u64).to_le_bytes());
+        out.extend_from_slice(item.as_bytes());
+    }
+}
+
+/// Length-prefix a string-pair list into the prior record's body (W49).
+fn encode_str_pairs(out: &mut Vec<u8>, items: &[(String, String)]) {
+    out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+    for (name, value) in items {
+        out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+}
+
+fn take_bytes<'a>(bytes: &'a [u8], cursor: &mut usize, count: usize) -> Result<&'a [u8], String> {
+    let end = cursor
+        .checked_add(count)
+        .ok_or_else(|| "the prior record's length overflows".to_owned())?;
+    if end > bytes.len() {
+        return Err("the prior record ended mid-list".to_owned());
+    }
+    let slice = &bytes[*cursor..end];
+    *cursor = end;
+    Ok(slice)
+}
+
+fn take_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64, String> {
+    let raw = take_bytes(bytes, cursor, 8)?;
+    let mut raw8 = [0_u8; 8];
+    raw8.copy_from_slice(raw);
+    Ok(u64::from_le_bytes(raw8))
+}
+
+fn decode_str_list(bytes: &[u8], cursor: &mut usize) -> Result<Vec<String>, String> {
+    let count = take_u64(bytes, cursor)?;
+    let mut items = Vec::new();
+    for _ in 0..count {
+        let len = usize::try_from(take_u64(bytes, cursor)?)
+            .map_err(|_| "the prior record's length overflows usize".to_owned())?;
+        let raw = take_bytes(bytes, cursor, len)?;
+        items.push(
+            String::from_utf8(raw.to_vec()).map_err(|_| "a cfg name is not UTF-8".to_owned())?,
+        );
+    }
+    Ok(items)
+}
+
+fn decode_str_pairs(bytes: &[u8], cursor: &mut usize) -> Result<Vec<(String, String)>, String> {
+    let count = take_u64(bytes, cursor)?;
+    let mut items = Vec::new();
+    for _ in 0..count {
+        let len = usize::try_from(take_u64(bytes, cursor)?)
+            .map_err(|_| "the prior record's length overflows usize".to_owned())?;
+        let name = String::from_utf8(take_bytes(bytes, cursor, len)?.to_vec())
+            .map_err(|_| "an env name is not UTF-8".to_owned())?;
+        let len = usize::try_from(take_u64(bytes, cursor)?)
+            .map_err(|_| "the prior record's length overflows usize".to_owned())?;
+        let value = String::from_utf8(take_bytes(bytes, cursor, len)?.to_vec())
+            .map_err(|_| "an env value is not UTF-8".to_owned())?;
+        items.push((name, value));
+    }
+    Ok(items)
+}
+
+/// The `cargo:rustc-cfg` names and `cargo:rustc-env` constants one script
+/// run's directives carry (W49) — the reader's argv fold and env fold.
+fn rustc_directives_of(directives: &[Directive]) -> (Vec<String>, Vec<(String, String)>) {
+    let cfgs = directives
+        .iter()
+        .filter_map(|directive| match directive {
+            Directive::RustcCfg(cfg) => Some(cfg.clone()),
+            _ => None,
+        })
+        .collect();
+    let envs = directives
+        .iter()
+        .filter_map(|directive| match directive {
+            Directive::RustcEnv(name, value) => Some((name.clone(), value.clone())),
+            _ => None,
+        })
+        .collect();
+    (cfgs, envs)
 }
 
 /// A name→content-key list: the shape the declared files, declared envs,
@@ -1528,24 +1826,23 @@ type NamedKeys = Vec<(String, Key)>;
 /// the next build's `drive_rerun` re-hashes and diffs. The script's own
 /// key is the always-input that leads the read-list; the files and envs
 /// carry the names the read-list alone cannot recover.
-fn declared_from_run(
-    plan: &BuildScriptPlan,
-    directives: &[Directive],
-    root: &Path,
-) -> (NamedKeys, NamedKeys) {
+fn declared_from_run(plan: &BuildScriptPlan, directives: &[Directive]) -> (NamedKeys, NamedKeys) {
     let mut files = Vec::new();
     let mut envs = Vec::new();
     for directive in directives {
         match directive {
             Directive::RerunIfChanged(path) => {
-                let full = root.join(&plan.package).join(path);
+                let full = plan.dir.join(path);
                 let bytes = fs::read(&full).unwrap_or_default();
                 files.push((path.clone(), Key::of(&bytes)));
             }
             Directive::RerunIfEnvChanged(name) => {
-                let value = sandbox_env(name, plan, root).unwrap_or_default();
+                let value = sandbox_env(name, plan, plan.dir.as_path()).unwrap_or_default();
                 envs.push((name.clone(), Key::of(value.as_bytes())));
             }
+            // W49: the rustc-cfg/rustc-env directives are the reader's own
+            // argv/env fold (carried on the prior), not rerun declarations.
+            Directive::RustcCfg(_) | Directive::RustcEnv(_, _) => {}
         }
     }
     (files, envs)

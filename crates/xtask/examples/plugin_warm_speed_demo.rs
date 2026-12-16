@@ -104,6 +104,7 @@ fn main() {
     let leaf = members.last().expect("the corpus has a leaf").clone();
     let before = probe_warm_edit(&WarmEditOpts {
         flags: Vec::new(),
+        leaf_path: None,
         resident: false,
         root: before_dir.clone(),
         leaf: leaf.clone(),
@@ -126,6 +127,7 @@ fn main() {
     let leaf = members.last().expect("the corpus has a leaf").clone();
     let after = probe_warm_edit(&WarmEditOpts {
         flags: Vec::new(),
+        leaf_path: None,
         resident: true,
         root: after_dir.clone(),
         leaf,

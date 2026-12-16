@@ -185,6 +185,7 @@ fn a_granularity_breach_refuses_to_record_a_number() {
     let driver = ensure_driver(&workspace_root()).expect("the driver builds");
     let opts = WarmEditOpts {
         flags: Vec::new(),
+        leaf_path: None,
         resident: false,
         root: dir.clone(),
         leaf: members.first().expect("the corpus has a root").clone(),
@@ -444,6 +445,7 @@ fn a_missing_plugin_dylib_refuses_the_plugin_row() {
     // refuses, and the probe records the refusal, never a row.
     let opts = WarmEditOpts {
         flags: Vec::new(),
+        leaf_path: None,
         resident: false,
         root: dir.clone(),
         leaf: members.last().expect("the corpus has a leaf").clone(),

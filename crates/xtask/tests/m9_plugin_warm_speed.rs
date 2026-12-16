@@ -129,6 +129,7 @@ fn workspace_root() -> PathBuf {
 fn plugin_opts(root: &Path, leaf: &str, resident: bool, flags: &[&str]) -> WarmEditOpts {
     WarmEditOpts {
         flags: flags.iter().map(|flag| (*flag).to_owned()).collect(),
+        leaf_path: None,
         resident,
         root: root.to_path_buf(),
         leaf: leaf.to_owned(),

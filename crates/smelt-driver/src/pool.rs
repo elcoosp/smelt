@@ -835,7 +835,11 @@ impl BuildSession {
         // `include_str!` resolve from the CAS); W36: a scheduled unit whose
         // package is not checkout-local resolves through the lock's pinned
         // registry rows against the local cargo registry cache.
-        let slice = schedule(&fixture.graph, request.profile);
+        let slice = schedule(
+            &fixture.graph,
+            request.profile,
+            fixture.root_package.as_deref(),
+        );
         let ingest_started = Instant::now();
         let mut ingested = ingest_sources(&mut *arena, &request.root, &mut fixture, &slice)?;
         stage_row(&mut stages, "ingest_sources", ingest_started);
@@ -922,6 +926,9 @@ impl BuildSession {
             unit_env: &pre_passes.unit_env,
             unit_externs: &pre_passes.proc_macro_pass.unit_externs,
             unit_link_search: &pre_passes.proc_macro_pass.unit_link_search,
+            macro_search_dirs: &pre_passes.proc_macro_pass.macro_search_dirs,
+            unit_cfgs: &pre_passes.unit_cfgs,
+            manifests: &fixture.manifest_of,
             unit_macro_reads: &pre_passes.proc_macro_pass.unit_macro_reads,
             out_dir: &dirs.out_dir,
             evidence_path: &fallbacks_path(&dirs.arena_path),
@@ -1096,6 +1103,8 @@ fn prepare_build_dirs(request: &BuildRequest) -> Result<BuildDirs, DriverError> 
 struct PrePasses {
     /// The per-reader env (`OUT_DIR` for a crate whose `build.rs` ran).
     unit_env: BTreeMap<usize, BTreeMap<String, String>>,
+    /// W49: the script-emitted `--cfg` names per reader unit.
+    unit_cfgs: BTreeMap<usize, Vec<String>>,
     /// One outcome per package whose `build.rs` ran (or reused).
     build_script_outcomes: Vec<BuildScriptOutcome>,
     /// The §3.1 W34 proc-macro host-path pass result.
@@ -1192,6 +1201,7 @@ fn run_prepasses(
     stage_row(stages, "proc_macro_pass", proc_macro_started);
     Ok(PrePasses {
         unit_env: build_script_pass.unit_env,
+        unit_cfgs: build_script_pass.unit_cfgs,
         build_script_outcomes: build_script_pass.outcomes,
         proc_macro_pass,
     })
@@ -1238,6 +1248,11 @@ struct ProcMacroPass {
     unit_macro_reads: BTreeMap<usize, Vec<Key>>,
     /// One outcome per proc-macro crate the workspace carries.
     outcomes: Vec<ProcMacroOutcome>,
+    /// W49: the macro dirs that join EVERY unit's `-L` search when the
+    /// closure carries proc-macros at all (cargo's single-deps-dir
+    /// semantics — the transitive metadata walk resolves through `-L`
+    /// only). Empty when the closure carries none.
+    macro_search_dirs: Vec<PathBuf>,
 }
 
 /// The shared context the §3.1 proc-macro pre-pass drives over: the CAS
@@ -1324,7 +1339,7 @@ fn run_proc_macros(
     let (unit_externs, unit_link_search, unit_macro_reads) = fold_consumer_externs(
         &dylib_by_version,
         &closure_by_version,
-        &[deps_dir, host_dir],
+        &[deps_dir.clone(), host_dir.clone()],
         ctx.graph,
         ctx.slice,
     );
@@ -1333,6 +1348,19 @@ fn run_proc_macros(
         unit_link_search,
         unit_macro_reads,
         outcomes,
+        // W49: the macro dirs join EVERY unit's `-L` when the closure
+        // carries proc-macros at all — cargo's single-deps-dir semantics.
+        // The metadata walk resolves through `-L` search paths ONLY, and a
+        // transitive consumer's load (serde_json loading `serde`'s rmeta,
+        // whose re-exported derive macros carry `serde_derive`) needs the
+        // host dirs even though it binds no macro itself. The `-L` dir is a
+        // search hint, never a binding: a unit's externs and read-list keys
+        // are unchanged, so no record keys move.
+        macro_search_dirs: if dylib_by_version.is_empty() {
+            Vec::new()
+        } else {
+            vec![host_dir.join("deps"), host_dir.clone()]
+        },
     })
 }
 
@@ -1433,6 +1461,8 @@ fn fold_consumer_externs(
 struct BuildScriptPass {
     /// The per-reader env (`OUT_DIR` for a crate whose `build.rs` ran).
     unit_env: BTreeMap<usize, BTreeMap<String, String>>,
+    /// W49: the script-emitted `--cfg` names per reader unit.
+    unit_cfgs: BTreeMap<usize, Vec<String>>,
     /// One outcome per package whose `build.rs` ran (or reused).
     outcomes: Vec<BuildScriptOutcome>,
 }
@@ -1475,6 +1505,9 @@ fn run_build_scripts(
     ctx: &mut BuildScriptCtx<'_>,
 ) -> Result<BuildScriptPass, DriverError> {
     let mut unit_env: BTreeMap<usize, BTreeMap<String, String>> = BTreeMap::new();
+    // W49: the script-emitted `--cfg` names per reader unit (and the
+    // package's bins) — the argv fold the job builders apply.
+    let mut unit_cfgs: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     let mut outcomes: Vec<BuildScriptOutcome> = Vec::new();
     for plan in plans.values() {
         let reader_unit_key = ctx.graph.units()[plan.reader].key;
@@ -1507,6 +1540,7 @@ fn run_build_scripts(
             .or_default()
             .extend(run.reader_sources.clone());
         unit_env.insert(plan.reader, run.reader_env.clone());
+        unit_cfgs.insert(plan.reader, run.reader_cfgs.clone());
         // W37: the package's bin units read the same `OUT_DIR` cargo serves
         // its bins — the env and the OUT_DIR sources fold to every bin unit
         // of the reader's package, so a bin that emits `include!(concat!(
@@ -1520,13 +1554,18 @@ fn run_build_scripts(
                     .or_default()
                     .extend(run.reader_sources.clone());
                 unit_env.insert(index, run.reader_env.clone());
+                unit_cfgs.insert(index, run.reader_cfgs.clone());
             }
         }
         outcomes.push(run.outcome);
     }
     ctx.arena.commit()?;
     ctx.arena.flush()?;
-    Ok(BuildScriptPass { unit_env, outcomes })
+    Ok(BuildScriptPass {
+        unit_env,
+        unit_cfgs,
+        outcomes,
+    })
 }
 
 /// The context one build pass drives units over: the request, the scheduled
@@ -1555,6 +1594,16 @@ pub(crate) struct BuildPass<'a> {
     /// host's dep-closure directory a consumer whose macro carries a
     /// registry dep closure searches (see [`ProcMacroPass::unit_link_search`]).
     pub unit_link_search: &'a BTreeMap<usize, Vec<PathBuf>>,
+    /// W49: the macro dirs every unit's `-L` search carries when the
+    /// closure holds proc-macros (the transitive metadata walk).
+    pub macro_search_dirs: &'a [PathBuf],
+    /// W49: the script-emitted `--cfg` names per unit — the registry
+    /// build-script boundary's argv fold (`serde_json`'s `fast_arithmetic`).
+    pub unit_cfgs: &'a BTreeMap<usize, Vec<String>>,
+    /// W49: the ingested manifests — the declared-name map a renamed
+    /// dependency's `--extern` binding spells (`memmap = { package =
+    /// "memmap2" }` binds the key the CODE imports, never the crate name).
+    pub manifests: &'a BTreeMap<String, Manifest>,
     /// The §3.1 per-unit extra source reads (W34): the content keys of the
     /// proc-macro dylibs a consumer depends on, folded into the consumer's
     /// `Source` read-list group so the consumer's result key folds the macro
@@ -2003,6 +2052,11 @@ fn resolve_source_root(
             unit.version
         )));
     }
+    // W49: the same implicit-lib sync the ingest's registry join carries —
+    // this re-parse reads the tree fresh, and the lib name must see the
+    // file-backed autolib the content-only parser omits.
+    let mut manifest = manifest;
+    sync_implicit_lib(&mut manifest, &pinned.dir);
     // One crate name per unit — by cargo's rule the crate name is the lib
     // target's name, and a package name's dashes normalize to underscores
     // (`find-msvc-tools` compiles as `find_msvc_tools`). A true rename (a
@@ -2027,7 +2081,7 @@ fn resolve_source_root(
         root_path: lib_path,
         kind: TargetKind::Lib,
         skip,
-        crate_name: lib_name,
+        crate_name: lib_name.replace('-', "_"),
         edition: manifest.edition,
     })
 }
@@ -2081,8 +2135,11 @@ fn target_roots_of(
     own_root: &str,
 ) -> Result<(String, Vec<String>), DriverError> {
     let mut roots = Vec::new();
-    let lib = lib_path_of(manifest, package)?;
-    roots.push(lib.clone());
+    // W49: a bin-only package carries no lib target — the exclusion set is
+    // the bins alone (a lib root that does not exist excludes nothing).
+    if let Some(lib) = lib_root_of(manifest, package)? {
+        roots.push(lib);
+    }
     for spec in manifest
         .targets
         .iter()
@@ -2098,7 +2155,36 @@ fn target_roots_of(
     let mut skip = skip;
     skip.sort();
     skip.dedup();
-    Ok((lib, skip))
+    Ok((own_root.to_owned(), skip))
+}
+
+/// A manifest's lib root, when the manifest declares a lib target at all —
+/// the exclusion-set half of [`lib_path_of`] (W49: a bin-only package's
+/// manifest carries no lib, and a lib root that does not exist excludes
+/// nothing).
+fn lib_root_of(manifest: &Manifest, package: &str) -> Result<Option<String>, DriverError> {
+    let Some(spec) = manifest
+        .targets
+        .iter()
+        .find(|spec| spec.kind == smelt_cas::TargetKind::Lib)
+    else {
+        return Ok(None);
+    };
+    let Some(path) = &spec.path else {
+        return Ok(Some("src/lib.rs".to_owned()));
+    };
+    let relative = Path::new(path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return Err(DriverError::Ingest(format!(
+            "manifest {package}: [lib] path {path:?} leaves the package tree — the \
+             override must be a relative path inside the package"
+        )));
+    }
+    Ok(Some(path.clone()))
 }
 
 /// A bin target's crate root: the declared `[[bin]] path` override, or
@@ -2435,6 +2521,56 @@ pub(crate) struct Fixture {
     /// of one package resolves each unit's tree through the declaring
     /// member's path, never a guessed `root/<name>`.
     pub path_of: BTreeMap<(String, String), PathBuf>,
+    /// W49: the ROOT PACKAGE the root manifest carries beside its
+    /// `[workspace]` table, when one exists — the real-workspace shape
+    /// (`ripgrep`'s root manifest declares the `rg` bin package beside the
+    /// members). The slice roots on this package's units: cargo's own
+    /// build edge builds the root package's closure, never a member
+    /// nothing depends on (the launch corpus's feature-gated `pcre2` arm).
+    /// `None` keeps the every-member slice (the generated corpora, every
+    /// earlier fixture).
+    pub root_package: Option<String>,
+}
+
+/// The W40 best-effort registry-manifest join, factored out of
+/// [`ingest_fixture`] (W49): every lock row the checkout's manifest set
+/// does not already carry, whose pinned tree the local cache extracts,
+/// joins the ingest with its implicit lib synced against the tree (W49's
+/// autolib fact — log 0.4.22's `[[test]]`-only manifest owns the lib the
+/// lock row's unit needs).
+fn join_registry_manifests(
+    lock: &Lockfile,
+    manifest_of: &mut BTreeMap<String, Manifest>,
+    manifests: &mut Vec<Manifest>,
+) {
+    for package in &lock.packages {
+        if manifest_of.contains_key(&package.name) {
+            continue;
+        }
+        if !package
+            .source
+            .as_deref()
+            .is_some_and(|source| source.starts_with("registry"))
+        {
+            continue;
+        }
+        let Ok(cache) = build_script::registry_cache_sources(&package.name) else {
+            continue;
+        };
+        let Some(tree) = cache.iter().find(|tree| tree.version == package.version) else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(tree.dir.join("Cargo.toml")) else {
+            continue;
+        };
+        let Ok(mut manifest) = Manifest::parse(&bytes) else {
+            continue;
+        };
+        if manifest.package == package.name && manifest.version == package.version {
+            sync_implicit_lib(&mut manifest, &tree.dir);
+            manifests.push(manifest);
+        }
+    }
 }
 
 /// Read the fixture's lockfile and member manifests, ingest the unit graph
@@ -2462,6 +2598,25 @@ pub(crate) fn ingest_fixture(root: &Path) -> Result<Fixture, DriverError> {
         member_dir_of.insert(manifest.package.clone(), member.clone());
         manifests.push(manifest);
     }
+    // W49: the root package. A real workspace's root manifest carries the
+    // root package beside the `[workspace]` table (ripgrep's `ripgrep`
+    // bin); its manifest joins the ingest so its bin unit exists, its
+    // declared path deps resolve through the root, and the slice roots on
+    // its units — cargo's own build edge. A workspace-only root manifest
+    // (the generated corpora, every fixture) carries no package and keeps
+    // the every-member slice.
+    let root_manifest = root_package_manifest(root)?;
+    let root_package = root_manifest
+        .as_ref()
+        .map(|manifest| manifest.package.clone());
+    if let Some(manifest) = &root_manifest
+        && !manifest_of.contains_key(&manifest.package)
+    {
+        let manifest = with_discovered_bins(root, ".", manifest.clone());
+        manifest_of.insert(manifest.package.clone(), manifest.clone());
+        member_dir_of.insert(manifest.package.clone(), ".".to_owned());
+        manifests.push(manifest);
+    }
     // W40: the closure's registry manifests join the ingest when the local
     // cargo registry cache carries them — their `[features]` sections and
     // dependency declarations are the facts the closure-wide feature
@@ -2471,33 +2626,7 @@ pub(crate) fn ingest_fixture(root: &Path) -> Result<Fixture, DriverError> {
     // requests-plus-defaults for those packages — the compile-time
     // resolution still refuses a missing pinned tree honestly (W36's
     // machinery); this pass never guesses a neighbor version.
-    for package in &lock.packages {
-        if manifest_of.contains_key(&package.name) {
-            continue;
-        }
-        if !package
-            .source
-            .as_deref()
-            .is_some_and(|source| source.starts_with("registry"))
-        {
-            continue;
-        }
-        let Ok(cache) = build_script::registry_cache_sources(&package.name) else {
-            continue;
-        };
-        let Some(tree) = cache.iter().find(|tree| tree.version == package.version) else {
-            continue;
-        };
-        let Ok(bytes) = fs::read(tree.dir.join("Cargo.toml")) else {
-            continue;
-        };
-        let Ok(manifest) = Manifest::parse(&bytes) else {
-            continue;
-        };
-        if manifest.package == package.name && manifest.version == package.version {
-            manifests.push(manifest);
-        }
-    }
+    join_registry_manifests(&lock, &mut manifest_of, &mut manifests);
     // W41: the declared-path map. Every member's dependency declaration
     // that spells a `path` resolves to its exact lock row (the version
     // requirement pins when the closure carries two versions of the name);
@@ -2508,6 +2637,14 @@ pub(crate) fn ingest_fixture(root: &Path) -> Result<Fixture, DriverError> {
     let mut path_of: BTreeMap<(String, String), PathBuf> = BTreeMap::new();
     for manifest in &manifests {
         for dep in &manifest.dependencies {
+            // W49: a target-gated path declaration the host triple does not
+            // match resolves no tree (cargo never enabled it for this
+            // target).
+            if let Some(predicate) = &dep.cfg
+                && !smelt_cas::cfg_matches(predicate)
+            {
+                continue;
+            }
             let Some(path) = &dep.path else {
                 continue;
             };
@@ -2554,6 +2691,16 @@ pub(crate) fn ingest_fixture(root: &Path) -> Result<Fixture, DriverError> {
             }
         }
     }
+    // W49: the root package's own (package, version) resolves through the
+    // root — nobody declares it a dependency, so the W41 loop above never
+    // names it, and the source resolution would fall through to a
+    // `root/<name>` directory that does not exist.
+    if let Some(manifest) = &root_manifest {
+        path_of.insert(
+            (manifest.package.clone(), manifest.version.clone()),
+            root.to_path_buf(),
+        );
+    }
     let graph =
         Graph::ingest(&lock, &manifests).map_err(|error| DriverError::Ingest(error.to_string()))?;
     Ok(Fixture {
@@ -2561,10 +2708,46 @@ pub(crate) fn ingest_fixture(root: &Path) -> Result<Fixture, DriverError> {
         lock,
         manifest_of,
         path_of,
+        root_package,
     })
 }
 
-/// Append the member's implicit targets (cargo's `autolib`/`autobins`
+/// Sync a manifest's implicit lib target against the package's own tree
+/// (cargo's autolib is a FILE fact the content-only parser cannot see):
+/// `src/lib.rs` present and no `[lib]` declared ⇒ the implicit lib the
+/// parser omits when other target sections exist (`[[test]]`-only
+/// manifests); the file absent and the parser's implicit default lib the
+/// only target ⇒ the phantom stands for a file that does not exist —
+/// cleared (W49's bin-only root-package shape).
+fn sync_implicit_lib(manifest: &mut Manifest, package_dir: &Path) {
+    let has_lib = manifest
+        .targets
+        .iter()
+        .any(|spec| spec.kind == TargetKind::Lib);
+    if package_dir.join("src/lib.rs").is_file() {
+        if !has_lib {
+            manifest.targets.push(smelt_cas::TargetSpec {
+                kind: TargetKind::Lib,
+                name: manifest.package.clone(),
+                path: None,
+                proc_macro: false,
+                required_features: BTreeSet::new(),
+            });
+        }
+        return;
+    }
+    if !has_lib
+        && manifest.targets.len() == 1
+        && manifest.targets[0].kind == TargetKind::Lib
+        && manifest.targets[0].name == manifest.package
+        && manifest.targets[0].path.is_none()
+    {
+        manifest.targets.clear();
+        manifest.bin_only = true;
+    }
+}
+
+/// Append the member's implicit targets (cargo's `autolib`/`autobins`)
 /// defaults): the `src/lib.rs` implicit lib when the manifest declares no
 /// `[lib]` but the file exists, the `src/main.rs` autobin — named after
 /// the package, its root spelled `src/main.rs` — and every
@@ -2575,6 +2758,24 @@ pub(crate) fn ingest_fixture(root: &Path) -> Result<Fixture, DriverError> {
 /// this is the only place the ingest reads the checkout's tree.
 fn with_discovered_bins(root: &Path, member: &str, mut manifest: Manifest) -> Manifest {
     let package_dir = root.join(member);
+    // W49: the parser's implicit default lib stands for cargo's autolib —
+    // and cargo's autolib is a FILE fact (`src/lib.rs` exists), which the
+    // content-only parser cannot see. A manifest that declared no target
+    // section at all carries the implicit shape (one Lib spec, the package
+    // name, no path); when the file is absent the package owns no lib —
+    // its `src/main.rs` autobin (discovered below) is the only target —
+    // and the phantom must not schedule a lib compile of a file that does
+    // not exist. The explicit-`[lib]`-without-file shape is cargo's own
+    // error; this rewrite never touches a manifest that declared a lib.
+    if !package_dir.join("src/lib.rs").is_file()
+        && manifest.targets.len() == 1
+        && manifest.targets[0].kind == TargetKind::Lib
+        && manifest.targets[0].name == manifest.package
+        && manifest.targets[0].path.is_none()
+    {
+        manifest.targets.clear();
+        manifest.bin_only = true;
+    }
     // The implicit lib (cargo's autolib): `src/lib.rs` is a lib target even
     // when the manifest only declares bins. The spec carries no path — the
     // resolution default (`src/lib.rs`) spells it.
@@ -2687,6 +2888,30 @@ fn workspace_members(root: &Path) -> Result<Vec<String>, DriverError> {
         .collect())
 }
 
+/// The root manifest's own `[package]`, when it carries one — the
+/// real-workspace shape (`ripgrep`'s root manifest declares the root
+/// package beside the `[workspace]` table). A workspace-only root
+/// manifest (the generated corpora, every fixture) answers `None`.
+fn root_package_manifest(root: &Path) -> Result<Option<Manifest>, DriverError> {
+    let bytes = fs::read(root.join("Cargo.toml"))
+        .map_err(|error| io_error("the workspace manifest is missing", &error))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| DriverError::Ingest("the workspace manifest is not UTF-8".to_owned()))?;
+    let parsed: toml::Table = toml::from_str(&text).map_err(|error| {
+        DriverError::Ingest(format!("the workspace manifest failed to parse: {error}"))
+    })?;
+    if parsed
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .is_none()
+    {
+        return Ok(None);
+    }
+    Manifest::parse(&text.into_bytes())
+        .map(Some)
+        .map_err(|error| DriverError::Ingest(format!("the root manifest: {error}")))
+}
+
 /// The build slice of `profile` in dependency order (a DFS post-order over
 /// the unit graph's edges; §1.4: the unit DAG is `package × profile ×
 /// target`, and the ingest produces a lib unit per profile — the request's
@@ -2696,12 +2921,25 @@ fn workspace_members(root: &Path) -> Result<Vec<String>, DriverError> {
 /// [`ingest_sources`]'s registry half. W37: the bin units join the slice —
 /// a bin sits after its own package's lib (the ingest's automatic edge) and
 /// after every declared dependency's lib, and compiles through the same
-/// stock path.
-pub(crate) fn schedule(graph: &Graph, profile: Profile) -> Vec<usize> {
+/// stock path. W49: the DFS roots on the root package's units when the
+/// root manifest carries one (`root_package`) — cargo's own build edge
+/// builds the root package's closure, never a member nothing depends on
+/// (the launch corpus's feature-gated `pcre2` arm); a workspace-only root
+/// keeps the every-member slice the generated corpora stand on.
+pub(crate) fn schedule(graph: &Graph, profile: Profile, root_package: Option<&str>) -> Vec<usize> {
     let units = graph.units();
+    let roots: Vec<usize> = match root_package {
+        Some(package) => graph
+            .workspace_units()
+            .iter()
+            .copied()
+            .filter(|&index| units[index].package == package)
+            .collect(),
+        None => graph.workspace_units().to_vec(),
+    };
     let mut order = Vec::new();
     let mut done = vec![false; units.len()];
-    for &index in graph.workspace_units() {
+    for &index in &roots {
         visit(units, index, &mut done, &mut order);
     }
     order.retain(|index| {

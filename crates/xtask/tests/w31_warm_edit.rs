@@ -140,6 +140,7 @@ fn a_fanin3_warm_edit_rebuilds_exactly_the_leaf() {
     let driver = ensure_driver(&workspace_root()).expect("the driver builds");
     let opts = WarmEditOpts {
         flags: Vec::new(),
+        leaf_path: None,
         resident: false,
         root: dir.clone(),
         leaf: members.last().expect("the corpus has a leaf").clone(),
@@ -178,6 +179,7 @@ fn the_probe_rejects_an_edit_that_rebuilds_past_the_leaf() {
     let driver = ensure_driver(&workspace_root()).expect("the driver builds");
     let opts = WarmEditOpts {
         flags: Vec::new(),
+        leaf_path: None,
         resident: false,
         root: dir.clone(),
         leaf: members.first().expect("the corpus has a root").clone(),
@@ -222,6 +224,7 @@ fn a_reuse_clean_warm_path_measures_the_row() {
     let driver = ensure_driver(&workspace_root()).expect("the driver builds");
     let opts = WarmEditOpts {
         flags: Vec::new(),
+        leaf_path: None,
         resident: false,
         root: dir.clone(),
         leaf: members.last().expect("the corpus has a leaf").clone(),

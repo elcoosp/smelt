@@ -1790,11 +1790,30 @@ fn disambiguation_args(suffix: &str) -> Vec<String> {
 /// search path exactly as the main path's own `-L` rule does. Empty for
 /// units whose macros carry no registry dep closure.
 fn link_search_args(pass: &BuildPass<'_>, graph_index: usize) -> Vec<String> {
+    // W49: the macro dirs ride EVERY compile when the closure carries
+    // proc-macros — the `-L` search hint is what rustc's transitive
+    // metadata walk resolves through, and a unit that binds no macro
+    // itself still loads deps whose rmeta re-exports macro items
+    // (`serde_json` loading `serde`'s derive re-export). The per-consumer
+    // dirs (W48's fold) ride first, then the closure-wide pair; `-L`
+    // dedupes by spelling and keys nothing.
     pass.unit_link_search
         .get(&graph_index)
         .into_iter()
         .flatten()
+        .chain(pass.macro_search_dirs.iter())
         .flat_map(|dir| ["-L".to_owned(), format!("dependency={}", dir.display())])
+        .collect()
+}
+
+/// The script-emitted `--cfg` arguments one unit compiles with (W49): the
+/// build-script pass's per-unit list, spelled exactly as cargo would.
+fn script_cfg_args(pass: &BuildPass<'_>, graph_index: usize) -> Vec<String> {
+    pass.unit_cfgs
+        .get(&graph_index)
+        .into_iter()
+        .flatten()
+        .flat_map(|cfg| ["--cfg".to_owned(), cfg.clone()])
         .collect()
 }
 
@@ -1816,6 +1835,7 @@ fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
     args.extend(link_search_args(pass, pass.slice_units[position]));
     args.extend(disambiguation_args(&disambiguator));
     args.extend(pass.request.flags.iter().cloned());
+    args.extend(script_cfg_args(pass, pass.slice_units[position]));
     Pending {
         position,
         phase: NodePhase::Fe,
@@ -1866,6 +1886,7 @@ fn cg_job(pass: &BuildPass<'_>, position: usize) -> Pending {
     };
     let dep_pairs = dep_pairs_of(pass, position);
     let mut args = rustc_args(unit, primary, &dep_pairs, pass.out_dir, "link");
+    args.extend(script_cfg_args(pass, graph_index));
     args.extend(link_search_args(pass, graph_index));
     args.extend(disambiguation_args(&disambiguator));
     args.extend(pass.request.flags.iter().cloned());
@@ -1924,7 +1945,26 @@ fn dep_pairs_of(pass: &BuildPass<'_>, position: usize) -> Vec<(String, PathBuf)>
             let rlib = pass
                 .out_dir
                 .join(format!("lib{}{suffix}.rlib", dep_unit.name));
-            (dep_unit.name.clone(), rlib)
+            // W49: the extern name is the DECLARED key the consumer's
+            // manifest spells for this dependency — a `package = "…"`
+            // rename (`memmap = { package = "memmap2" }`) binds the name
+            // the code imports, never the dependency's crate name.
+            let declared = pass
+                .manifests
+                .get(unit.package.as_str())
+                .and_then(|manifest| {
+                    manifest
+                        .dependencies
+                        .iter()
+                        .find(|spec| spec.name == dep_unit.package)
+                        // cargo's extern key normalizes the declared
+                        // key's dashes to underscores (the identifier the
+                        // code binds: `grep-matcher` imports as
+                        // `grep_matcher`).
+                        .map(|spec| spec.declared_name.replace('-', "_"))
+                })
+                .unwrap_or_else(|| dep_unit.name.clone());
+            (declared, rlib)
         })
         .collect();
     // §3.1 W34: append the proc-macro dylib's path as an extra `--extern`

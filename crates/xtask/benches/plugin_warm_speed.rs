@@ -68,6 +68,7 @@ fn plugin_probe(
     let plugin_dylib = ensure_plugin(&workspace_root()).expect("the plugin dylib builds");
     probe_warm_edit(&WarmEditOpts {
         flags: Vec::new(),
+        leaf_path: None,
         resident,
         root: root.to_path_buf(),
         leaf: leaf.to_owned(),

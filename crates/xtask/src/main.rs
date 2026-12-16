@@ -538,9 +538,6 @@ fn bounds_command(args: &[&str]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The corpus-tier warm-edit probe's command edge: generate (or locate)
-/// the corpus, build the driver, run the §4.3 protocol, and record the
-/// outcome — a reading, or the honest refusal naming the reran set.
 /// The corpus-tier warm-edit probe's command edge (§5 W31): generate (or
 /// locate) the corpus, build the driver, run the §4.3 protocol, and
 /// record the outcome — a reading, or the honest refusal naming the
@@ -551,17 +548,32 @@ fn run_warm_edit_probe(
     probe: &mut xtask::bounds::CorpusProbe,
     warm: &WarmProbeArgs,
 ) -> Result<(), Failure> {
-    let (corpus_root, leaf, label) = if let Some(dir) = &warm.corpus_dir {
-        let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).map_err(|error| {
-            Failure::Run(format!("{}: {error}", dir.join("Cargo.toml").display()))
-        })?;
-        let members = xtask::corpus::workspace_members(&manifest);
-        let leaf = members
-            .last()
-            .cloned()
-            .ok_or_else(|| Failure::Run("the corpus names no workspace members".to_owned()))?;
-        let label = format!("CORPUS-{}", members.len());
-        (dir.clone(), leaf, label)
+    let (corpus_root, leaf, leaf_path, label) = if let Some(dir) = &warm.corpus_dir {
+        // W49: a receipt-carrying corpus is a materialized CORPUS-RG — the
+        // leaf is the root package's bin (the one unit nothing depends on)
+        // and the label is the launch-gate corpus's own name. A plain
+        // corpus dir keeps the generated-shape leaf (the last member).
+        let probe_leaf =
+            xtask::bounds::rg_probe_leaf(dir).map_err(|error| Failure::Run(error.to_string()))?;
+        if let Some(leaf) = probe_leaf {
+            (
+                dir.clone(),
+                leaf.unit_name,
+                Some(leaf.source_path.display().to_string()),
+                xtask::bounds::RG_CORPUS_NAME.to_owned(),
+            )
+        } else {
+            let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).map_err(|error| {
+                Failure::Run(format!("{}: {error}", dir.join("Cargo.toml").display()))
+            })?;
+            let members = xtask::corpus::workspace_members(&manifest);
+            let leaf = members
+                .last()
+                .cloned()
+                .ok_or_else(|| Failure::Run("the corpus names no workspace members".to_owned()))?;
+            let label = format!("CORPUS-{}", members.len());
+            (dir.clone(), leaf, None, label)
+        }
     } else {
         let spec = CorpusSpec::new(
             warm.crates.unwrap_or(9),
@@ -587,11 +599,12 @@ fn run_warm_edit_probe(
             .last()
             .map(|package| package.name.clone())
             .ok_or_else(|| Failure::Run("the corpus has no leaf".to_owned()))?;
-        (dir, leaf, format!("CORPUS-{}", spec.crates))
+        (dir, leaf, None, format!("CORPUS-{}", spec.crates))
     };
     let driver = ensure_driver(root).map_err(|error| Failure::Run(error.to_string()))?;
     let opts = WarmEditOpts {
         flags: Vec::new(),
+        leaf_path,
         resident: warm.resident,
         root: corpus_root,
         leaf,
@@ -655,6 +668,7 @@ fn run_warm_edit_plugin_probe(
     );
     let opts = WarmEditOpts {
         flags: Vec::new(),
+        leaf_path: None,
         resident: warm.resident,
         root: corpus_root,
         leaf,

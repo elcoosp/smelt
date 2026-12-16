@@ -23,3 +23,7 @@ core
 # The gate48 evidence logs (the sse re-green + this session's full-run gate
 # record) — delivered in the zip beside the perf/ artifacts.
 /gate48-logs
+
+# The gate49 evidence logs (the CORPUS-RG build + the W46 warm-edit gate
+# record) — delivered in the zip beside the perf/ artifacts.
+/gate49-logs

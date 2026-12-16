@@ -634,20 +634,43 @@ fn walk_tree(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, CorpusError> {
 /// (`members = ["c000", …]`) is the contract; nothing else parses.
 #[must_use]
 pub fn workspace_members(manifest: &str) -> Vec<String> {
-    let Some(line) = manifest
-        .lines()
-        .find(|line| line.trim().starts_with("members"))
-    else {
-        return Vec::new();
-    };
-    let start = line.find('[');
-    let end = line.find(']');
-    match (start, end) {
-        (Some(start), Some(end)) if end > start => line[start + 1..end]
-            .split(',')
-            .map(|member| member.trim().trim_matches('"').to_owned())
-            .filter(|member| !member.is_empty())
-            .collect(),
-        _ => Vec::new(),
+    let mut members = Vec::new();
+    let mut open = false;
+    for line in manifest.lines() {
+        if open {
+            // Inside the array: this line may close it.
+            match line.find(']') {
+                Some(end) => {
+                    members.extend(split_members(&line[..end]));
+                    break;
+                }
+                None => members.extend(split_members(line)),
+            }
+        } else {
+            // The opener: a `members` line; a single-line array closes on
+            // its own line.
+            if !line.trim_start().starts_with("members") {
+                continue;
+            }
+            let Some(start) = line.find('[') else {
+                continue;
+            };
+            let segment = match line.find(']') {
+                Some(end) if end > start => &line[start + 1..end],
+                _ => &line[start + 1..],
+            };
+            members.extend(split_members(segment));
+            open = line.find(']').is_none();
+        }
     }
+    members
+}
+
+/// One chunk of a members array's quoted entries, comma-separated.
+fn split_members(segment: &str) -> Vec<String> {
+    segment
+        .split(',')
+        .map(|member| member.trim().trim_matches('"').to_owned())
+        .filter(|member| !member.is_empty())
+        .collect()
 }

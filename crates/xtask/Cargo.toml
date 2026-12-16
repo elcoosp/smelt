@@ -11,6 +11,13 @@ description = "SMELT-CORE's workspace task runner (§4.3): the deterministic cor
 smelt-cas = { path = "../smelt-cas" }
 smelt-driver = { path = "../smelt-driver" }
 
+# The W49 net legs (crates/xtask/tests/w49_corpus_rg.rs): the real
+# `xtask corpus rg` + `bounds --rg-dir` edges fetch ripgrep through the
+# real git/cargo edges, so an offline runner records an honest skip
+# instead of a red; the full gate runs `--all-features`.
+[features]
+rg-net = []
+
 [lib]
 name = "xtask"
 path = "src/lib.rs"

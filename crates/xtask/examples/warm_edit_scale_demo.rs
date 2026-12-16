@@ -63,6 +63,7 @@ fn main() {
             .clone();
         let reading = probe_warm_edit(&WarmEditOpts {
             flags: Vec::new(),
+            leaf_path: None,
             resident: false,
             root: dir.clone(),
             leaf: leaf.clone(),

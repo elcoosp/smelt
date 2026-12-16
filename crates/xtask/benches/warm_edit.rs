@@ -161,6 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .clone();
     let opts = WarmEditOpts {
         flags: Vec::new(),
+        leaf_path: None,
         resident: false,
         root: dir.clone(),
         leaf,

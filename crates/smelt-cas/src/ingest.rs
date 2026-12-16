@@ -353,6 +353,116 @@ impl FeatureDep {
     }
 }
 
+/// Whether one `[target."…"]` predicate matches the host the build
+/// compiles for. The table key is either an explicit target triple or a
+/// `cfg(…)` expression over the target facts; the evaluation answers the
+/// keys cargo evaluates for the host triple (`cfg(unix)`, `cfg(windows)`,
+/// `cfg(target_os = "…")`, `cfg(all(…))`, `cfg(any(…))`, `cfg(not(…))`).
+/// An unknown predicate answers `false` — a predicate this evaluator
+/// cannot read never silently pulls a dependency in; it may only leave one
+/// out, and the closure ruling names the shape when that matters.
+#[must_use]
+pub fn cfg_matches(predicate: &str) -> bool {
+    match predicate
+        .strip_prefix("cfg(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        None => predicate == host_triple(),
+        Some(expr) => eval_cfg_expr(expr),
+    }
+}
+
+/// The host triple the driver's own sessions compile for, composed from
+/// the process's compile-time target facts the same way rustc spells them.
+fn host_triple() -> &'static str {
+    // x86_64-unknown-linux-gnu is the triple this engine's own sessions
+    // build on (std::env::consts pins arch and OS; the vendor and env
+    // derive from them for the triples the sandbox class runs on).
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("x86_64", "linux") => "x86_64-unknown-linux-gnu",
+        ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
+        ("x86_64", "windows") => "x86_64-pc-windows-msvc",
+        ("aarch64", "macos") => "aarch64-apple-darwin",
+        ("x86_64", "macos") => "x86_64-apple-darwin",
+        _ => "unknown-target",
+    }
+}
+
+/// One `cfg(…)` expression's truth over the host target facts: the grammar
+/// cargo's table keys spell (`all(…)`, `any(…)`, `not(…)`, a bare family
+/// name, a `key = "value"` pair).
+fn eval_cfg_expr(expr: &str) -> bool {
+    let expr = expr.trim();
+    if let Some(inner) = expr
+        .strip_prefix("all(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return inner.split(',').all(eval_cfg_expr);
+    }
+    if let Some(inner) = expr
+        .strip_prefix("any(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return inner.split(',').any(eval_cfg_expr);
+    }
+    if let Some(inner) = expr
+        .strip_prefix("not(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return !eval_cfg_expr(inner);
+    }
+    if expr == "any()" {
+        return false;
+    }
+    cfg_leaf(expr)
+}
+
+/// One bare cfg leaf: a family name (`unix`, `windows`) or a `key = "value"`
+/// pair over the target facts.
+fn cfg_leaf(expr: &str) -> bool {
+    let expr = expr.trim();
+    let Some((key, value)) = expr.split_once('=') else {
+        return match expr {
+            "unix" => std::env::consts::FAMILY == "unix",
+            "windows" => std::env::consts::OS == "windows",
+            // A bare identifier that is not a family (a feature-like cfg
+            // such as `crossbeam_loom`) is never true of the host target.
+            _ => false,
+        };
+    };
+    let key = key.trim();
+    let value = value.trim().trim_matches('"');
+    match key {
+        "target_os" => std::env::consts::OS == value,
+        "target_arch" => std::env::consts::ARCH == value,
+        "target_family" => {
+            value == std::env::consts::FAMILY
+                || (value == "windows" && std::env::consts::OS == "windows")
+        }
+        "target_env" => target_env() == value,
+        "target_vendor" => host_triple().split('-').nth(1) == Some(value),
+        "target_pointer_width" => match std::env::consts::ARCH {
+            "x86_64" | "aarch64" | "powerpc64" | "s390x" | "riscv64gc" | "loongarch64" => {
+                value == "64"
+            }
+            "x86" | "arm" | "riscv32" => value == "32",
+            _ => false,
+        },
+        // A `feature(…)`/`version(…)` predicate never gates a target table
+        // the driver folds; answering false keeps the closure honest.
+        _ => false,
+    }
+}
+
+/// The host's target env: the ABI suffix cargo bakes into the triple,
+/// derived from the shared-library suffix the process carries.
+fn target_env() -> &'static str {
+    match std::env::consts::DLL_SUFFIX {
+        ".dll" => "msvc",
+        _ => "gnu",
+    }
+}
+
 /// One dependency declaration a manifest makes, with the feature request it
 /// carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -381,6 +491,15 @@ pub struct DepSpec {
     pub path: Option<String>,
     /// Which section declared this dependency.
     pub kind: DepKind,
+    /// W49: the `[target."…"]` table's predicate the declaration sits under
+    /// (`cfg(unix)`, `cfg(windows)`, an explicit triple), when one does. The
+    /// parser records the raw key; the consumer evaluates it against the
+    /// host the build compiles for ([`cfg_matches`]) — cargo folds a
+    /// target-gated dependency into the closure only when the predicate
+    /// matches the target triple, and a gate the parser ignored silently
+    /// dropped the `--extern` the compile needed (`memmap2`'s `cfg(unix)`
+    /// `libc`).
+    pub cfg: Option<String>,
 }
 
 /// The parsed workspace manifest: one member's targets and feature requests,
@@ -405,6 +524,13 @@ pub struct Manifest {
     /// own dependency list, parsed into the [`FeatureDep`] shapes the
     /// resolver expands.
     pub feature_deps: BTreeMap<String, Vec<FeatureDep>>,
+    /// W49: the FILE fact the content-only parser cannot see, set by the
+    /// fs-aware layer (`with_discovered_bins`/`sync_implicit_lib`) when the
+    /// package owns no `src/lib.rs` — the parser's implicit default lib was
+    /// a phantom and the lock row's lib unit is skipped. A manifest the
+    /// fs-aware layer never touched (a content-only test fixture) keeps the
+    /// implicit lib the lock row names.
+    pub bin_only: bool,
 }
 
 /// One build unit: the `package × profile × target` triple with its folded
@@ -462,7 +588,12 @@ fn table_string(table: &toml::Table, field: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn parse_dependency_value(key: &str, value: &toml::Value, kind: DepKind) -> DepSpec {
+fn parse_dependency_value(
+    key: &str,
+    value: &toml::Value,
+    kind: DepKind,
+    cfg: Option<&str>,
+) -> DepSpec {
     let mut spec = DepSpec {
         name: key.to_string(),
         declared_name: key.to_string(),
@@ -472,6 +603,7 @@ fn parse_dependency_value(key: &str, value: &toml::Value, kind: DepKind) -> DepS
         optional: false,
         path: None,
         kind,
+        cfg: cfg.map(str::to_owned),
     };
     match value {
         toml::Value::String(request) => spec.version_request = Some(request.clone()),
@@ -658,7 +790,39 @@ impl Manifest {
         ] {
             if let Some(deps) = root.get(section).and_then(toml::Value::as_table) {
                 for (name, value) in deps {
-                    dependencies.push(parse_dependency_value(name, value, kind));
+                    dependencies.push(parse_dependency_value(name, value, kind, None));
+                }
+            }
+        }
+        // W49: the target-gated dependency tables. The parser records each
+        // declaration's `[target."…"]` predicate verbatim; the consumers
+        // evaluate it against the host the build compiles for
+        // ([`cfg_matches`]) — the edge gate, the resolver's request set, and
+        // the declared-path map all fold a target-gated dependency in only
+        // when its predicate matches, exactly as cargo does. Build
+        // dependencies are the named W44 boundary (the build-script
+        // machinery owns them) and stay unparsed here.
+        if let Some(targets) = root.get("target").and_then(toml::Value::as_table) {
+            for (predicate, subtable) in targets {
+                let Some(subtable) = subtable.as_table() else {
+                    return Err(Error::Ingest(format!(
+                        "manifest [package] {package}: [target.{predicate}] is not a table"
+                    )));
+                };
+                for (section, kind) in [
+                    ("dependencies", DepKind::Normal),
+                    ("dev-dependencies", DepKind::Dev),
+                ] {
+                    if let Some(deps) = subtable.get(section).and_then(toml::Value::as_table) {
+                        for (name, value) in deps {
+                            dependencies.push(parse_dependency_value(
+                                name,
+                                value,
+                                kind,
+                                Some(predicate),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -695,6 +859,7 @@ impl Manifest {
             dependencies,
             declared_features,
             feature_deps,
+                bin_only: false,
         })
     }
 }
@@ -886,6 +1051,11 @@ impl<'a> Workspace<'a> {
             feature_deps_of.insert(manifest.package.clone(), manifest.feature_deps.clone());
             let mut optional = BTreeSet::new();
             for dep in &manifest.dependencies {
+                if let Some(predicate) = &dep.cfg
+                    && !cfg_matches(predicate)
+                {
+                    continue;
+                }
                 let entry = requests.entry(dep.name.clone()).or_default();
                 entry.requested = true;
                 entry.default_on |= dep.default_features;
@@ -1244,7 +1414,6 @@ pub fn resolve_lock(lock: &Lockfile, dep: &LockDependency) -> Result<usize, Erro
 /// the lockfile — an unresolved name is an error, never a guessed node.
 /// W40: the features come from the resolver's fixpoint, and a target whose
 /// `required-features` the resolved set does not enable is not a unit
-/// (cargo skips the target, it never errors).
 fn build_units(
     lock: &Lockfile,
     manifests: &[Manifest],
@@ -1253,6 +1422,19 @@ fn build_units(
 ) -> Result<Vec<Unit>, Error> {
     let mut units: Vec<Unit> = Vec::new();
     for package in &lock.packages {
+        // W49: a package whose carried manifest declares no lib target is a
+        // bin-only package (the root `package` beside a `[workspace]` table,
+        // ripgrep's `rg` shape) — the lock row's default lib unit would
+        // compile a `src/lib.rs` the package does not own. The manifest's
+        // targets are the truth; a package the closure carries no manifest
+        // of (the registry's best-effort join) keeps the default.
+        if workspace
+            .manifest_of
+            .get(package.name.as_str())
+            .is_some_and(|manifest| manifest.bin_only)
+        {
+            continue;
+        }
         let features = resolved
             .enabled
             .get(&package.name)
@@ -1298,6 +1480,14 @@ fn build_units(
             .is_some_and(|source| source.starts_with("registry"));
         for dep in &manifest.dependencies {
             if dep.kind == DepKind::Dev && !member {
+                continue;
+            }
+            // W49: a target-gated declaration the host triple does not
+            // match is out of this closure — the lock carries every
+            // platform's rows, cargo validates only the target's.
+            if let Some(predicate) = &dep.cfg
+                && !cfg_matches(predicate)
+            {
                 continue;
             }
             // An optional dependency the lock never resolved is cargo's own
@@ -1370,6 +1560,15 @@ fn gate_names_of<'m>(
             let mut normal = Vec::new();
             let mut dev = Vec::new();
             for dep in &manifest.dependencies {
+                // W49: a target-gated declaration gates the edge only when
+                // its predicate matches the host triple (memmap2's
+                // `cfg(unix)` `libc` rides; its `cfg(windows)` twin does
+                // not).
+                if let Some(predicate) = &dep.cfg
+                    && !cfg_matches(predicate)
+                {
+                    continue;
+                }
                 if dep.kind == DepKind::Dev {
                     if member {
                         dev.push(dep.name.as_str());
