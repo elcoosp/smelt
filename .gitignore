@@ -19,3 +19,7 @@ core
 # The gate0 evidence logs (the margin campaign + the full-run gate record) —
 # delivered in the zip beside the perf/ artifacts.
 /gate0-logs
+
+# The gate48 evidence logs (the sse re-green + this session's full-run gate
+# record) — delivered in the zip beside the perf/ artifacts.
+/gate48-logs
