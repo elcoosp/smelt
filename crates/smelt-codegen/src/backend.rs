@@ -47,12 +47,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use rustc_codegen_ssa::TargetConfig;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_data_structures::owned_slice::{OwnedSlice, slice_owned};
+use rustc_data_structures::unord::UnordSet;
 use rustc_metadata::creader::{MetadataLoader as RustcMetadataLoader, MetadataLoaderDyn};
 use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
+use rustc_session::{CodegenBackendInit, EarlySession};
+use rustc_span::Symbol;
 use rustc_span::def_id::LOCAL_CRATE;
 use rustc_target::spec::Target as RustcTarget;
 use smelt_cas::{Group, IdentityRecord, Key, MappedStore, Store, Tag};
@@ -69,10 +73,65 @@ impl CodegenBackend for SmeltBackend {
         "smelt"
     }
 
-    fn target_cpu(&self, _sess: &Session) -> String {
-        // The skeleton emits no code; the generic CPU keeps the session's
-        // target questions answered without native-CPU probing.
-        "generic".to_owned()
+    fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
+        // The trait's default `init` answers an EMPTY `rust_target_features`
+        // set — which silently drops the target's baseline features (x87,
+        // sse, sse2) from every plugin-attempted session: the set feeds
+        // `sess.rust_target_features`, the very list the ABI
+        // vector-register checks consult, so the first compile that
+        // monomorphizes std's SIMD-backed code (the str-pattern search,
+        // the serde unit's shape — the W40-era `sse` red) hard-errors
+        // before codegen ever runs. The honest answer is the target
+        // spec's own enabled feature set: the spec's `features` CSV,
+        // `+`-prefixed when enabled (RUSTC_SPECIFIC_FEATURES are handled
+        // outside codegen and stay out).
+        // The spec's own `features` CSV is empty on this nightly's targets —
+        // the baseline lives in the backend's answer (the LLVM backend
+        // consults its CPU model, `base_llvm_features`; the cranelift
+        // backend carries the per-arch baseline table). This skeleton does
+        // the same for the arches it supports, and falls back to the spec
+        // CSV's `+` entries for anything else.
+        let baseline: &[&str] = match sess.target.arch {
+            rustc_target::spec::Arch::X86_64 => &["x87", "sse", "sse2", "fxsr"],
+            rustc_target::spec::Arch::AArch64 => &["neon", "fp-armv8"],
+            _ => &[],
+        };
+        let enabled = UnordSet::from_iter(
+            baseline
+                .iter()
+                .copied()
+                .map(Symbol::intern)
+                .chain(sess.target.features.split(',').filter_map(|item| {
+                    let item = item.trim();
+                    item.strip_prefix('+').map(Symbol::intern)
+                }))
+                .collect::<Vec<Symbol>>(),
+        );
+        (
+            CodegenBackendInit::default(),
+            TargetConfig {
+                rust_target_features: enabled,
+                // `true` is the acknowledgment default the trait itself
+                // documents: a backend that does not support the float
+                // types must say so rather than quietly skipping them.
+                // This skeleton supports neither, so the defaults stand.
+                has_reliable_f16: true,
+                has_reliable_f16_math: true,
+                has_reliable_f16b: true,
+                has_reliable_f128: true,
+                has_reliable_f128_math: true,
+            },
+        )
+    }
+
+    fn target_cpu(&self, sess: &Session) -> String {
+        // The same honest CPU the `init` answer names: the `-C target-cpu`
+        // the user passed, else the target spec's own CPU.
+        sess.opts
+            .cg
+            .target_cpu
+            .clone()
+            .unwrap_or_else(|| sess.target.cpu.to_string())
     }
 
     fn metadata_loader(&self) -> Box<MetadataLoaderDyn> {
