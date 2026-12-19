@@ -291,3 +291,69 @@ fn the_inv01_unjoined_out_dir_is_detected() {
         "the reader key folds the OUT_DIR digest in"
     );
 }
+
+/// The compile-time package facts a build script's COMPILE reads: cargo
+/// sets `CARGO_PKG_NAME` for the script's own rustc invocation, and a
+/// script that reads it at compile time (`env!`) embeds the package name
+/// into the host binary. The compile job's env must carry the fact, never
+/// inherit the driver process's — the W50 corpus runs surfaced the gap
+/// two ways at once: the real `smelt build` CLI runs with no
+/// `CARGO_PKG_NAME` at all (the script's `env!` fails the compile), and a
+/// `cargo run` probe runs with the WRONG one (the driver crate's name
+/// embeds instead of the script's package). The fixture pins the honest
+/// value through the script's own output: the script emits
+/// `cargo:rustc-env` carrying its compile-time package name, the reader
+/// lib reads it back, and a const assert fails the reader's compile with
+/// any other value — the compile-or-fail proof at the real seam.
+const FACTS_SCRIPT: &str = "\
+fn main() {\n\
+    println!(\"cargo:rustc-env=SMELT_SCRIPT_PKG={}\", env!(\"CARGO_PKG_NAME\"));\n\
+    println!(\"cargo:rerun-if-changed=input.txt\");\n\
+}\n\
+";
+
+const FACTS_READER_LIB: &str = "\
+pub const SCRIPT_PKG: &str = env!(\"SMELT_SCRIPT_PKG\");\n\
+const _: () = assert!(SCRIPT_PKG.as_bytes()[0] == b'g', \"the script compiled under the wrong package name\");\n\
+";
+
+/// Write the package-facts fixture: the same `genreader` shape with a
+/// script whose compile reads `CARGO_PKG_NAME` and a reader whose compile
+/// asserts the value it propagated.
+fn write_facts_fixture(dir: &Path) {
+    fs::write(dir.join("Cargo.toml"), ROOT_MANIFEST).unwrap();
+    let pkg = dir.join("genreader");
+    fs::create_dir_all(pkg.join("src")).unwrap();
+    fs::write(pkg.join("Cargo.toml"), READER_MANIFEST).unwrap();
+    fs::write(pkg.join("build.rs"), FACTS_SCRIPT).unwrap();
+    fs::write(pkg.join("src/lib.rs"), FACTS_READER_LIB).unwrap();
+    fs::write(pkg.join("input.txt"), "hello\n").unwrap();
+    let resolved = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(dir)
+        .status()
+        .expect("cargo resolves the fixture lockfile");
+    assert!(resolved.success(), "the fixture lockfile resolves offline");
+}
+
+#[test]
+fn the_script_compile_job_carries_the_package_fact_not_the_driver_env() {
+    let dir = scratch("facts");
+    write_facts_fixture(&dir);
+
+    let report = run_build(&request(&dir))
+        .expect("the build succeeds: the script compiled under its own package name");
+    let script = only_script(&report);
+    assert!(script.ran, "the first build spawns the script");
+    let reader = report
+        .units
+        .iter()
+        .find(|unit| unit.name == "genreader")
+        .expect("the reader lib is scheduled");
+    assert!(
+        reader.rebuilt,
+        "the reader compiles with the propagated fact"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
