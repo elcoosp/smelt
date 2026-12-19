@@ -1362,7 +1362,16 @@ fn compile_script(
         sources: plan.sources.clone(),
         outputs: vec![host_bin.to_path_buf()],
         plugin: None,
-        env: BTreeMap::new(),
+        // The compile-time package fact cargo sets for the script's own
+        // rustc invocation: a `build.rs` reading `env!("CARGO_PKG_NAME")`
+        // embeds ITS package's name, not whatever the driver process's env
+        // happens to carry (a `cargo run` probe carries the driver crate's
+        // name; the bare `smelt build` CLI carries none and the `env!`
+        // fails the compile outright). The spawn whitelist (§3.2) serves
+        // the same fact at script RUN time; the compile job serves it at
+        // COMPILE time, so the host binary is keyed by the package's own
+        // facts (content, not the driver's environment).
+        env: BTreeMap::from([("CARGO_PKG_NAME".to_owned(), plan.package.clone())]),
         incremental: true,
     };
     pool.send(0, &job)?;
