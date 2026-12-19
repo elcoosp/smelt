@@ -878,12 +878,8 @@ impl BuildSession {
             .copied()
             .filter(|index| fixture.graph.units()[*index].kind == TargetKind::Lib)
             .collect();
-        let build_script_plans = build_script::discover(
-            &root,
-            fixture.graph.units(),
-            &lib_slice,
-            &mut *arena,
-        )?;
+        let build_script_plans =
+            build_script::discover(&root, fixture.graph.units(), &lib_slice, &mut *arena)?;
         // §3.1 W34/W42: graph ingestion recognizes every `[lib]
         // proc-macro = true` crate the closure carries (checkout-local or
         // registry-sourced) and the proc-macro packages leave the compiled
@@ -2791,12 +2787,14 @@ fn sync_implicit_lib(manifest: &mut Manifest, package_dir: &Path) {
 /// own) never matches the phantom shape and is cargo's own error.
 fn remove_phantom_lib(manifest: &mut Manifest) {
     let phantom = |spec: &smelt_cas::TargetSpec| {
-        spec.kind == TargetKind::Lib
-            && spec.name == manifest.package
-            && spec.path.is_none()
+        spec.kind == TargetKind::Lib && spec.name == manifest.package && spec.path.is_none()
     };
     manifest.targets.retain(|spec| !phantom(spec));
-    if !manifest.targets.iter().any(|spec| spec.kind == TargetKind::Lib) {
+    if !manifest
+        .targets
+        .iter()
+        .any(|spec| spec.kind == TargetKind::Lib)
+    {
         // No lib target remains: the lock row's default lib unit must skip
         // this package (the bins ride discovery, which runs after this
         // rewrite — bin_only gates the default row, not the targets).

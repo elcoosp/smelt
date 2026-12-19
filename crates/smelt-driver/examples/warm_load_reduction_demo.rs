@@ -144,10 +144,16 @@ fn edit_anchor(dir: &Path) {
 }
 
 fn request(root: &Path, plugin: &Path) -> BuildRequest {
+    // `cargo run --example` does not set `CARGO_BIN_EXE_` (only test
+    // targets get it), so the run falls back to the workspace target dir —
+    // the `build_script_demo`/`covered_unit_artifact_demo` convention.
+    let driver = std::env::var("CARGO_BIN_EXE_smelt-driver")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| target_dir().join("smelt-driver"));
     BuildRequest {
         root: root.to_path_buf(),
         workers: 2,
-        driver: Some(PathBuf::from(env!("CARGO_BIN_EXE_smelt-driver"))),
+        driver: Some(driver),
         plugin: Some(plugin.to_path_buf()),
         flags: covered_flags(),
         profile: smelt_cas::Profile::Dev,
@@ -239,10 +245,14 @@ fn main() {
          store-read walk): {phase3}"
     );
 
-    // Phase 4: the planted control — the store deleted, the retention
-    // structurally cannot engage, the next cycle re-derives everything.
-    let plugin_store = smelt_driver::incremental_root(&dir).join("plugin");
-    fs::remove_dir_all(&plugin_store).expect("the plugin store deletes");
+    // Phase 4: the planted control — the EVIDENCE store deleted, the
+    // retention structurally cannot engage, the next cycle re-derives
+    // everything. The store is the plugin's `SMELT_FALLBACKS` evidence
+    // store beside the arena (`pool.rs::fallbacks_path`,
+    // `handle::prior_ingot_store` reads it per derivation), not the
+    // driver's incremental directory.
+    let evidence_store = dir.join("target/smelt/fallbacks.cas");
+    fs::remove_file(&evidence_store).expect("the evidence store deletes");
     edit_anchor(&dir);
     let lost = session.build(&req).expect("the lost cycle");
     let lost_derived = row_us(&lost, "evidence_derived");

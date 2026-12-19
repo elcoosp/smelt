@@ -84,7 +84,11 @@ fn append_line(line: &str) -> bool {
         return false;
     };
     use std::io::Write;
-    let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(&path) else {
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&path)
+    else {
         return false;
     };
     file.write_all(line.as_bytes()).is_ok() && file.write_all(b"\n").is_ok()
@@ -117,9 +121,8 @@ fn stamped_session_start_us() -> Option<u64> {
 /// `compiler_entrypoint` loads the backend.
 pub fn session_start() {
     let now_unix = unix_micros();
-    let path = clock_path().unwrap_or_else(|| {
-        std::env::temp_dir().join("smelt-session-clock-unknown.clock")
-    });
+    let path = clock_path()
+        .unwrap_or_else(|| std::env::temp_dir().join("smelt-session-clock-unknown.clock"));
     // A fresh session starts a fresh file: truncate, then the header
     // block (the format line + the session-start stamp). A failed write
     // degrades to the process-static fallback; the rows still drain.
@@ -273,10 +276,7 @@ mod tests {
         // The order is the recorded order: the duration row first, the
         // session-start row second, the count last.
         let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["a_duration", "fe_attempt", "evidence_retained"]
-        );
+        assert_eq!(names, vec!["a_duration", "fe_attempt", "evidence_retained"]);
         // The drain removed the file: a second session starts clean.
         assert!(!path.exists(), "the drain removes the clock file");
         session_start();

@@ -859,7 +859,7 @@ impl Manifest {
             dependencies,
             declared_features,
             feature_deps,
-                bin_only: false,
+            bin_only: false,
         })
     }
 }
