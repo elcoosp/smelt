@@ -23,7 +23,10 @@ for f in ship.toml .github/pr-body.md W50-FINAL-STATE.md \
     crates/smelt-driver/tests/m9_relative_root_spawn.rs \
     crates/smelt-driver/tests/m9_warm_load_reduction.rs \
     crates/smelt-driver/tests/m9_warm_load_diagnosis.rs \
-    crates/smelt-driver/examples/warm_load_reduction_demo.rs; do
+    crates/smelt-driver/examples/warm_load_reduction_demo.rs \
+    crates/smelt/tests/m9_checkout_macro_deps.rs \
+    crates/smelt-driver/benches/checkout_macro_deps.rs \
+    crates/smelt-driver/examples/checkout_macro_deps_demo.rs; do
     [ -f "$f" ] && echo "$f" >> "$LIST"
 done
 # The gate evidence logs + the scripts (untracked by design, delivered in
