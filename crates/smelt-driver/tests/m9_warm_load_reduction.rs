@@ -85,7 +85,7 @@ fn covered_flags() -> Vec<String> {
 }
 
 /// How many leaf bodies `liba` carries: the detector's measured joint
-/// optimum (`m9_fe_red_green_reuse` — LEAF_BODIES=6144), so the reduction
+/// optimum (`m9_fe_red_green_reuse` — `LEAF_BODIES=6144`), so the reduction
 /// reads at the scale the W50 diagnosis measured (the dominant
 /// O(all-bodies) term is the backend's evidence re-derivation, ~54
 /// µs/body-class: every warm cycle re-lowered and re-emitted EVERY body
