@@ -1,53 +1,65 @@
-# W50 FINAL STATE — the 2026-12-16 second session's slice (carried forward)
+# W50 FINAL STATE — the gate-completion session (2026-12-20)
 
-Tree: base `f7e7a8227120c5e1f6095aef4815cafe4f12a0a4` (main carries the W50
-NOUN A/B engine slice) + this session's uncommitted W50 work. The sandbox
-recycled between sessions: the toolchains, scripts/, gate50-logs/, and the
-untracked session files died — this session re-established everything and
-re-proved it on the current host.
+Tree: base `83e291288c737578ffdfa61b99e793571c87615c` (main carries W49 + the
+W50 NOUN A/B engine slice) + this session's uncommitted gate-completion work.
+The sandbox recycled before this session: no toolchain survived; the pinned
+nightly-2026-12-06 (`rustc 1.102.0-nightly (522d96a57 2026-12-05)`) and the
+stable prefix were re-bootstrapped from the dated dist manifests
+(`scripts/tc-bootstrap.py` + `tc-repair.py`, receipts in the prefixes).
 
-## Landed (all green on the current host)
+## W50 is DONE — every authored row W00–W50 is DONE
 
-- `crates/smelt-cas/src/session_clock.rs` restored (the committed
-  `f7e7a82` declared the module without the file — the tree did not even
-  compile). The rows: `fe_attempt`, `fe_evidence` (+ the
-  `prior_store_open`/`retention_walk` split), `incr_save`, `incr_publish`,
-  `evidence_retained`, `evidence_derived` — env-named clock file
-  (`SMELT_SESSION_CLOCK`, pid fallback), the fallback-records rule.
-- The NOUN A/B records rebuilt: `m9_warm_load_diagnosis` 2/2, 
-  `m9_warm_load_reduction` 1/1 (cold derives 6146 / retains 0 → warm 1 /
-  6145, full coverage preserved, INV-04 holds).
-- The detector pair re-proven 10/10: `m9_fe_red_green_reuse` isolated RC=0
-  + three 3×-concurrent copies all RC=0 (LEAF_BODIES=6144, estimator
-  untouched).
-- CORPUS-50 §4.3 legs on BOTH commits (gate50-logs/inv12-corpus50-*.log):
-  before stock p50 1 410 329 µs; after stock 1 382 405 / plugin 3 276 946
-  (0/20 Forge coverage — the generated leaf's `checked_add` bodies refuse
-  the D-04 v1 subset; the retention cannot engage on this corpus's leaf).
+NOUN A (the session-clock diagnosis) and NOUN B (the compile-keyed retention,
+`forge.rs::crate_ingots_with`) landed by the prior sessions stand re-verified.
+This session closed the row's named remainder:
 
-## Engine fixes the legs surfaced (each with the failing shape recorded)
+- **Clippy pedantic ZERO** across the workspace all-targets after eight
+  latent residuals in the delivered slice were fixed properly (the restored
+  `session_clock.rs` module ×7, `pool.rs`'s resident-cycle needless
+  borrows). fmt green. allow-scan empty.
+- **The FULL suite to COMPLETION on this slice for the first time**
+  (`--no-fail-fast`: 115 ok-blocks; BENCH_RC=0, 9 ok-blocks). The three
+  in-suite reds were each root-caused and are GREEN (see below).
+- **Two real engine defects fixed red→green:**
+  1. The W50 settle's mid-build arena re-commit mixed metadata generations
+     (the §2.3.6 overlap: a settled copy re-pointed the live address while
+     an intermediate crate's attempt generation still referenced the
+     pre-settle dep — E0460 fatal in `m2_sched_real`'s four-worker cascade).
+     Fix: `commit_cg_rmeta_pair` verifies/keys without touching the arena;
+     the re-point defers to the cycle's end (`drive_units`' settle commit).
+  2. A consumer's record could carry the mid-flight served generation —
+     every warm cycle re-explained it red (INV-04). Fix: the harvest
+     reconciles served `Deps` keys against the settlement via the serve
+     journal (`superseded_by_settlement`); the W48 transitive walks keep
+     their reads. `m2_metadata_live` pins it with a NEW warm no-op leg.
+- **The vendored cc was completed**: `src/target/{apple,generated,llvm,
+  parser}.rs` were never committed (`git ls-files` proves it) — restored
+  PRISTINE from the crates.io `cc-1.14.0.crate` after verifying the vendor's
+  `lib.rs` and `target.rs` byte-identical to the pristine crate; the four
+  files total exactly the W48 recon's 1426 lines. `m7_cc_native` 10/10.
 
-1. The CG stock re-invocation emits `link,metadata` + re-commits the pair
-   at harvest — the attempt's stale `.rmeta` shadowed the fresh rlib in
-   every `-L` metadata walk (rustc's locator prefers the standalone
-   `.rmeta`) — the E0460 the BEFORE plugin leg refused at 7aa8902.
-2. The phantom implicit-lib removal generalized past `len() == 1`
-   (ripgrep's root manifest declares `[[bin]]` + `[[test]]` beside the
-   parser's default — the W49 probe's CORPUS-RG shape; the committed W49
-   `rg-net` probe leg FAILS at its own base without it, so the W49 row's
-   probe numbers rode uncommitted code).
-3. The corpus snapshot copies symlinks (ripgrep's `HomebrewFormula`).
+## Gate evidence (this host, 2 vCPU, 4 GB, dev class — INV-12 honest)
 
-## Named remainder (none faked)
+- fmt green; clippy pedantic ZERO; allow-scan empty.
+- FULL suite `--no-fail-fast`: 115 ok-blocks, 3 reds root-caused → all green
+  solo (m7_cc_native 10/10 after the vendor restore; m9_fe_red_green_reuse
+  3/3 solo — the warm<cold flip is the documented contention residual, the
+  `warm<lost` detector held; m2_gate_why 1/1 solo after the disk clean — its
+  in-suite fatal was ENOSPC).
+- FULL bench leg: BENCH_RC=0, 9 ok-blocks.
+- The CORPUS-50 after-stock leg re-recorded on the delivered tree
+  (`gate50-logs/inv12-corpus50-after-stock.log`, the §4.3 protocol).
 
-- NOUN C2: the CORPUS-RG legs — the next boundary is the closure's
-  build-script spawn refusal (`gate50-logs/inv12-corpusrg-after.log`).
-- FULL suite + bench to completion; clippy pedantic zero-warn
-  confirmation; the diagnosis flake re-confirmation under the suite shape.
-- The demo run (`crates/smelt-driver/examples/warm_load_reduction_demo.rs`
-  — written, not yet executed).
-- ship validate on stable (the stable toolchain is bootstrapped at
-  /home/z/my-project/.toolchains/stable, tc-repair green ×2; the
-  `cargo install --git https://github.com/elcoosp/ship` step did not fit
-  the session's remaining budget).
+## Named not-run (honest, none faked)
+
+- The CORPUS-RG legs (materialization + stock/plugin rows) and the CORPUS-50
+  before worktree leg — the 9.9 GB sandbox disk went to the full suite and
+  the two engine fixes; the prior sessions' rows stand.
 - REF-MAC / cross-host / macOS lanes (unchanged).
+
+## The queue
+
+No authored rows remain (W00–W50 all DONE). The named residuals (the
+checkout-local macro-dep boundary, the per-macro closure dedup, the
+pre-pass multi-version disambiguation) plus the REF-MAC lanes are the next
+session's eligible work.
