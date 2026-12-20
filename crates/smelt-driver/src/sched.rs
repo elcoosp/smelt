@@ -745,22 +745,34 @@ pub(crate) fn drive_two_phase(
             )
         })
         .collect();
-    // The W50 settle's arena re-commit, deferred to the cycle's end:
-    // mid-build the §2.3.6 overlap serves consumers from the FE attempt's
-    // generation through the live metadata address, and a settled copy
-    // written mid-build would mix generations across the metadata chain
-    // (the E0460 the four-worker cascade fixture surfaces: a consumer's
-    // attempt reading a settled dep beside an intermediate crate's
-    // attempt generation). After the last session closed the settled pair
-    // is the only view left — the addresses re-point at it, the W08
-    // post-build contract holds (the arena carries the committed pair),
-    // and the next cycle's serves read the settled generation.
+    commit_settled_pairs(arena, &slice)?;
+    let unit_records: Vec<UnitRecord> = slice
+        .iter()
+        .map(|unit| unit.record.clone().expect("every unit resolved"))
+        .collect();
+    Ok(BuildAnswer {
+        outcomes,
+        unit_records,
+        trace: state.trace,
+        worker_timings: std::mem::take(&mut state.worker_timings),
+        already_built: !pass.prior_by_unit.is_empty() && !state.dispatched_any,
+    })
+}
+
+/// The W50 settle's arena re-commit, deferred to the cycle's end:
+/// mid-build the §2.3.6 overlap serves consumers from the FE attempt's
+/// generation through the live metadata address, and a settled copy
+/// written mid-build would mix generations across the metadata chain
+/// (the E0460 the four-worker cascade fixture surfaces: a consumer's
+/// attempt reading a settled dep beside an intermediate crate's
+/// attempt generation). After the last session closed the settled pair
+/// is the only view left — the addresses re-point at it, the W08
+/// post-build contract holds (the arena carries the committed pair),
+/// and the next cycle's serves read the settled generation.
+fn commit_settled_pairs(arena: &mut MappedStore, slice: &[SliceUnit]) -> Result<(), DriverError> {
     let mut settled = 0usize;
-    for unit in slice.iter() {
-        let rebuilt = unit
-            .outcome
-            .as_ref()
-            .is_some_and(|outcome| outcome.rebuilt);
+    for unit in slice {
+        let rebuilt = unit.outcome.as_ref().is_some_and(|outcome| outcome.rebuilt);
         if !rebuilt {
             continue;
         }
@@ -791,17 +803,7 @@ pub(crate) fn drive_two_phase(
     if settled > 0 {
         arena.commit().map_err(DriverError::from)?;
     }
-    let unit_records: Vec<UnitRecord> = slice
-        .iter()
-        .map(|unit| unit.record.clone().expect("every unit resolved"))
-        .collect();
-    Ok(BuildAnswer {
-        outcomes,
-        unit_records,
-        trace: state.trace,
-        worker_timings: std::mem::take(&mut state.worker_timings),
-        already_built: !pass.prior_by_unit.is_empty() && !state.dispatched_any,
-    })
+    Ok(())
 }
 
 /// Harvest delivered outcomes (the bounded wait keeps the mid-flight
@@ -2558,9 +2560,11 @@ fn finish_fe_ok(
             harvest.arena,
             slice,
             position,
-            &report.reads,
-            &report.outputs,
-            &state.base,
+            &HarvestInputs {
+                reads: &report.reads,
+                outputs: &report.outputs,
+                base: &state.base,
+            },
         )?;
         let now_us = u64::try_from(state.base.elapsed().as_micros()).unwrap_or(u64::MAX);
         let unit = &mut slice[position];
@@ -2614,9 +2618,11 @@ fn finish_fe_ok(
         harvest.arena,
         slice,
         position,
-        &report.reads,
-        &report.outputs,
-        &state.base,
+        &HarvestInputs {
+            reads: &report.reads,
+            outputs: &report.outputs,
+            base: &state.base,
+        },
     )?;
     let now_us = u64::try_from(state.base.elapsed().as_micros()).unwrap_or(u64::MAX);
     let unit = &mut slice[position];
@@ -2753,9 +2759,11 @@ fn process_outcome(
                 arena,
                 slice,
                 position,
-                &report.reads,
-                &report.outputs,
-                &state.base,
+                &HarvestInputs {
+                    reads: &report.reads,
+                    outputs: &report.outputs,
+                    base: &state.base,
+                },
             )?;
             let unit = &mut slice[position];
             unit.record = Some(record);
@@ -2795,10 +2803,7 @@ fn process_outcome(
 /// settled dep beside an intermediate crate's attempt generation fails
 /// E0460). The settled pair re-points the addresses at the cycle's end —
 /// `BuildSession::build`'s settle commit, after the last session closed.
-fn commit_cg_rmeta_pair(
-    pass: &BuildPass<'_>,
-    unit: &mut SliceUnit,
-) -> Result<(), DriverError> {
+fn commit_cg_rmeta_pair(pass: &BuildPass<'_>, unit: &mut SliceUnit) -> Result<(), DriverError> {
     if unit.kind == TargetKind::Bin {
         return Ok(());
     }
@@ -2919,15 +2924,23 @@ fn superseded_by_settlement(
     false
 }
 
+/// The outcome-report inputs a CG harvest folds: the serve journal's
+/// reads, the worker's reported outputs, and the cycle's base instant —
+/// one struct so the harvest's signature stays under its argument
+/// budget (the pedantic gate).
+struct HarvestInputs<'a> {
+    reads: &'a ReadList,
+    outputs: &'a [PathBuf],
+    base: &'a Instant,
+}
+
 fn harvest_unit(
     pass: &BuildPass<'_>,
     records: &mut FileStore,
     arena: &MappedStore,
     slice: &mut [SliceUnit],
     position: usize,
-    served_reads: &ReadList,
-    outputs: &[PathBuf],
-    base: &Instant,
+    inputs: &HarvestInputs<'_>,
 ) -> Result<(UnitOutcome, UnitRecord, Key), DriverError> {
     // W37: a bin's record keeps the executable alone — it has no committed
     // `.rmeta` pair (the unit never ran an FE; nothing gates on a bin's
@@ -2947,7 +2960,8 @@ fn harvest_unit(
             )
         }
     };
-    let output_path = outputs
+    let output_path = inputs
+        .outputs
         .iter()
         .find(|path| path.as_path() == artifact_path.as_path())
         .cloned()
@@ -2978,25 +2992,22 @@ fn harvest_unit(
     // metadata walks) keep their reads.
     for group in Group::ALL {
         if group != Group::Deps {
-            current.push_all(group, served_reads.group(group));
+            current.push_all(group, inputs.reads.group(group));
         }
     }
-    for key in served_reads.group(Group::Deps) {
+    for key in inputs.reads.group(Group::Deps) {
         if current.group(Group::Deps).contains(key) {
             current.push(Group::Deps, *key);
             continue;
         }
-        let superseded = FileStore::open(pass.evidence_path)
-            .ok()
-            .map(|evidence| {
-                superseded_by_settlement(pass, arena, slice, position, key, &evidence)
-            })
-            .unwrap_or(false);
+        let superseded = FileStore::open(pass.evidence_path).is_ok_and(|evidence| {
+            superseded_by_settlement(pass, arena, slice, position, key, &evidence)
+        });
         if !superseded {
             current.push(Group::Deps, *key);
         }
     }
-    let now_us = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let now_us = u64::try_from(inputs.base.elapsed().as_micros()).unwrap_or(u64::MAX);
     let unit = &mut slice[position];
     if let Some(run) = &mut unit.cg_run {
         run.commit_us = now_us;
