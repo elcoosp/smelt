@@ -35,3 +35,8 @@ core
 # The gate evidence logs (the M1/M2 closure-residual gate record) —
 # delivered in the zip beside the perf/ artifacts.
 /gate-m12-logs
+
+# The gate evidence logs (the fresh-host gates re-proof + the first
+# CORPUS-300 leg's record) — delivered in the zip beside the perf/
+# artifacts.
+/gate300-logs
