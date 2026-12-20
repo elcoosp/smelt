@@ -177,9 +177,12 @@ pub struct ProcMacroPlan {
     /// W47: the macro crate's own registry dependency closure, resolved
     /// recursively through the W36/W44 pinned-cache resolution (the lock's
     /// rows against the local cache), topo-ordered (a dep's own deps before
-    /// it). Empty for a zero-dependency macro (the W42 shape) and for a
-    /// checkout-local macro (the named residual: member rlibs do not exist
-    /// at pre-pass time).
+    /// it). Empty for a zero-dependency macro (the W42 shape). A
+    /// checkout-local macro resolves its own closure too (the named
+    /// residual, closed for registry-sourced deps): the W40-resolved unit
+    /// edges name the members; a workspace-sourced dep refuses honestly
+    /// (the member is a scheduled-slice unit whose rlib does not exist at
+    /// pre-pass time).
     pub deps: Vec<MacroDepPlan>,
 }
 
@@ -675,11 +678,13 @@ pub(crate) fn discover(
                 })
                 .map(|candidate| candidate.features.clone())
                 .unwrap_or_default();
-            // The named residual: a checkout-local macro's own dependencies are
-            // the scheduled slice's units — their rlibs do not exist at
-            // pre-pass time, so the closure stays empty and a macro that links
-            // one fails loudly (the detector's shape), never a guessed binding.
+            // The named residual, closed for registry-sourced deps: the
+            // checkout-local macro's own dependency closure resolves through
+            // the same W47 machinery the registry macro half rides (see
+            // [`checkout_local_deps`]). A workspace-sourced dep refuses
+            // honestly — never a guessed binding.
             let version = unit.version.clone();
+            let deps = checkout_local_deps(root, unit, lock, graph_units, arena)?;
             plans.insert(
                 (unit.package.clone(), version.clone()),
                 ProcMacroPlan {
@@ -693,7 +698,7 @@ pub(crate) fn discover(
                     crate_name: unit.name.replace('-', "_"),
                     tree,
                     features,
-                    deps: Vec::new(),
+                    deps,
                 },
             );
             continue;
@@ -931,6 +936,55 @@ fn registry_plan(
         features,
         deps,
     }))
+}
+
+/// Resolve the checkout-local macro's own dependency closure (the named
+/// residual, closed for registry-sourced deps): the W40-resolved unit edges
+/// name the members, each member resolves through the W36/W44 pinned-cache
+/// resolution ([`DepClosure`] — the lock's exact row, never a neighbor
+/// guess), and the closure compiles post-order in the pre-pass (its rlibs
+/// join the macro job's `--extern` + `-L`). A workspace-sourced dep refuses
+/// honestly: the member rides the scheduled slice and its rlib does not
+/// exist at pre-pass time — never a guessed binding.
+///
+/// # Errors
+///
+/// Returns [`DriverError::Ingest`] when a member the checkout itself
+/// carries (the workspace-sourced shape) refuses, and propagates the
+/// closure's resolution refusals.
+fn checkout_local_deps(
+    root: &Path,
+    unit: &smelt_cas::Unit,
+    lock: &smelt_cas::Lockfile,
+    graph_units: &[smelt_cas::Unit],
+    arena: &mut MappedStore,
+) -> Result<Vec<MacroDepPlan>, DriverError> {
+    let mut closure = DepClosure {
+        lock,
+        graph_units,
+        arena,
+        plans: BTreeMap::new(),
+        visiting: BTreeSet::new(),
+        order: Vec::new(),
+    };
+    for &dep_index in &unit.deps {
+        let dep_unit = &graph_units[dep_index];
+        if root.join(&dep_unit.package).join("Cargo.toml").is_file() {
+            return Err(DriverError::Ingest(format!(
+                "the checkout-local proc-macro {} {} declares the workspace-sourced \
+                 dependency {} {} — the member rides the scheduled slice and its \
+                 rlib does not exist at pre-pass time, so the pre-pass refuses \
+                 rather than compile the macro dep-less (the named boundary)",
+                unit.package, unit.version, dep_unit.package, dep_unit.version
+            )));
+        }
+        closure.resolve(&dep_unit.package, &dep_unit.version)?;
+    }
+    Ok(closure
+        .order
+        .iter()
+        .map(|key| closure.plans.remove(key).expect("the plan resolved"))
+        .collect())
 }
 
 /// W47: the recursive resolver for a proc-macro crate's own registry
