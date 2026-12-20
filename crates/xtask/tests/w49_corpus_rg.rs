@@ -33,8 +33,6 @@ extern crate rustc_span;
 extern crate rustc_target;
 
 use std::fs;
-use std::path::{Path, PathBuf};
-
 use xtask::corpus::{RECEIPT_NAME, RG_PIN};
 
 /// The §4.3 launch corpus's upstream, spelled by the plan: ripgrep at the
@@ -42,6 +40,9 @@ use xtask::corpus::{RECEIPT_NAME, RG_PIN};
 #[cfg(feature = "rg-net")]
 mod net {
     use super::*;
+    // The net legs walk the materialized tree; the offline legs never
+    // touch a path, so the import rides the feature-gated module.
+    use std::path::{Path, PathBuf};
 
     /// The shared materialization: the first leg that needs it runs the
     /// real `xtask corpus rg` edge; the rest reuse the receipt-carrying

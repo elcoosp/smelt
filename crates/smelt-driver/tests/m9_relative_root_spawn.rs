@@ -124,7 +124,9 @@ fn the_relative_root_build_script_spawns() {
     ));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).expect("the base dir creates");
-    let root = write_fixture(&base);
+    // The fixture lands at `base/fixture`; the build root below addresses
+    // it RELATIVELY, so the returned path never joins the request.
+    write_fixture(&base);
     // The caller's cwd is the BASE, the build root relative to it — the
     // xtask probe's exact shape (its cwd is the workspace root, the
     // corpus dir a relative argument).
