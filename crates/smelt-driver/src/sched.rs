@@ -75,7 +75,8 @@ use crossbeam_deque::Steal;
 use smelt_cas::{
     Class, FileStore, Grant, Group, Image, Jobserver, Key, MappedStore, Phase, Profile, ReadList,
     SpeculationRecord, Store, Tag, TargetKind, covered_emit_key, crate_identity_key,
-    crate_ingot_index_key, explain, metadata_key, speculation_head_decode, speculation_head_key,
+    crate_ingot_index_key, explain, metadata_key, metadata_serve_key, speculation_head_decode,
+    speculation_head_key,
 };
 
 use crate::pool::{
@@ -744,6 +745,52 @@ pub(crate) fn drive_two_phase(
             )
         })
         .collect();
+    // The W50 settle's arena re-commit, deferred to the cycle's end:
+    // mid-build the §2.3.6 overlap serves consumers from the FE attempt's
+    // generation through the live metadata address, and a settled copy
+    // written mid-build would mix generations across the metadata chain
+    // (the E0460 the four-worker cascade fixture surfaces: a consumer's
+    // attempt reading a settled dep beside an intermediate crate's
+    // attempt generation). After the last session closed the settled pair
+    // is the only view left — the addresses re-point at it, the W08
+    // post-build contract holds (the arena carries the committed pair),
+    // and the next cycle's serves read the settled generation.
+    let mut settled = 0usize;
+    for unit in slice.iter() {
+        let rebuilt = unit
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.rebuilt);
+        if !rebuilt {
+            continue;
+        }
+        let Some(record) = &unit.record else {
+            continue;
+        };
+        let Some((rmeta_path, _)) = record
+            .outputs
+            .iter()
+            .find(|(path, _)| path.extension().is_some_and(|ext| ext == "rmeta"))
+        else {
+            continue;
+        };
+        let Ok(bytes) = fs::read(rmeta_path) else {
+            continue;
+        };
+        if bytes.first_chunk::<4>() != Some(&RMETA_MAGIC) {
+            continue;
+        }
+        let rlib = rmeta_path.with_extension("rlib");
+        if arena
+            .insert(metadata_key(&rlib), Tag::Metadata.pack(false), &bytes)
+            .is_ok()
+        {
+            settled += 1;
+        }
+    }
+    if settled > 0 {
+        arena.commit().map_err(DriverError::from)?;
+    }
     let unit_records: Vec<UnitRecord> = slice
         .iter()
         .map(|unit| unit.record.clone().expect("every unit resolved"))
@@ -2508,6 +2555,7 @@ fn finish_fe_ok(
         let (outcome, record, rlib_key) = harvest_unit(
             pass,
             harvest.records,
+            harvest.arena,
             slice,
             position,
             &report.reads,
@@ -2563,6 +2611,7 @@ fn finish_fe_ok(
     let (outcome, record, rlib_key) = harvest_unit(
         pass,
         harvest.records,
+        harvest.arena,
         slice,
         position,
         &report.reads,
@@ -2697,40 +2746,11 @@ fn process_outcome(
             &report,
         ),
         (NodePhase::Cg, Outcome::Ok(report)) => {
-            // W50: the lib re-invocation emitted its own `.rmeta`
-            // (`--emit=link,metadata`) — re-commit the pair at the CG's
-            // generation before the harvest writes the record, so the
-            // record's metadata key, the arena address, and the file all
-            // carry the same content (the attempt's copy stays in the CAS
-            // history; the container's mid-flight window is over — the
-            // real rlib landed).
-            if slice[position].kind != TargetKind::Bin {
-                let path = slice[position].rmeta_path(pass.out_dir);
-                let bytes = fs::read(&path).map_err(|error| {
-                    io_error(
-                        &format!(
-                            "the CG re-invocation's .rmeta at {} could not be read",
-                            path.display()
-                        ),
-                        &error,
-                    )
-                })?;
-                if bytes.first_chunk::<4>() != Some(&RMETA_MAGIC) {
-                    return Err(DriverError::Io(
-                        "the CG re-invocation's .rmeta is not a metadata file".to_owned(),
-                    ));
-                }
-                let key = Key::of(&bytes);
-                let rlib = slice[position].rlib_path(pass.out_dir);
-                arena
-                    .insert(metadata_key(&rlib), Tag::Metadata.pack(false), &bytes)
-                    .map_err(DriverError::from)?;
-                arena.commit().map_err(DriverError::from)?;
-                slice[position].metadata = Some((path, key));
-            }
+            commit_cg_rmeta_pair(pass, &mut slice[position])?;
             let (outcome, record, rlib_key) = harvest_unit(
                 pass,
                 records,
+                arena,
                 slice,
                 position,
                 &report.reads,
@@ -2759,6 +2779,47 @@ fn process_outcome(
             "a CG session reported a fallback without a plugin attempt: {reason}"
         ))),
     }
+}
+
+/// The W50 CG re-invocation's `.rmeta` pair verify: the lib re-invocation
+/// emitted its own `.rmeta` (`--emit=link,metadata`) — verify the magic
+/// and key it, so the record's metadata key carries the settled pair's
+/// content (the attempt's copy stays in the CAS history; the container's
+/// mid-flight window is over — the real rlib landed). Bins keep their CG
+/// stock artifact as the rlib alone — the bin unit owns no `.rmeta` pair.
+///
+/// The ARENA re-commit is deliberately NOT here: mid-build the §2.3.6
+/// overlap serves consumers from the FE attempt's generation through the
+/// live metadata address, and a settled copy written mid-build would mix
+/// generations across the metadata chain (a consumer's attempt reading a
+/// settled dep beside an intermediate crate's attempt generation fails
+/// E0460). The settled pair re-points the addresses at the cycle's end —
+/// `BuildSession::build`'s settle commit, after the last session closed.
+fn commit_cg_rmeta_pair(
+    pass: &BuildPass<'_>,
+    unit: &mut SliceUnit,
+) -> Result<(), DriverError> {
+    if unit.kind == TargetKind::Bin {
+        return Ok(());
+    }
+    let path = unit.rmeta_path(pass.out_dir);
+    let bytes = fs::read(&path).map_err(|error| {
+        io_error(
+            &format!(
+                "the CG re-invocation's .rmeta at {} could not be read",
+                path.display()
+            ),
+            &error,
+        )
+    })?;
+    if bytes.first_chunk::<4>() != Some(&RMETA_MAGIC) {
+        return Err(DriverError::Io(
+            "the CG re-invocation's .rmeta is not a metadata file".to_owned(),
+        ));
+    }
+    let key = Key::of(&bytes);
+    unit.metadata = Some((path, key));
+    Ok(())
 }
 
 /// The attempt's metadata commit at outcome time: the session is over, so
@@ -2811,9 +2872,57 @@ fn commit_attempt_metadata(
 /// full current set plus the session's served reads (§3.6 invariant 1:
 /// a value is valid by its key *or* its read-list — the worker's VFS
 /// journal is the honest half of that), and the CG run's window closes.
+/// The serve journal's answer for one dependency address (the §2.3.4
+/// evidence store, `SMELT_FALLBACKS` beside the arena): the key the
+/// backend last served for the path, or `None` when the store carries no
+/// entry (or not a 32-byte key frame — never invent one).
+fn served_generation_of(evidence: &FileStore, rlib_path: &Path) -> Option<Key> {
+    let (_, bytes) = evidence
+        .get(&metadata_serve_key(rlib_path))
+        .ok()
+        .flatten()?;
+    let raw: [u8; 32] = bytes.as_slice().try_into().ok()?;
+    Some(Key::from_bytes(raw))
+}
+
+/// Whether `served` names a superseded mid-flight generation of a settled
+/// dep's metadata (the W50 settle): the serve journal pins `served` to
+/// the dep's address, and the store's current bytes at that address agree
+/// with the slice's settled key — a NEWER pair replaced the generation
+/// the consumer's FE attempt read mid-window. A store/slice disagreement
+/// keeps the read (never drop on a mismatched store), and a served key
+/// the journal does not pin to any settled dep keeps its read.
+fn superseded_by_settlement(
+    pass: &BuildPass<'_>,
+    arena: &MappedStore,
+    slice: &[SliceUnit],
+    position: usize,
+    served: &Key,
+    evidence: &FileStore,
+) -> bool {
+    let unit = &slice[position];
+    for &dep in &unit.cg_deps {
+        let Some((_, settled_key)) = &slice[dep].metadata else {
+            continue;
+        };
+        let rlib = slice[dep].rlib_path(pass.out_dir);
+        let Some((_, bytes)) = arena.get(&metadata_key(&rlib)).ok().flatten() else {
+            continue;
+        };
+        if Key::of(&bytes) != *settled_key {
+            return false;
+        }
+        if served_generation_of(evidence, &rlib).as_ref() == Some(served) {
+            return true;
+        }
+    }
+    false
+}
+
 fn harvest_unit(
     pass: &BuildPass<'_>,
     records: &mut FileStore,
+    arena: &MappedStore,
     slice: &mut [SliceUnit],
     position: usize,
     served_reads: &ReadList,
@@ -2855,8 +2964,37 @@ fn harvest_unit(
         .insert(output_key, output_tag.pack(false), &bytes)
         .map_err(DriverError::from)?;
     let mut current = assemble_current(pass, slice, position);
+    // W50 settlement: the record describes the FINAL artifact's compile.
+    // The §2.3.6 edge rule overlaps a dependency's CG settle with the
+    // consumer's FE attempt, so a serve mid-window reads the dependency's
+    // ATTEMPT generation (the mid-flight container) — the stock
+    // re-invocation that produced this artifact consumed the SETTLED
+    // pair instead. A served `Deps` key the serve journal pins to a
+    // settled dep's address is that superseded generation: the record
+    // rides the stable current side (the W43-correctness precedent),
+    // never the mid-flight copy — a mid-flight key in the record would
+    // re-explain the unit red on every warm cycle (INV-04). Served keys
+    // the journal does not pin to a settled dep (the W48 transitive
+    // metadata walks) keep their reads.
     for group in Group::ALL {
-        current.push_all(group, served_reads.group(group));
+        if group != Group::Deps {
+            current.push_all(group, served_reads.group(group));
+        }
+    }
+    for key in served_reads.group(Group::Deps) {
+        if current.group(Group::Deps).contains(key) {
+            current.push(Group::Deps, *key);
+            continue;
+        }
+        let superseded = FileStore::open(pass.evidence_path)
+            .ok()
+            .map(|evidence| {
+                superseded_by_settlement(pass, arena, slice, position, key, &evidence)
+            })
+            .unwrap_or(false);
+        if !superseded {
+            current.push(Group::Deps, *key);
+        }
     }
     let now_us = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
     let unit = &mut slice[position];
