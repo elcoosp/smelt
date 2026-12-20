@@ -148,8 +148,7 @@ fn request(root: &Path, plugin: &Path) -> BuildRequest {
     // targets get it), so the run falls back to the workspace target dir —
     // the `build_script_demo`/`covered_unit_artifact_demo` convention.
     let driver = std::env::var("CARGO_BIN_EXE_smelt-driver")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| target_dir().join("smelt-driver"));
+        .map_or_else(|_| target_dir().join("smelt-driver"), PathBuf::from);
     BuildRequest {
         root: root.to_path_buf(),
         workers: 2,
