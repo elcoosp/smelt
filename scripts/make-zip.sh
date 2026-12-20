@@ -14,6 +14,10 @@ git ls-files > "$LIST"
 # The explicit untracked enumeration: the delivery's own artifacts.
 for f in ship.toml .github/pr-body.md W50-FINAL-STATE.md \
     crates/smelt-cas/src/session_clock.rs \
+    vendor/cc_vendor/cc/src/target/apple.rs \
+    vendor/cc_vendor/cc/src/target/generated.rs \
+    vendor/cc_vendor/cc/src/target/llvm.rs \
+    vendor/cc_vendor/cc/src/target/parser.rs \
     crates/smelt-driver/src/pool.rs \
     crates/smelt-driver/src/build_script.rs \
     crates/smelt-driver/tests/m9_relative_root_spawn.rs \
@@ -37,7 +41,7 @@ grep -qx "Cargo.lock" "$LIST" || { echo "zip: Cargo.lock missing" >&2; exit 1; }
 grep -qx ".gitignore" "$LIST" || { echo "zip: .gitignore missing" >&2; exit 1; }
 grep -qx ".github/workflows/ci.yml" "$LIST" || { echo "zip: ci.yml missing" >&2; exit 1; }
 if grep -qE "(^|/)\.git/" "$LIST"; then echo "zip: .git escape" >&2; exit 1; fi
-if grep -qE "(^|/)target/" "$LIST"; then echo "zip: target escape" >&2; exit 1; fi
+if grep -E "(^|/)target/" "$LIST" | grep -vq "^vendor/"; then echo "zip: target escape" >&2; exit 1; fi
 
 rm -f "$NAME"
 COUNT=0
