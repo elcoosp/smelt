@@ -1340,6 +1340,12 @@ fn run_proc_macros(
     // once per plan: every proc-macro crate in this build shares the one
     // checkout.
     let checkout = proc_macro::checkout_key(ctx.root)?;
+    // The in-build closure ledger (the per-macro closure dedup): one memo
+    // per pre-pass keyed (package, version) — a member two macros share
+    // compiles once per build, the first plan to miss every ledger (this
+    // memo and the committed store prior) owning the real worker job, and
+    // every later macro's plan serving from the memo.
+    let mut ledger = proc_macro::ClosureLedger::new();
     for plan in plans.values() {
         let prior_record = proc_macro::load_prior(ctx.records, &plan.package, &plan.version)?;
         let mut exec = proc_macro::ProcMacroExec {
@@ -1354,7 +1360,13 @@ fn run_proc_macros(
             // the macro prior rides.
             records: ctx.records,
         };
-        let run = proc_macro::execute(plan, prior_record.as_ref(), &mut exec, ctx.arena)?;
+        let run = proc_macro::execute(
+            plan,
+            prior_record.as_ref(),
+            &mut exec,
+            ctx.arena,
+            &mut ledger,
+        )?;
         proc_macro::store_prior(ctx.records, &plan.package, &plan.version, &run.prior)?;
         dylib_by_version.insert(
             (plan.package.clone(), plan.version.clone()),

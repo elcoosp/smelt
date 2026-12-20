@@ -57,5 +57,13 @@ harness = false
 name = "checkout_macro_deps"
 harness = false
 
+[[bench]]
+name = "macro_closure_dedup"
+harness = false
+
+[[bench]]
+name = "macro_multiversion_closure"
+harness = false
+
 [lints]
 workspace = true

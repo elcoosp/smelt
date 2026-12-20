@@ -26,12 +26,18 @@ for f in ship.toml .github/pr-body.md W50-FINAL-STATE.md \
     crates/smelt-driver/examples/warm_load_reduction_demo.rs \
     crates/smelt/tests/m9_checkout_macro_deps.rs \
     crates/smelt-driver/benches/checkout_macro_deps.rs \
-    crates/smelt-driver/examples/checkout_macro_deps_demo.rs; do
+    crates/smelt-driver/examples/checkout_macro_deps_demo.rs \
+    crates/smelt/tests/m9_macro_closure_dedup.rs \
+    crates/smelt/tests/m9_macro_multiversion_closure.rs \
+    crates/smelt-driver/benches/macro_closure_dedup.rs \
+    crates/smelt-driver/benches/macro_multiversion_closure.rs \
+    crates/smelt-driver/examples/macro_closure_dedup_demo.rs \
+    crates/smelt-driver/examples/macro_multiversion_closure_demo.rs; do
     [ -f "$f" ] && echo "$f" >> "$LIST"
 done
 # The gate evidence logs + the scripts (untracked by design, delivered in
 # the zip beside the perf/ artifacts — the gate0/48/49/50 convention).
-for d in gate0-logs gate48-logs gate49-logs gate50-logs scripts; do
+for d in gate0-logs gate48-logs gate49-logs gate50-logs gate-m12-logs scripts; do
     if [ -d "$d" ]; then
         find "$d" -type f | sort >> "$LIST"
     fi

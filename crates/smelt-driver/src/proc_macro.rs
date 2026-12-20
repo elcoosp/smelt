@@ -77,14 +77,33 @@
 //!   inputs the join added), so the expansion key tracks the closure and a
 //!   key that forgets it is refused (the §3.6 oracle, INV-01).
 //!
-//! Named residual (not this order): a CHECKOUT-LOCAL macro's dependencies
-//! are the scheduled slice's own units — their rlibs do not exist at
-//! pre-pass time, so a checkout-local macro that links a workspace member
-//! still compiles dep-less and fails loudly (the detector's shape); and a
-//! registry macro whose dep closure carries two versions of one package
-//! compiles each version through its own job, but the per-macro closure is
-//! not deduplicated across TWO macro crates (each macro compiles its own
-//! copy). Both stay named boundaries, never guessed bindings.
+//! Named boundary (deliberately): a checkout-local macro's WORKSPACE-SOURCED
+//! dependency refuses loudly — the member is a scheduled-slice unit whose
+//! rlib does not exist at pre-pass time, so the engine refuses rather than
+//! compile the macro dep-less or guess a binding (the detector's shape);
+//! its REGISTRY-sourced deps join through the pre-pass (the named residual
+//! the checkout-local macro-dep closure delivery closed).
+//!
+//! The per-macro closure dedup (the other named residual) is CLOSED here:
+//! one [`ClosureLedger`] per pre-pass — a member two macro plans share
+//! compiles once per build (the first plan to miss the committed store
+//! prior owns the real worker job; the staged records' invisibility would
+//! otherwise re-spawn it per macro), every later plan serves from the memo,
+//! and a plan whose input identity disagrees with the memo refuses loudly.
+//!
+//! The pre-pass multi-version disambiguation (the third named residual) is
+//! CLOSED here: every member job carries the W41 `-C metadata`
+//! disambiguator ([`macro_dep_disambiguator`] — the same `smelt unit
+//! metadata 1` derivation the main path's collided units ride, folded into
+//! [`macro_dep_input_key`] so a warm cycle can never restore an
+//! un-disambiguated rlib), and the macro job's `--extern` set binds the
+//! plan's DIRECT dependency rows explicitly, a transitive member only when
+//! its crate name nothing bound — a closure carrying two versions of one
+//! package binds one pair per name (the duplicate binding rustc refuses
+//! E0464), the other version serving the metadata walk through `-L`. The
+//! ingest's workspace facts key (package, version) end to end (the W41
+//! shape through `smelt_cas`'s `Graph::ingest`), so the two-version closure
+//! resolves its manifests and features per version, never name-merged.
 //!
 //! INV-07: every noun here is a real external interface — a spawned worker
 //! compiling a real proc-macro crate, a real `--extern` the consumer session
@@ -184,6 +203,17 @@ pub struct ProcMacroPlan {
     /// (the member is a scheduled-slice unit whose rlib does not exist at
     /// pre-pass time).
     pub deps: Vec<MacroDepPlan>,
+    /// The macro's DIRECT dependency rows — the (package, version) pairs
+    /// the macro's own manifest declares (the lock rows the declaring specs
+    /// pin), distinguished from the transitive closure members the closure
+    /// resolution added. The macro job's `--extern` set binds the direct
+    /// rows explicitly (the names the macro's source can spell) and a
+    /// transitive member only when its crate name no direct row already
+    /// bound — a closure carrying two versions of one package must bind
+    /// the DIRECT version's pair, never one `--extern` pair per member of
+    /// a twice-carried name (rustc refuses the duplicate binding E0464 at
+    /// the first use).
+    pub direct: Vec<(String, String)>,
 }
 
 /// W47: one registry-sourced crate in a proc-macro crate's own dependency
@@ -423,10 +453,13 @@ pub fn macro_dep_prior_key(package: &str, version: &str) -> Key {
 
 /// W47: the input identity one dep-closure member's rlib compiles from —
 /// the resolved (package, version), the edition, the resolved features,
-/// the full source tree (sorted canonical names × content keys), and the
-/// dep rlib keys its own compile links. The reuse gate compares exactly
-/// this identity: any moved input (a tree byte, a feature, a dep edit)
-/// re-compiles the member.
+/// the full source tree (sorted canonical names × content keys), the dep
+/// rlib keys its own compile links, and the disambiguator its argv rides
+/// ([`macro_dep_disambiguator`] — a compile-affecting input the artifact
+/// identity depends on, so a warm cycle can never restore an
+/// un-disambiguated rlib over a disambiguated argv). The reuse gate
+/// compares exactly this identity: any moved input (a tree byte, a
+/// feature, a dep edit) re-compiles the member.
 #[must_use]
 pub fn macro_dep_input_key(dep: &MacroDepPlan, extern_keys: &[Key]) -> Key {
     let mut feed = Vec::new();
@@ -447,7 +480,44 @@ pub fn macro_dep_input_key(dep: &MacroDepPlan, extern_keys: &[Key]) -> Key {
     for key in extern_keys {
         feed.extend_from_slice(key.as_bytes());
     }
+    feed.extend_from_slice(macro_dep_disambiguator(dep).as_bytes());
     Key::domain("smelt macrodep input 1", &[&feed])
+}
+
+/// The pre-pass member job's `-C metadata` disambiguator (the W41 rule
+/// extended into the pre-pass — the named residual): a stable per-member
+/// hash over (package, version, features), the exact derivation the MAIN
+/// path's [`pool.rs::unit_disambiguators_of`] spells for collided units
+/// (the `smelt unit metadata 1` domain). Every member job carries it: a
+/// closure may carry two versions of one package, and the macro session
+/// that loads BOTH (its own `--extern` binding to one version, a closure
+/// member's metadata walk to the other) hard-errors on colliding
+/// `StableCrateId` values when neither compile carried a distinct
+/// `-C metadata` — the rlibs' file names never alias (the version-suffixed
+/// paths) but their `StableCrateIds` did.
+#[must_use]
+pub fn macro_dep_disambiguator(dep: &MacroDepPlan) -> String {
+    let features = dep
+        .features
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\u{1f}");
+    let hash = Key::domain(
+        "smelt unit metadata 1",
+        &[
+            dep.package.as_bytes(),
+            dep.version.as_bytes(),
+            features.as_bytes(),
+        ],
+    );
+    // The first four digest bytes spell the hex — the same shape the main
+    // path's unit disambiguator writes.
+    let digest = hash.as_bytes();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
 }
 
 /// W47: the tree identity a macro prior carries — the fold over the
@@ -501,6 +571,33 @@ pub struct ProcMacroOutcome {
     /// Every [`SandboxViolation`](smelt_cas::SandboxViolation) the decision
     /// layer surfaced, in detection order. Empty on an honest run.
     pub violations: Vec<smelt_cas::SandboxViolation>,
+    /// The per-member run evidence the macro's own dependency-closure
+    /// compile produced, in the plan's topo order (the W47 closure order).
+    /// One row per [`MacroDepPlan`] member: `ran` marks a member this
+    /// pre-pass compiled fresh through a real worker, `hit` marks a member
+    /// served without a spawn (the in-build ledger's memo or the stored
+    /// prior's restore). Exactly one of the two is `true`.
+    pub closure: Vec<ClosureMemberRun>,
+}
+
+/// One dep-closure member's answer in a [`ProcMacroOutcome`] (the W47
+/// closure's per-member evidence, surfaced for the per-macro closure dedup
+/// — the plan's named residual whose acceptance counts the real worker
+/// jobs a shared member costs across the whole pre-pass).
+#[derive(Clone, Debug)]
+pub struct ClosureMemberRun {
+    /// The package the member belongs to (the W41/W42 keying: two versions
+    /// of one package are two members, never one).
+    pub package: String,
+    /// The version the lock resolves the member under.
+    pub version: String,
+    /// Whether this pre-pass compiled the member fresh through a real
+    /// worker job.
+    pub ran: bool,
+    /// Whether the member served without a spawn (the in-build ledger's
+    /// memo across the pre-pass's macro plans, or the stored prior's
+    /// restore).
+    pub hit: bool,
 }
 
 /// The full harvest of one proc-macro execution: the report-row outcome, the
@@ -685,6 +782,14 @@ pub(crate) fn discover(
             // honestly — never a guessed binding.
             let version = unit.version.clone();
             let deps = checkout_local_deps(root, unit, lock, graph_units, arena)?;
+            let direct = unit
+                .deps
+                .iter()
+                .map(|dep_index| {
+                    let dep_unit = &graph_units[*dep_index];
+                    (dep_unit.package.clone(), dep_unit.version.clone())
+                })
+                .collect();
             plans.insert(
                 (unit.package.clone(), version.clone()),
                 ProcMacroPlan {
@@ -699,6 +804,7 @@ pub(crate) fn discover(
                     tree,
                     features,
                     deps,
+                    direct,
                 },
             );
             continue;
@@ -923,6 +1029,20 @@ fn registry_plan(
         .iter()
         .map(|key| closure.plans.remove(key).expect("the plan resolved"))
         .collect();
+    // The macro's DIRECT dependency rows: the declaring specs' resolved
+    // (package, version) pairs — the macro job's `--extern` set binds
+    // these explicitly (the W41 keying: a closure carrying two versions
+    // of one name binds the direct row's version, never both).
+    let mut direct = Vec::with_capacity(row.dependencies.len());
+    for dep in &row.dependencies {
+        let index = smelt_cas::resolve_lock(lock, dep)
+            .map_err(|error| DriverError::Ingest(error.to_string()))?;
+        let dep_row = &lock.packages[index];
+        let key = (dep_row.name.clone(), dep_row.version.clone());
+        if !direct.contains(&key) {
+            direct.push(key);
+        }
+    }
     Ok(Some(ProcMacroPlan {
         package: unit.package.clone(),
         version: unit.version.clone(),
@@ -935,6 +1055,7 @@ fn registry_plan(
         tree,
         features,
         deps,
+        direct,
     }))
 }
 
@@ -1229,17 +1350,22 @@ pub(crate) struct ProcMacroExec<'a> {
 /// miss compile the crate to a host proc-macro dylib through a real worker,
 /// harvest the dylib bytes and the worker's recorded reads into the CAS, and
 /// key the expansion through `drive_sandbox`. On a hit, serve the cached
-/// dylib from the CAS without spawning the worker.
+/// dylib from the CAS without spawning the worker. The build's shared
+/// [`ClosureLedger`] dedups the macro's own dep closure across the
+/// pre-pass's macro plans (one compile per (package, version) per build).
 ///
 /// # Errors
 ///
 /// Returns [`DriverError::Worker`] when the proc-macro compile fails,
-/// [`DriverError::Io`] when the dylib harvest or a store insert fails.
+/// [`DriverError::Io`] when the dylib harvest or a store insert fails, and
+/// [`DriverError::Ingest`] when two macro plans disagree on a shared
+/// closure member's input identity (the ledger's drift refusal).
 pub(crate) fn execute(
     plan: &ProcMacroPlan,
     prior: Option<&ProcMacroPrior>,
     exec: &mut ProcMacroExec<'_>,
     arena: &mut MappedStore,
+    ledger: &mut ClosureLedger,
 ) -> Result<ProcMacroRun, DriverError> {
     let host_dylib = host_dylib_path(exec.smelt_dir, &plan.crate_name, &plan.version);
     fs::create_dir_all(
@@ -1254,7 +1380,12 @@ pub(crate) fn execute(
     // `--extern` set binds the closure members it links. The reuse ledger
     // keys each rlib by its whole input identity ([`macro_dep_input_key`]),
     // so a dep edit re-compiles exactly its reach.
-    let (macro_externs, dep_keys, closure) = compile_dep_closure(plan, exec, arena)?;
+    let ClosureCompiled {
+        externs: macro_externs,
+        dep_keys,
+        members: closure,
+        runs,
+    } = compile_dep_closure(plan, exec, arena, ledger)?;
     let tree_fold = tree_fold(&plan.tree);
 
     // The decision layer (§3.1): the prior's recorded reads against the
@@ -1370,6 +1501,7 @@ pub(crate) fn execute(
         checkout_local: decision.checkout_local,
         reads: reads.clone(),
         violations,
+        closure: runs,
     };
     Ok(ProcMacroRun {
         outcome,
@@ -1404,79 +1536,268 @@ fn compile_dep_closure(
     plan: &ProcMacroPlan,
     exec: &mut ProcMacroExec<'_>,
     arena: &mut MappedStore,
-) -> Result<(MacroExterns, RlibKeys, ClosureMembers), DriverError> {
+    ledger: &mut ClosureLedger,
+) -> Result<ClosureCompiled, DriverError> {
     let deps_dir = exec.smelt_dir.join("proc-macro-host").join("deps");
     fs::create_dir_all(&deps_dir)
         .map_err(|error| io_error("the proc-macro-host deps dir failed", &error))?;
     let mut closure: BTreeMap<(String, String), (String, PathBuf, Key)> = BTreeMap::new();
     let mut dep_keys: Vec<Key> = Vec::new();
+    let mut runs: Vec<ClosureMemberRun> = Vec::new();
     for dep in &plan.deps {
+        // A member's own deps resolve either from this macro's earlier
+        // (post-order) members or from the in-build ledger's earlier
+        // macros' compiles — one lookup over both.
+        let member_of = |package: &str, version: &str| -> (String, PathBuf, Key) {
+            if let Some((name, path, key)) = closure.get(&(package.to_owned(), version.to_owned()))
+            {
+                return (name.clone(), path.clone(), *key);
+            }
+            let member = ledger
+                .entry(package, version)
+                .unwrap_or_else(|| panic!("the closure member {package} {version} resolved"));
+            (
+                member.crate_name.clone(),
+                member.rlib_path.clone(),
+                member.rlib_key,
+            )
+        };
         let externs: Vec<(String, PathBuf)> = dep
             .deps
             .iter()
             .map(|(package, version)| {
-                let (crate_name, path, _) = &closure[&(package.clone(), version.clone())];
-                (crate_name.clone(), path.clone())
+                let (crate_name, path, _) = member_of(package, version);
+                (crate_name, path)
             })
             .collect();
         let extern_keys: Vec<Key> = dep
             .deps
             .iter()
-            .map(|(package, version)| closure[&(package.clone(), version.clone())].2)
+            .map(|(package, version)| member_of(package, version).2)
             .collect();
-        let dep_prior = load_dep_prior(exec.records, &dep.package, &dep.version)?;
         let input = macro_dep_input_key(dep, &extern_keys);
-        let rlib_path = dep_rlib_path(exec.smelt_dir, &dep.crate_name, &dep.version);
-        let rlib_key = if dep_prior
-            .as_ref()
-            .is_some_and(|prior| prior.source == input)
-        {
-            let dep_prior = dep_prior.as_ref().expect("the prior matched the gate");
-            // Reuse: the cached rlib serves from the CAS without a spawn.
-            restore_dylib(arena, &dep_prior.rlib, &rlib_path)?;
-            dep_prior.rlib
-        } else {
-            let report = compile_dep_rlib(dep, exec, &rlib_path, &externs)?;
-            let bytes = fs::read(&rlib_path)
-                .map_err(|error| io_error(&format!("reading {}", rlib_path.display()), &error))?;
-            let key = Key::of(&bytes);
-            if !arena.contains(&key)? {
-                arena.insert(key, Tag::Sandbox.pack(false), &bytes)?;
+        // The in-build ledger first: an earlier macro's compile serves this
+        // member without a spawn, its input identity verified against this
+        // plan's own resolution (a disagreement is drift, refused loudly).
+        if let Some(member) = ledger.entry(&dep.package, &dep.version) {
+            if member.input != input {
+                return Err(DriverError::Ingest(format!(
+                    "two macro plans disagree on the shared closure member {} {} — \
+                     the ledger serves one compile per input identity (the member \
+                     compiled from {}, this plan resolves {}), never a guessed serve",
+                    dep.package, dep.version, member.input, input
+                )));
             }
-            store_dep_prior(
-                exec.records,
-                &dep.package,
-                &dep.version,
-                &MacroDepPrior {
-                    source: input,
-                    rlib: key,
-                    reads: report.reads,
-                },
-            )?;
-            key
-        };
+            closure.insert(
+                (dep.package.clone(), dep.version.clone()),
+                (
+                    member.crate_name.clone(),
+                    member.rlib_path.clone(),
+                    member.rlib_key,
+                ),
+            );
+            dep_keys.push(member.rlib_key);
+            runs.push(ClosureMemberRun {
+                package: dep.package.clone(),
+                version: dep.version.clone(),
+                ran: false,
+                hit: true,
+            });
+            continue;
+        }
+        let rlib_path = dep_rlib_path(exec.smelt_dir, &dep.crate_name, &dep.version);
+        let (rlib_key, member_ran) =
+            serve_closure_member(dep, exec, arena, &externs, input, &rlib_path)?;
+        runs.push(ClosureMemberRun {
+            package: dep.package.clone(),
+            version: dep.version.clone(),
+            ran: member_ran,
+            hit: !member_ran,
+        });
+        ledger.insert(
+            LedgerMember {
+                crate_name: dep.crate_name.clone(),
+                rlib_path: rlib_path.clone(),
+                rlib_key,
+                input,
+            },
+            &dep.package,
+            &dep.version,
+        );
         closure.insert(
             (dep.package.clone(), dep.version.clone()),
             (dep.crate_name.clone(), rlib_path, rlib_key),
         );
         dep_keys.push(rlib_key);
     }
-    // The macro job's `--extern` set: EVERY closure member (the macro links
-    // its direct deps, and rustc loads the transitive members through the
-    // same map — the join this order exists for).
-    let macro_externs: Vec<(String, PathBuf)> = plan
-        .deps
-        .iter()
-        .map(|dep| {
-            let (crate_name, path, _) =
-                closure[&(dep.package.clone(), dep.version.clone())].clone();
-            (crate_name, path)
-        })
-        .collect();
+    // The macro job's `--extern` set: the DIRECT dependency rows bind
+    // explicitly (the names the macro's source spells, each bound to its
+    // own resolved version — the W41 keying), and a transitive member binds
+    // only when its crate name nothing already bound. A closure carrying
+    // two versions of one name binds the direct row's version — one
+    // `--extern` pair per name, never one pair per member (rustc refuses
+    // the duplicate binding E0464 at the first use); the other version
+    // serves the metadata walk through the `-L` search path.
+    let macro_externs = macro_externs_of(plan, &closure);
     // W48: the whole closure as the consumer fold receives it — every
     // member's (crate name, rlib path, rlib key), the propagation's data.
     let members: ClosureMembers = closure.into_values().collect();
-    Ok((macro_externs, dep_keys, members))
+    Ok(ClosureCompiled {
+        externs: macro_externs,
+        dep_keys,
+        members,
+        runs,
+    })
+}
+
+/// One macro's compiled dep closure: the `--extern` pairs the macro job
+/// binds, the closure's rlib keys in the macro's own topo order (the macro
+/// prior's dep identity), the members as the consumer fold receives them,
+/// and the per-member run evidence the outcome row reports.
+struct ClosureCompiled {
+    externs: MacroExterns,
+    dep_keys: RlibKeys,
+    members: ClosureMembers,
+    runs: Vec<ClosureMemberRun>,
+}
+
+/// The macro job's `--extern` set over the compiled closure: the DIRECT
+/// dependency rows bind explicitly (the names the macro's source spells,
+/// each bound to its own resolved version — the W41 keying), and a
+/// transitive member binds only when its crate name nothing already bound.
+/// A closure carrying two versions of one name binds the direct row's
+/// version — one `--extern` pair per name, never one pair per member (rustc
+/// refuses the duplicate binding E0464 at the first use); the other version
+/// serves the metadata walk through the `-L` search path.
+fn macro_externs_of(
+    plan: &ProcMacroPlan,
+    closure: &BTreeMap<(String, String), (String, PathBuf, Key)>,
+) -> MacroExterns {
+    let member_of = |package: &str, version: &str| -> (String, PathBuf) {
+        let (name, path, _) = closure
+            .get(&(package.to_owned(), version.to_owned()))
+            .expect("the closure member resolved");
+        (name.clone(), path.clone())
+    };
+    let mut externs: Vec<(String, PathBuf)> = Vec::new();
+    for dep in &plan.deps {
+        let key = (dep.package.clone(), dep.version.clone());
+        if plan.direct.contains(&key) {
+            externs.push(member_of(&dep.package, &dep.version));
+        }
+    }
+    for dep in &plan.deps {
+        let key = (dep.package.clone(), dep.version.clone());
+        if plan.direct.contains(&key) {
+            continue;
+        }
+        let (name, path) = member_of(&dep.package, &dep.version);
+        if !externs.iter().any(|(bound, _)| bound == &name) {
+            externs.push((name, path));
+        }
+    }
+    externs
+}
+
+/// Serve ONE closure member: the committed store prior restores the cached
+/// rlib when its input identity still matches ([`macro_dep_input_key`] —
+/// the reuse gate the W47 ledger rides), otherwise the member compiles
+/// fresh through a real worker and the prior stores under its new identity.
+/// Returns the rlib's content key and whether this call compiled it (`ran`).
+///
+/// # Errors
+///
+/// Propagates the worker compile and the store failures.
+fn serve_closure_member(
+    dep: &MacroDepPlan,
+    exec: &mut ProcMacroExec<'_>,
+    arena: &mut MappedStore,
+    externs: &[(String, PathBuf)],
+    input: Key,
+    rlib_path: &Path,
+) -> Result<(Key, bool), DriverError> {
+    let dep_prior = load_dep_prior(exec.records, &dep.package, &dep.version)?;
+    if let Some(prior) = dep_prior.filter(|prior| prior.source == input) {
+        // Reuse: the cached rlib serves from the CAS without a spawn.
+        restore_dylib(arena, &prior.rlib, rlib_path)?;
+        return Ok((prior.rlib, false));
+    }
+    let report = compile_dep_rlib(dep, exec, rlib_path, externs)?;
+    let bytes = fs::read(rlib_path)
+        .map_err(|error| io_error(&format!("reading {}", rlib_path.display()), &error))?;
+    let key = Key::of(&bytes);
+    if !arena.contains(&key)? {
+        arena.insert(key, Tag::Sandbox.pack(false), &bytes)?;
+    }
+    store_dep_prior(
+        exec.records,
+        &dep.package,
+        &dep.version,
+        &MacroDepPrior {
+            source: input,
+            rlib: key,
+            reads: report.reads,
+        },
+    )?;
+    Ok((key, true))
+}
+
+/// The in-build closure ledger one pre-pass drives over — the per-macro
+/// closure dedup, the plan's named residual ("the per-macro closure is not
+/// deduplicated across TWO macro crates — two macros sharing syn each
+/// compile their own", the W48 row carried by the W50-completion queue).
+///
+/// The members' cross-build reuse ledger rides the records store, whose
+/// staged records are invisible to `get` until the pre-pass commits (the
+/// W43 delta-chain contract) — so within ONE build the second macro
+/// sharing a member never saw the first macro's just-stored prior and
+/// re-spawned the same worker job. This ledger is the in-memory completion
+/// of that store: one memo per pre-pass keyed (package, version); a member
+/// compiles at most once per build (the first plan to miss every ledger —
+/// memo and store — owns the real worker job) and every later macro's plan
+/// serves from the memo, its run row reporting the serve honestly.
+///
+/// A memo hit still verifies the member's whole input identity
+/// ([`macro_dep_input_key`]): two macro plans naming the same (package,
+/// version) resolve the same lock row, the same cache tree, and the same
+/// graph-resolved feature set, so their inputs agree — a disagreement is
+/// engine drift and refuses loudly, never a guessed serve (§3.6 INV-01: a
+/// key missing an input is a bug).
+#[derive(Debug, Default)]
+pub struct ClosureLedger {
+    members: BTreeMap<(String, String), LedgerMember>,
+}
+
+/// One memoized closure member: the compiled rlib's identity and the input
+/// key it compiled from.
+#[derive(Clone, Debug)]
+struct LedgerMember {
+    crate_name: String,
+    rlib_path: PathBuf,
+    rlib_key: Key,
+    input: Key,
+}
+
+impl ClosureLedger {
+    /// An empty ledger (one per pre-pass, [`pool.rs::run_proc_macros`]).
+    ///
+    /// # Panics
+    ///
+    /// Never — the constructor exists for the `Default` symmetry the
+    /// caller's `let mut ledger = ClosureLedger::default()` reads.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn entry(&self, package: &str, version: &str) -> Option<&LedgerMember> {
+        self.members.get(&(package.to_owned(), version.to_owned()))
+    }
+
+    fn insert(&mut self, member: LedgerMember, package: &str, version: &str) {
+        self.members
+            .insert((package.to_owned(), version.to_owned()), member);
+    }
 }
 
 /// The §3.1 manifest-reader classification: the macro read its manifest iff
@@ -1576,6 +1897,15 @@ fn compile_dep_rlib(
         "--emit=link".to_owned(),
         "-o".to_owned(),
         rlib_path.display().to_string(),
+        // The W41 disambiguator extended into the pre-pass (the named
+        // residual): a closure may carry two versions of one package, and
+        // the macro session that loads BOTH hard-errors on colliding
+        // `StableCrateId` values when neither compile carried a distinct
+        // `-C metadata`. The `-o` pins the file name (the version-suffixed
+        // path), so no `extra-filename` rides — the metadata hash is the
+        // disambiguation.
+        "-C".to_owned(),
+        format!("metadata={}", macro_dep_disambiguator(dep)),
         // The closure's rlib directory: `--extern` binds the direct edges,
         // and rustc resolves a dep's own deps through the `-L` search path
         // (the main path's own rule, `pool.rs::rustc_args`).

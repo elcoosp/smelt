@@ -31,3 +31,7 @@ core
 # The gate50 evidence logs (the W50 diagnosis + retention gate record) —
 # delivered in the zip beside the perf/ artifacts.
 /gate50-logs
+
+# The gate evidence logs (the M1/M2 closure-residual gate record) —
+# delivered in the zip beside the perf/ artifacts.
+/gate-m12-logs

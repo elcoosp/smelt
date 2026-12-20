@@ -91,8 +91,9 @@ pub use pool::{
     generation_certificate_key, incremental_root, run_build, run_why,
 };
 pub use proc_macro::{
-    MacroDepPlan, MacroDepPrior, ProcMacroOutcome, ProcMacroPlan, ProcMacroPrior, checkout_key,
-    macro_dep_input_key, macro_dep_prior_key, proc_macro_prior_key, tree_fold,
+    ClosureLedger, ClosureMemberRun, MacroDepPlan, MacroDepPrior, ProcMacroOutcome, ProcMacroPlan,
+    ProcMacroPrior, checkout_key, macro_dep_disambiguator, macro_dep_input_key,
+    macro_dep_prior_key, proc_macro_prior_key, tree_fold,
 };
 pub use sched::{
     PollBoundary, PollCommit, PollLatencyRow, SchedAudit, SchedRun, SchedTrace, SchedViolation,
