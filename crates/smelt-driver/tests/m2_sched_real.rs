@@ -89,6 +89,18 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// The panic-safe scratch cleanup (the W47-gates precedent in
+/// `m2_gate_why`/`m8_small_host_shape`): a corpus scratch the test built
+/// must never outlive a panicking test — the end-of-test cleanup runs on
+/// success alone, and a mid-test failure stranded ~200 MB of corpus
+/// scratch per failed run (the ENOSPC cycle this guard breaks here too).
+struct ScratchGuard(PathBuf);
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The harness pool shape. `Pool::new` splits workers − workers/2 slots
 /// P-class, so this shape carries TWO FE slots — the §2.3.6 overlap
 /// witness needs two FE slots (the R1 rider: the plan-era two-worker
@@ -165,6 +177,7 @@ fn trace_fully_serialized(trace: &smelt_driver::sched::SchedTrace) -> bool {
 #[test]
 fn the_two_phase_cascade_overlaps_a_cg_with_b_fe() {
     let dir = scratch("corpus50");
+    let _guard = ScratchGuard(dir.clone());
     generate_corpus_50(&dir);
     let _ = plugin_dylib();
 
