@@ -55,16 +55,16 @@ static STATE: Mutex<ClockState> = Mutex::new(ClockState {
 /// one, else the pid fallback — `/tmp/smelt-session-clock-<pid>.clock`.
 /// The same process's backend copy resolves the SAME path: the dlopen'd
 /// dylib sees the exported env var, and its pid is the worker's pid.
-fn clock_path() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("SMELT_SESSION_CLOCK") {
-        if !path.is_empty() {
-            return Some(PathBuf::from(path));
-        }
+fn clock_path() -> PathBuf {
+    if let Ok(path) = std::env::var("SMELT_SESSION_CLOCK")
+        && !path.is_empty()
+    {
+        return PathBuf::from(path);
     }
-    let pid = u64::try_from(std::process::id()).ok()?;
+    let pid = u64::from(std::process::id());
     let mut dir = std::env::temp_dir();
     dir.push(format!("smelt-session-clock-{pid}.clock"));
-    Some(dir)
+    dir
 }
 
 /// The unix-micros timestamp now (the header's session-start stamp; the
@@ -80,10 +80,8 @@ fn unix_micros() -> u64 {
 /// error: the row rides the process-static fallback instead (the
 /// fallback-records rule), so the caller never invents and never drops.
 fn append_line(line: &str) -> bool {
-    let Some(path) = clock_path() else {
-        return false;
-    };
     use std::io::Write;
+    let path = clock_path();
     let Ok(mut file) = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -104,7 +102,7 @@ fn stamped_session_start_us() -> Option<u64> {
             return Some(us);
         }
     }
-    let path = clock_path()?;
+    let path = clock_path();
     let text = std::fs::read_to_string(path).ok()?;
     for line in text.lines() {
         if let Some(us) = line.strip_prefix("#session_start_us ") {
@@ -119,10 +117,15 @@ fn stamped_session_start_us() -> Option<u64> {
 /// env var so the dlopen'd backend copy appends to the same file. The
 /// worker calls this once per compile session, before
 /// `compiler_entrypoint` loads the backend.
+///
+/// # Panics
+///
+/// Panics when the clock state's lock is poisoned by a panicking holder
+/// — the fallback statics would already be unsound, so the session start
+/// never proceeds on a poisoned state.
 pub fn session_start() {
     let now_unix = unix_micros();
-    let path = clock_path()
-        .unwrap_or_else(|| std::env::temp_dir().join("smelt-session-clock-unknown.clock"));
+    let path = clock_path();
     // A fresh session starts a fresh file: truncate, then the header
     // block (the format line + the session-start stamp). A failed write
     // degrades to the process-static fallback; the rows still drain.
@@ -160,9 +163,7 @@ pub fn note(name: &str, started: Instant) {
 /// is read from the clock file's header; a missing header records the
 /// honest zero (the breakdown renders absence and ≈0 alike).
 pub fn note_at_session_start(name: &str) {
-    let us = stamped_session_start_us()
-        .map(|start| unix_micros().saturating_sub(start))
-        .unwrap_or(0);
+    let us = stamped_session_start_us().map_or(0, |start| unix_micros().saturating_sub(start));
     record_row(name, us);
 }
 
@@ -194,19 +195,18 @@ fn record_row(name: &str, value: u64) {
 /// their raw value.
 pub fn drain() -> Vec<(String, u64)> {
     let mut rows = Vec::new();
-    if let Some(path) = clock_path() {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            for line in text.lines().skip(1) {
-                // The header block: the format line (skipped above) and
-                // the session-start stamp (not a row).
-                if line.starts_with('#') {
-                    continue;
-                }
-                if let Some((name, value)) = line.split_once('\t') {
-                    if let Ok(value) = value.trim().parse::<u64>() {
-                        rows.push((name.to_owned(), value));
-                    }
-                }
+    let path = clock_path();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        for line in text.lines().skip(1) {
+            // The header block: the format line (skipped above) and
+            // the session-start stamp (not a row).
+            if line.starts_with('#') {
+                continue;
+            }
+            if let Some((name, value)) = line.split_once('\t')
+                && let Ok(value) = value.trim().parse::<u64>()
+            {
+                rows.push((name.to_owned(), value));
             }
         }
         // The file is the session's medium; its removal is the drain's
@@ -239,6 +239,7 @@ pub const CLOCK_ROWS: [&str; 8] = [
 /// A drained row-set indexed by name (the tests' and the probes' reader:
 /// the `BTreeMap` keeps the INV-12 printouts' order stable). Duration
 /// rows keep their µs; count rows keep their raw value.
+#[must_use]
 pub fn index_of(rows: &[(String, u64)]) -> BTreeMap<&str, u64> {
     rows.iter()
         .map(|(name, value)| (name.as_str(), *value))
@@ -249,7 +250,7 @@ pub fn index_of(rows: &[(String, u64)]) -> BTreeMap<&str, u64> {
 mod tests {
     use super::*;
 
-    /// The format round-trips: a session_start stamps the header, notes
+    /// The format round-trips: a `session_start` stamps the header, notes
     /// land in recorded order, counts ride raw values, the drain clears
     /// the file so a second session starts clean.
     #[test]
