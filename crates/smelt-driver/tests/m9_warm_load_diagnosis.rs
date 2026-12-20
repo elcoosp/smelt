@@ -4,8 +4,9 @@
 //!
 //! The diagnosis record (`m9_warm_load_diagnosis`, 2 green) decomposed
 //! the warm cycle at the 6146-body red-green fixture (dev host, INV-12
-//! printed): session_wall warm = fe_attempt + fe_evidence + incr_save +
-//! incr_publish + tail; the save half of the campaign's load+save pair
+//! printed): `session_wall` warm = `fe_attempt` + `fe_evidence` +
+//! `incr_save` + `incr_publish` + tail; the save half of the campaign's
+//! load+save pair
 //! measured ~2.4 µs/body and the red-green reuse cut the front-end span —
 //! **the dominant O(all-bodies) term is the backend's evidence
 //! re-derivation (every warm cycle re-lowered and re-emitted EVERY body
@@ -167,7 +168,7 @@ fn print_decomposition(context: &str, report: &BuildReport) {
     let incr_publish = row_us(report, "incr_publish");
     let accounted = fe_attempt + fe_evidence + incr_save + incr_publish;
     let bodies = row_us(report, "evidence_derived") + row_us(report, "evidence_retained");
-    let per_body = if bodies > 0 { incr_save / bodies } else { 0 };
+    let per_body = incr_save.checked_div(bodies).unwrap_or(0);
     println!(
         "W50 warm-load diagnosis record ({context}): commit {} | runner class dev (2-core \
          linux-x86_64 sandbox) | fixture single-crate, {LEAF_BODIES}+2 bodies | command cargo \
