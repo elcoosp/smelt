@@ -63,3 +63,40 @@ No authored rows remain (W00–W50 all DONE). The named residuals (the
 checkout-local macro-dep boundary, the per-macro closure dedup, the
 pre-pass multi-version disambiguation) plus the REF-MAC lanes are the next
 session's eligible work.
+
+## The completion session (base `6079ee6`, 2026-12-20 — the gate legs)
+
+The sandbox recycled; the toolchains and gate logs did not survive. The
+pinned nightly-2026-12-06 (`rustc 1.102.0-nightly (522d96a57 2026-12-05)`)
+was re-bootstrapped (`scripts/tc-bootstrap.py`, tc-repair green) and the
+stable prefix (`1.100.1`) carried the ship install.
+
+- **The delivered tree's gates were NOT green** — the landed `914c9aa`/
+  `7fd8200` postdate the prior session's fmt/clippy legs: fmt red (three
+  diffs in the settle code) + clippy pedantic red (four errors in
+  `sched.rs`). Fixed properly (no `#[allow]`): `commit_settled_pairs`
+  extracted, the settle loop rides `for unit in slice`, `harvest_unit`'s
+  eight arguments bundled as `&HarvestInputs`, the evidence-store open
+  rides `is_ok_and`.
+- **Gates re-proven on the final code state:** fmt green; clippy pedantic
+  ZERO all-targets; allow-scan empty; FULL suite `--no-fail-fast`
+  (117 ok-blocks; the one red is the documented `m9_fe_red_green_reuse`
+  warm<cold contention flip — solo rerun 3/3 green, the `warm < lost`
+  detector held in every run); FULL bench leg (RC=0, 9 ok-blocks).
+- **The four not-run INV-12 legs recorded** (`gate50-logs/`, each
+  machine-recorded in its leg's `bounds.json`): CORPUS-50 before
+  (7aa8902 worktree, stock: p50 1 353 280 µs / p99 1 509 226 µs, 1 unit
+  rebuilt/cycle), CORPUS-50 after-stock on HEAD (p50 1 366 550 µs /
+  p99 1 489 433 µs — the stock wall holds), CORPUS-50 after-plugin
+  (p50 3 518 064 µs, 0/20 Forge coverage honest, plugin-run evidence in
+  the row), CORPUS-RG before (the committed pre-reduction tree's honest
+  refusal at the root-slice edge), CORPUS-RG ruling resolved + after-stock
+  (p50 3 505 084 µs / p99 3 623 632 µs, 1 unit/cycle; the corpus
+  byte-identical: pin `4649aa9…`, tree key `b09eb924…`).
+- **The CORPUS-RG plugin-variant leg** (the row the W50 delivery left in
+  flight) is in flight at THIS delivery's cutoff — the snapshot cold build
+  with plugin attempts (51 packages × the §2.4.5 attempt+fallback chain)
+  is the longest leg; the store reached 641 MB with fallback records
+  accumulating (`corpora/corpus-rg-plugin-path/target/smelt/`). The next
+  session reads the leg's row where the process landed.
+- Not-run (honest): REF-MAC/cross-host/macOS lanes (unchanged).
