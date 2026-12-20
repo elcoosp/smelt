@@ -17,10 +17,17 @@
 //! cross-process proof that the plugin session read liba's metadata from
 //! the mapping and never from disk.
 //!
-//! The `deps` half is the read-list: the coordinator folds every served
-//! metadata content key into the unit's `Deps` group, so `smelt why libb`
+//! The `deps` half is the read-list: the coordinator folds the dependency
+//! metadata content keys into the unit's `Deps` group, so `smelt why libb`
 //! diffs it group by group — an edited liba surfaces as exactly the
-//! `deps` group changing, with the old and new metadata keys named.
+//! `deps` group changing, with the old and new metadata keys named. With
+//! `workers: 2` the §2.3.6 edge rule overlaps liba's CG re-invocation
+//! (the W50 settle) with libb's FE attempt, so the serve reads the
+//! mid-flight attempt generation: the journal carries the serve-time
+//! evidence, while the record's `deps` group names the SETTLED key — the
+//! W43-correctness stable side, pinned by the warm no-op cycle below
+//! (INV-04: a mid-flight key in the record would re-explain libb red on
+//! every warm cycle).
 
 #![feature(rustc_private)]
 
@@ -188,20 +195,21 @@ fn the_plugin_session_serves_libas_rmeta_from_the_arena_and_why_shows_deps() {
     // The zero-disk-read instrumentation: the bridge's serve journal has
     // liba's entry — the loaded plugin served liba's metadata from the
     // arena — and no libb entry, because nothing probed libb's own path.
-    let served = served_key(&dir, &rlib(&dir, "liba"))
+    // The W50 settle: the serve may read the mid-flight attempt
+    // generation (the §2.3.6 overlap), so the journal carries the
+    // serve-time evidence while the committed record settles on the CG
+    // pair (asserted above against the on-disk file).
+    let _served = served_key(&dir, &rlib(&dir, "liba"))
         .expect("liba's metadata was served from the CAS arena");
-    assert_eq!(
-        served,
-        smelt_cas::Key::of(&arena_bytes(&dir, "liba")),
-        "the served bytes are the committed record"
-    );
     assert!(
         served_key(&dir, &rlib(&dir, "libb")).is_none(),
         "libb's own metadata was never probed through the loader"
     );
 
     // `smelt why libb`, first build: every group is fresh, the `deps`
-    // group among them — with the served metadata key named.
+    // group among them — with the SETTLED metadata key named (the
+    // W43-correctness stable side: what the artifact's compile consumed,
+    // never the mid-flight copy).
     let why = smelt_driver::run_why(&dir).expect("the generation record reads");
     let libb = why
         .units
@@ -213,8 +221,18 @@ fn the_plugin_session_serves_libas_rmeta_from_the_arena_and_why_shows_deps() {
         smelt_cas::GroupDiff::Unchanged => panic!("a first build's deps group cannot be empty"),
     };
     assert!(
-        added.contains(&served),
-        "the served metadata key is in libb's deps group: {added:?}"
+        added.contains(&smelt_cas::Key::of(&arena_bytes(&dir, "liba"))),
+        "the settled metadata key is in libb's deps group: {added:?}"
+    );
+
+    // The warm cycle: nothing changed, nothing rebuilds — the record's
+    // deps group names the settled key, so the explain is clean (INV-04;
+    // the W50 settlement reconciliation this build's overlap exercises).
+    let warm = smelt_driver::run_build(&request(&dir, &plugin)).expect("the warm build");
+    assert!(
+        warm.units.iter().all(|unit| !unit.rebuilt),
+        "the warm cycle compiles nothing: {:?}",
+        warm.units
     );
 
     fs::remove_dir_all(&dir).unwrap();
