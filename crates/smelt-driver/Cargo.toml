@@ -53,5 +53,9 @@ harness = false
 name = "consumer_extern_propagation"
 harness = false
 
+[[bench]]
+name = "checkout_macro_deps"
+harness = false
+
 [lints]
 workspace = true
