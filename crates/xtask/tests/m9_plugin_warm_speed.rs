@@ -52,10 +52,21 @@ fn warm_corpus(dir: &Path) -> Vec<String> {
         .status()
         .expect("the lockfile resolves");
     assert!(generated.success(), "the corpus lockfile resolves");
-    xtask::corpus::Package::dag(&spec)
+    let members: Vec<String> = xtask::corpus::Package::dag(&spec)
         .into_iter()
         .map(|package| package.name)
-        .collect()
+        .collect();
+    // The refused arm's still-refused shape (the W51 D-04 v2 note): the
+    // generated leaf's checked-add bodies COVER since W51, so the
+    // whole-crate fallback premise needs a body outside the grown subset —
+    // a `Div` body, refused with a recorded reason (R5: the growth never
+    // widens silently).
+    let leaf = members.last().expect("the corpus has a leaf");
+    let lib = dir.join(leaf).join("src").join("lib.rs");
+    let mut source = std::fs::read_to_string(&lib).expect("the leaf source reads");
+    source.push_str("\npub fn refused_by_design(a: u64, b: u64) -> u64 {\n    a / b\n}\n");
+    std::fs::write(&lib, source).expect("the refused body writes");
+    members
 }
 
 /// The two-crate fixture whose LEAF body is inside the D-04 v1 subset:
@@ -342,9 +353,10 @@ fn a_covered_leaf_rides_forge_emit_and_a_refused_leaf_names_the_fallback() {
         "the coverage clause names the covered arm (every body emitted): {clause}"
     );
 
-    // The refused arm: the generated corpus's leaf carries a checked-add
-    // body the D-04 v1 subset refuses — the per-crate stock fallback is
-    // measured and named, never relabeled.
+    // The refused arm: the generated corpus's leaf carries a planted
+    // `Div` body the D-04 v2 subset refuses (the leaf's checked-add
+    // bodies cover since W51 — `warm_corpus` plants the refused shape) —
+    // the per-crate stock fallback is measured and named, never relabeled.
     let refused_dir = scratch("refused");
     let members = warm_corpus(&refused_dir);
     let refused = probe_warm_edit(&plugin_opts(
