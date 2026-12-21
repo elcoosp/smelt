@@ -1,0 +1,72 @@
+error: failed to create directory `/home/z/my-project/smelt/target/debug/build/smelt/d710720adeacb0f9/out`
+
+Caused by:
+  No space left on device (os error 28)
+CLI_RC=101
+   Compiling smelt-driver v1.0.0 (/home/z/my-project/smelt/crates/smelt-driver)
+   Compiling smelt v1.0.0 (/home/z/my-project/smelt/crates/smelt)
+    Finished `test` profile [unoptimized + partial debuginfo] target(s) in 12.13s
+     Running unittests src/lib.rs (target/debug/build/smelt/2b5715e5680c5b0c/out/smelt-2b5715e5680c5b0c)
+
+running 20 tests
+test cli::tests::build_takes_exactly_the_release_flag ... ok
+test cli::tests::build_takes_the_no_plugin_escape ... ok
+test cli::tests::commands_without_positionals_refuse_arguments ... ok
+test cli::tests::du_refuses_a_second_positional ... ok
+test cli::tests::du_takes_the_optional_dir ... ok
+test cli::tests::empty_and_unknown_are_errors ... ok
+test cli::tests::help_wins_wherever_it_appears ... ok
+test cli::tests::json_parses_on_the_contract_s_three_commands ... ok
+test cli::tests::json_refuses_off_the_contract_surface_and_on_a_repeat ... ok
+test cli::tests::roadmap_rows_match_the_4_2_table ... ok
+test cli::tests::why_takes_the_optional_package ... ok
+test gc::tests::a_corruption_through_the_driver_edge_still_reports_corruption ... ok
+test gc::tests::a_typed_store_error_classified_by_the_store_itself ... ok
+test json::tests::objects_render_in_field_order_and_round_trip ... ok
+test json::tests::parse_errors_carry_the_byte_offset ... ok
+test json::tests::every_schema_command_covers_its_emitters_field_set ... ok
+test json::tests::strings_escape_and_round_trip ... ok
+test json::tests::surrogate_pairs_round_trip ... ok
+test json::tests::the_du_object_matches_the_text_report_numbers ... ok
+test json::tests::schema_parse_and_validate ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/smelt/8fd3d848caaecf2c/out/smelt-8fd3d848caaecf2c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cli_json.rs (target/debug/build/smelt/3882b5e2fe862127/out/cli_json-3882b5e2fe862127)
+
+running 7 tests
+test a_drifted_object_fails_validation ... ok
+test build_json_emits_one_schema_valid_object_through_real_workers ... FAILED
+test du_json_emits_one_schema_valid_object ... ok
+test json_is_a_usage_error_off_the_contract_surface ... ok
+test the_schema_file_and_the_embedded_text_cannot_drift ... ok
+test build_release_json_emits_the_export_fields ... ok
+test why_json_emits_one_schema_valid_object ... ok
+
+failures:
+
+---- build_json_emits_one_schema_valid_object_through_real_workers stdout ----
+
+thread 'build_json_emits_one_schema_valid_object_through_real_workers' (14824) panicked at crates/smelt/tests/cli_json.rs:169:5:
+assertion `left == right` failed: build --json failed:     Blocking waiting for file lock on package cache
+    Finished `dev` profile [unoptimized + partial debuginfo] target(s) in 0.04s
+error: driver I/O failed: the worker process failed to spawn: No such file or directory (os error 2)
+
+  left: Some(1)
+ right: Some(0)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    build_json_emits_one_schema_valid_object_through_real_workers
+
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.69s
+
+error: test failed, to rerun pass `-p smelt --test cli_json`
+CLI_RC=101
