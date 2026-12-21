@@ -1,0 +1,677 @@
+   Compiling libc v0.2.191
+   Compiling proc-macro2 v1.0.107
+   Compiling find-msvc-tools v0.1.17
+   Compiling shlex v2.0.1
+   Compiling version_check v0.9.5
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling jobserver v0.1.35
+   Compiling cc v1.13.0
+   Compiling generic-array v0.14.7
+   Compiling typenum v1.20.1
+   Compiling pkg-config v0.3.34
+   Compiling rustversion v1.0.23
+   Compiling zstd-sys v2.2.0+zstd.1.6.0
+   Compiling semver v1.0.28
+   Compiling serde_core v1.0.229
+   Compiling rustc_version v0.4.1
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling cfg-if v1.0.5
+   Compiling digest v0.10.7
+   Compiling constant_time_eq v0.6.2
+   Compiling curve25519-dalek v4.1.3
+   Compiling syn v2.0.119
+   Compiling cpufeatures v0.2.17
+   Compiling zstd-safe v8.4.0
+   Compiling curve25519-dalek-derive v0.1.1
+   Compiling blake3 v1.8.9
+   Compiling syn v3.0.10
+   Compiling signature v2.2.0
+   Compiling subtle v2.6.1
+   Compiling zeroize v1.9.2
+   Compiling winnow v1.0.5
+   Compiling toml_parser v1.1.7+spec-1.1.0
+   Compiling bytemuck_derive v1.12.1
+   Compiling ed25519 v2.2.3
+   Compiling sha2 v0.10.9
+   Compiling serde_spanned v1.1.3
+   Compiling toml_datetime v0.7.5+spec-1.1.0
+   Compiling arrayvec v0.7.9
+   Compiling toml_writer v1.2.0+spec-1.1.0
+   Compiling cpufeatures v0.3.1
+   Compiling winnow v0.7.15
+   Compiling ed25519-dalek v2.2.0
+   Compiling zstd v0.14.5
+   Compiling bytemuck v1.25.2
+   Compiling toml v0.9.12+spec-1.1.0
+   Compiling smelt-cas v1.0.0 (/home/z/my-project/smelt/crates/smelt-cas)
+    Finished `test` profile [unoptimized + partial debuginfo] target(s) in 32.56s
+     Running unittests src/lib.rs (target/debug/build/smelt-cas/f9e148416d483eb1/out/smelt_cas-f9e148416d483eb1)
+
+running 100 tests
+test bounds::tests::at_budget_is_clean ... ok
+test bounds::tests::bounds_key_is_stable_and_discriminating ... ok
+test bounds::tests::drive_bounds_agrees_with_the_fixture_on_empty_input ... ok
+test bounds::tests::the_last_duplicate_reading_is_checked ... ok
+test bounds::tests::the_class_gate_refuses_the_forged_dev_green ... ok
+test bounds::tests::the_planted_control_is_caught ... ok
+test bounds::tests::tolerance_math_is_exact ... ok
+test bounds::tests::unmeasured_rows_fail_the_gate ... ok
+test chunk::tests::empty_input_yields_no_chunks ... ok
+test chunk::tests::small_input_is_one_chunk ... ok
+test cold::tests::a_claimed_raw_length_must_match_the_frame ... ok
+test cold::tests::a_corrupted_frame_is_an_error ... ok
+test cold::tests::a_raw_payload_is_not_a_cold_frame ... ok
+test cold::tests::compressible_payloads_shrink_and_round_trip ... ok
+test cold::tests::empty_and_odd_payloads_round_trip ... ok
+test content_key::tests::identical_inputs_are_stable_across_calls ... ok
+test content_key::tests::tier_and_target_round_trip_through_their_codes ... ok
+test crc::tests::checks_the_castagnoli_vector ... ok
+test crc::tests::empty_input_is_zero ... ok
+test crc::tests::hardware_path_matches_software_reference ... ok
+test crc::tests::software_folds_match_their_definition ... ok
+test crc::tests::split_parts_match_the_joined_buffer ... ok
+test du::tests::a_hardlinked_clone_claims_nothing ... ok
+test du::tests::a_reflinked_extent_is_counted_once ... ok
+test du::tests::holes_and_tail_beyond_the_size_are_sparse ... ok
+test du::tests::the_savings_decompose_exactly ... ok
+test du::tests::the_stat_floor_falls_back_cleanly ... ok
+test du::tests::unique_files_claim_their_extents_on_disk ... ok
+test engine::delta_commit_tests::a_delta_commit_appends_only_the_staged_records ... ok
+test engine::delta_commit_tests::a_duplicate_segment_never_blinds_records_committed_after_the_original ... ok
+test engine::delta_commit_tests::a_no_change_commit_still_appends_nothing ... ok
+test engine::delta_commit_tests::a_restated_key_serves_the_delta_copy ... ok
+test error::tests::refusals_that_served_no_corrupt_bytes_are_not_corruption ... ok
+test error::tests::the_corruption_class_is_exactly_the_torn_and_inconsistent_set ... ok
+test filemap::tests::a_stale_writer_s_commit_never_erases_a_concurrent_restated_record ... ok
+test chunk::tests::chunks_tile_the_buffer_and_respect_bounds ... ok
+test filemap::tests::two_writers_do_not_lose_each_others_records ... ok
+test format::tests::place_round_trip ... ok
+test format::tests::prefix_follows_lexicographic_order ... ok
+test format::tests::slot_round_trip_rejects_a_flipped_checksum ... ok
+test identity::tests::the_diff_names_exactly_the_changed_keys ... ok
+test identity::tests::the_record_address_is_per_crate ... ok
+test filemap::tests::a_watermarked_writer_adopts_only_the_grown_tail ... ok
+test identity::tests::the_record_sorts_dedups_and_round_trips ... ok
+test index::tests::empty_index_misses ... ok
+test index::tests::finds_every_present_key_and_rejects_gaps ... ok
+test ingot::tests::add_and_ldr_pack_their_immediates ... ok
+test ingot::tests::adrp_base_word_matches_plan ... ok
+test ingot::tests::bl_and_b_encode_signed_offsets ... ok
+test ingot::tests::br_packs_register ... ok
+test ingot::tests::duplicate_code_off_is_rejected ... ok
+test ingot::tests::from_bytes_rejects_truncated_and_bad_magic ... ok
+test ingot::tests::ingot_index_round_trips_sorted_and_domain_separated ... ok
+test ingot::tests::ingot_round_trips ... ok
+test ingot::tests::relocs_must_be_sorted_and_unique_by_code_off ... ok
+test ingot::tests::x86_64_call_and_load_rip_match_plan ... ok
+test lease::tests::a_lease_refuses_wrong_magic_pid_or_framing ... ok
+test lease::tests::a_lease_round_trips_through_its_file_bytes ... ok
+test lease::tests::the_planted_control_a_stale_lease_must_not_protect ... ok
+test lease::tests::the_scan_buckets_live_stale_and_refused ... ok
+test lease::tests::unify_folds_every_live_lease_into_the_roots ... ok
+test metadata::tests::the_metadata_key_domain_is_path_stable_and_alias_free ... ok
+test release::tests::header_is_sixty_four_bytes_with_pinned_offsets ... ok
+test release::tests::uuid_of_is_stable_and_domain_separated ... ok
+test remote::tests::a_content_addressed_push_checks_its_key ... ok
+test remote::tests::a_duplicate_key_is_a_conflict ... ok
+test remote::tests::a_signed_statement_refuses_every_tampered_byte ... ok
+test remote::tests::fetch_refuses_a_range_outside_the_signed_index_span ... ok
+test remote::tests::sampled_recompute_never_panics_on_zero ... ok
+test remote::tests::check_shard_pins_the_whole_payload_against_the_signed_digest ... ok
+test remote::tests::the_scan_refuses_a_root_at_any_position ... ok
+test segment::tests::round_trip_one_record ... ok
+test selection::tests::changed_names_old_and_new_code_identities ... ok
+test selection::tests::decode_rejects_unsorted_maps ... ok
+test selection::tests::the_binding_diff_names_exactly_the_changed_keys ... ok
+test selection::tests::the_postings_answer_the_intersection ... ok
+test selection::tests::the_record_addresses_are_per_crate_and_per_item ... ok
+test selection::tests::the_record_sorts_folds_and_round_trips ... ok
+test selection::tests::the_selection_tag_is_the_format_reserves_it ... ok
+test session_clock::tests::the_clock_file_round_trips_rows_in_recorded_order ... ok
+test speculate::tests::a_session_needs_exactly_the_four_stages ... ok
+test speculate::tests::cancellation_counts_are_exact ... ok
+test speculate::tests::honest_fixtures_are_clean ... ok
+test speculate::tests::planted_controls_are_caught ... ok
+test speculate::tests::speculation_key_is_stable_and_distinct ... ok
+test stats::tests::snapshot_covers_the_phases_it_counted_and_resets ... ok
+test testsel::tests::decode_rejects_unsorted_test_keys ... ok
+test testsel::tests::encode_round_trips ... ok
+test testsel::tests::record_folds_duplicate_pairs ... ok
+test watch::tests::a_watcher_that_cannot_watch_admits_history_is_lost ... ok
+test watch::tests::certificate_decode_rejects_bad_magic ... ok
+test watch::tests::certificate_decode_rejects_truncated ... ok
+test watch::tests::certificate_key_is_stable_and_distinct ... ok
+test watch::tests::certificate_round_trips ... ok
+test why::tests::decode_rejects_unsorted_keys ... ok
+test why::tests::encode_round_trips ... ok
+test why::tests::explain_marks_only_the_groups_that_changed ... ok
+test why::tests::push_all_builds_the_same_sorted_set_as_push ... ok
+test why::tests::push_keeps_each_group_sorted_and_deduped ... ok
+test remote::tests::the_oracle_catches_only_the_planted_bugs ... ok
+
+test result: ok. 100 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/build_script_rerun.rs (target/debug/build/smelt-cas/325e38e35be6c604/out/build_script_rerun-325e38e35be6c604)
+
+running 6 tests
+test a_stale_reuse_is_caught ... ok
+test a_changed_env_declaration_reruns_and_explains_itself ... ok
+test an_unjoined_out_dir_is_caught ... ok
+test the_declared_files_and_env_are_keyed ... ok
+test the_out_dir_joins_the_reading_crate_key ... ok
+test outputs_are_cached_by_content ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cargo_ingest.rs (target/debug/build/smelt-cas/4e004a7658de9c07/out/cargo_ingest-4e004a7658de9c07)
+
+running 9 tests
+test dependency_missing_from_lock_errors ... ok
+test features_fold_into_unit_identity ... ok
+test graph_encodes_and_stores_deterministically ... ok
+test sched_consumes_the_ingested_adjacency ... ok
+test the_lib_path_override_rides_the_target_spec ... ok
+test parse_by_content_not_by_formatting ... ok
+test the_proc_macro_flag_rides_the_lib_spec ... ok
+test the_manifest_edition_folds_into_the_unit_identity ... ok
+test unit_dag_spans_package_profile_target ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/cold_tier.rs (target/debug/build/smelt-cas/911ecf4050fc778f/out/cold_tier-911ecf4050fc778f)
+
+running 3 tests
+test cold_records_round_trip_through_the_shard ... ok
+test the_cold_wire_self_describes_its_raw_length ... ok
+test a_tampered_cold_frame_is_never_served ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/feature_resolution.rs (target/debug/build/smelt-cas/619c8af6f2628138/out/feature_resolution-619c8af6f2628138)
+
+running 7 tests
+test a_disabled_optional_dependency_gates_no_edge ... ok
+test a_feature_flip_moves_exactly_the_reach_of_the_closure ... ok
+test dep_syntax_suppresses_the_implicit_feature_and_naming_it_creates_it ... ok
+test required_features_skip_targets_when_disabled ... ok
+test the_closure_resolves_optional_default_and_cross_package_features ... ok
+test unknown_feature_references_refuse ... ok
+test weak_dep_syntax_requests_only_when_the_dependency_is_enabled ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m0_core.rs (target/debug/build/smelt-cas/98f66b20edf76c35/out/m0_core-98f66b20edf76c35)
+
+running 7 tests
+test byte_identical_reopen_uses_the_index_probe ... ok
+test durability_oracle_is_clean_when_crc_is_on ... ok
+test file_backed_store_reopens_byte_identical ... ok
+test planted_slot_crc_skip_is_caught_as_wrong_bytes ... ok
+test reference_model_mirrors_the_committed_store ... ok
+test seal_blocks_further_commits ... ok
+test compaction_preserves_every_committed_key ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m1_chunk_restore_du.rs (target/debug/build/smelt-cas/467b5f0f7452b210/out/m1_chunk_restore_du-467b5f0f7452b210)
+
+running 6 tests
+test du_counts_a_hardlinked_clone_once ... ok
+test du_counts_a_reflinked_clone_once_when_supported ... ok
+test du_reports_logical_on_disk_and_file_count ... ok
+test du_splits_savings_into_sparse_and_shared_extents ... ok
+test restore_preserves_exec_bit_across_every_method ... ok
+test chunks_tile_respect_bounds_and_share_near_duplicates ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m2_content_key.rs (target/debug/build/smelt-cas/bb945c5e13258292/out/m2_content_key-bb945c5e13258292)
+
+running 5 tests
+test compile_key_is_deterministic ... ok
+test compile_key_matches_the_plan_formula ... ok
+test cross_tier_and_cross_target_keys_never_collide ... ok
+test the_domain_label_is_load_bearing ... ok
+test each_plan_dimension_discriminates_the_key ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m2_fallback.rs (target/debug/build/smelt-cas/fe60efbe6eae0f92/out/m2_fallback-fe60efbe6eae0f92)
+
+running 6 tests
+test a_malformed_record_is_an_error_never_silent_bytes ... ok
+test a_stock_unit_never_carries_a_forge_ingot ... ok
+test an_unrecorded_fallback_is_caught ... ok
+test every_failing_crate_is_reassigned_and_reinvoked ... ok
+test fallback_fires_correctly_for_the_failed_crate ... ok
+test the_fallback_record_is_a_committed_cas_record ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m2_fileloader.rs (target/debug/build/smelt-cas/bf9ef1c6d18ec92e/out/m2_fileloader-bf9ef1c6d18ec92e)
+
+running 6 tests
+test an_uncommitted_or_unknown_source_is_an_error_never_silent_bytes ... ok
+test every_served_read_is_recorded_in_the_source_read_list ... ok
+test read_file_and_read_binary_file_serve_identical_arena_bytes ... ok
+test served_source_bytes_come_from_the_arena_not_disk ... ok
+test the_file_loader_wires_through_a_trait_object_like_the_plan_config ... ok
+test the_durable_arena_serves_the_same_bytes_as_the_ram_arena ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m2_forge.rs (target/debug/build/smelt-cas/f4ee4694f6f91c77/out/m2_forge-f4ee4694f6f91c77)
+
+running 13 tests
+test branches_encode_position_independently ... ok
+test a_register_overwrite_is_caught ... ok
+test ssa_verification_catches_the_planted_bodies ... ok
+test regalloc_honors_liveness_and_pins_args ... ok
+test the_isel_subset_asserts_its_base_words ... ok
+test the_o0_pipeline_encodes_the_body_directly ... ok
+test the_report_reports_the_pipeline_facts ... ok
+test the_same_body_emits_byte_identical_ingots ... ok
+test the_ssa_ir_is_32_byte_instructions_with_u32_handles ... ok
+test the_x86_64_target_encodes_the_call_through_rip_rel ... ok
+test the_forged_ingot_links_into_the_image_and_publishes_through_the_got ... ok
+test the_x86_forged_ingot_links_and_the_call_is_patched_in_place ... ok
+test the_x86_forged_call_pair_executes_through_the_image ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m2_forge_passes.rs (target/debug/build/smelt-cas/473be7e4d1e2be78/out/m2_forge_passes-473be7e4d1e2be78)
+
+running 9 tests
+test bce_removes_provably_in_bounds_checks ... ok
+test cse_merges_duplicate_pure_insts_only ... ok
+test an_impure_merge_or_hoist_is_caught ... ok
+test inline_splices_the_callee_at_the_call_site ... ok
+test licm_hoists_loop_invariant_pure_insts ... ok
+test mem2reg_forwards_the_stored_value ... ok
+test the_pass_pipeline_runs_in_the_plan_order ... ok
+test the_pipeline_preserves_ssa_and_is_deterministic ... ok
+test the_wrong_order_and_skipped_pass_are_caught ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m2_incremental.rs (target/debug/build/smelt-cas/a6c92533fd759228/out/m2_incremental-a6c92533fd759228)
+
+running 7 tests
+test a_session_record_round_trips_through_its_wire_format ... ok
+test a_session_image_lives_in_the_arena_never_disk ... ok
+test a_warm_session_serves_while_its_inputs_are_still_committed ... ok
+test a_session_whose_inputs_left_the_generation_is_never_served ... ok
+test serving_a_session_records_its_inputs_in_the_read_list ... ok
+test the_session_seam_composes_with_the_loader_seams_it_consumes ... ok
+test the_oracle_catches_a_served_stale_session_and_a_lost_warm_one ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m2_jobserver.rs (target/debug/build/smelt-cas/c29e86e295c5e6a1/out/m2_jobserver-c29e86e295c5e6a1)
+
+running 8 tests
+test capped_acquires_never_oversubscribe_the_budget ... ok
+test an_acquire_larger_than_the_cap_is_never_granted ... ok
+test live_grant_drop_releases_the_tokens ... ok
+test live_requests_over_the_cap_return_without_blocking ... ok
+test phantom_release_and_double_hold_are_flagged ... ok
+test live_semaphore_caps_concurrent_holders ... ok
+test planted_uncapped_oversubscription_is_caught ... ok
+test queued_acquire_is_granted_as_soon_as_a_release_frees_room ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m2_metadata.rs (target/debug/build/smelt-cas/996908ea1f65659a/out/m2_metadata-996908ea1f65659a)
+
+running 7 tests
+test an_uncommitted_or_unknown_metadata_path_is_an_error_never_silent_bytes ... ok
+test a_target_is_part_of_the_registration_key ... ok
+test every_served_read_is_recorded_in_the_deps_read_list ... ok
+test rlib_and_dylib_reads_serve_identical_arena_bytes ... ok
+test rlib_metadata_bytes_come_from_the_cas_mapping_not_disk ... ok
+test the_metadata_loader_wires_through_a_boxed_trait_object_like_the_plan_config ... ok
+test the_durable_arena_serves_the_same_metadata_bytes_as_the_ram_arena ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m2_sched.rs (target/debug/build/smelt-cas/bdb982004ac7b33a/out/m2_sched-bdb982004ac7b33a)
+
+running 7 tests
+test a_wide_fanout_never_stalls_or_deadlocks ... ok
+test crash_discards_partial_output_and_reschedules ... ok
+test fe_gates_on_metadata_never_on_codegen ... ok
+test fe_runs_on_p_cores_and_cg_on_e_cores ... ok
+test planted_partial_visible_is_caught ... ok
+test a_gate_cycle_stalls_instead_of_hanging ... ok
+test planted_wrong_edge_loses_the_overlap_and_is_caught ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m2_why.rs (target/debug/build/smelt-cas/9c831af74669b4b1/out/m2_why-9c831af74669b4b1)
+
+running 4 tests
+test explain_reports_an_absent_read_list_as_not_found ... ok
+test a_clean_rerun_reports_no_changes ... ok
+test explain_reports_changed_groups_and_specific_digests ... ok
+test read_list_round_trips_through_the_store ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m3_image.rs (target/debug/build/smelt-cas/73721c916b0fff15/out/m3_image-73721c916b0fff15)
+
+running 4 tests
+test ingot_header_and_reloc_have_the_plan_layout ... ok
+test aarch64_encoders_match_the_plan_base_words ... ok
+test x86_64_encoders_match_the_plan_byte_layout ... ok
+test ingot_round_trips_through_the_cas_under_its_compile_key ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m3_image_runtime.rs (target/debug/build/smelt-cas/b303a6a0ebd24011/out/m3_image_runtime-b303a6a0ebd24011)
+
+running 12 tests
+test aarch64_call_and_got_relocs_patch_the_plan_trampolines ... ok
+test hot_patch_of_an_unbound_symbol_reports_conflict ... ok
+test hot_patch_publishes_a_fresh_slot_and_callers_follow_the_got ... ok
+test hot_patch_soundness_schedule_is_clean ... ok
+test image_layout_reproduces_the_plan_dev_table ... ok
+test ldr_lit_has_no_plan_encoder_and_is_rejected ... ok
+test concurrent_reader_never_observes_a_half_patched_function ... ok
+test link_copies_code_and_publishes_the_entry_through_the_got ... ok
+test planted_publish_reorder_is_caught_as_wrong_bytes ... ok
+test region_exhaustion_reports_full ... ok
+test run_output_equals_build_output_for_a_fixture ... ok
+test x86_64_rip_rel_patches_the_plan_call_encoding ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m3_macos_plan.rs (target/debug/build/smelt-cas/e8af427b88c83200/out/m3_macos_plan-e8af427b88c83200)
+
+running 9 tests
+test a_signed_launch_runs_and_honest_failures_are_reported ... ok
+test a_skipped_codesign_is_reported_never_silently_run ... ok
+test an_amfi_refusal_is_classified_not_silently_copied ... ok
+test an_empty_alias_request_is_refused ... ok
+test the_alias_audit_catches_the_planted_cow_alias ... ok
+test the_alias_plan_shares_the_rx_view_s_physical_pages ... ok
+test an_unrounded_alias_request_is_refused ... ok
+test the_page_rounding_the_real_edge_consumes_is_upward_only ... ok
+test the_signing_plan_carries_the_2_5_2_steps ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m3_relayout.rs (target/debug/build/smelt-cas/2e23b57b7daeaedd/out/m3_relayout-2e23b57b7daeaedd)
+
+running 4 tests
+test a_relocated_call_site_is_repatched_against_its_new_address ... ok
+test a_stale_relayout_publish_is_caught ... ok
+test slot_exhaustion_relayouts_and_every_symbol_serves_its_version ... ok
+test the_relayout_schedule_drives_clean ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m3_sync_core.rs (target/debug/build/smelt-cas/9a02cb48512e346a/out/m3_sync_core-9a02cb48512e346a)
+
+running 5 tests
+test every_honest_publish_journals_the_sync_core_step ... ok
+test a_publish_that_skips_the_sync_core_step_is_caught ... ok
+test the_oracle_flag_comes_only_from_the_unsynced_lever ... ok
+test the_soundness_oracle_holds_every_honest_publish_to_the_step ... ok
+test the_sync_core_probe_is_stable_per_process ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m3_unwind_stackmap.rs (target/debug/build/smelt-cas/9d9ca9ae5e735dff/out/m3_unwind_stackmap-9d9ca9ae5e735dff)
+
+running 5 tests
+test a_nontiling_record_is_rejected ... ok
+test the_dev_plan_reproduces_the_251_region_table ... ok
+test the_link_registers_unwind_and_stackmap_per_version ... ok
+test an_exhausted_unwind_region_reports_full ... ok
+test the_record_carries_unwind_and_stackmap_in_the_plan_tiling ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m4_gc.rs (target/debug/build/smelt-cas/99475771fc90b2b1/out/m4_gc-99475771fc90b2b1)
+
+running 10 tests
+test collect_on_an_empty_store_is_a_noop ... ok
+test a_root_missing_from_the_store_reports_not_found ... ok
+test collect_reports_counts_and_reclaims_history ... ok
+test every_root_kind_expands_to_its_records ... ok
+test reap_unlinks_retired_segments_after_the_grace_period ... ok
+test gc_schedule_is_clean_and_the_planted_omission_is_caught ... ok
+test roots_scoped_collect_keeps_only_reachable ... ok
+test the_collect_schedule_plants_no_violations_itself ... ok
+test tiered_merge_folds_g_per_tier_up_to_k ... ok
+test watermark_high_low_gates_collection ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m4_incremental_export.rs (target/debug/build/smelt-cas/b4c291b994116a63/out/m4_incremental_export-b4c291b994116a63)
+
+running 6 tests
+test a_missing_prev_reports_the_filesystem_error ... ok
+test a_skipped_page_is_caught_before_the_image_is_served ... ok
+test an_unchanged_next_patches_zero_pages ... ok
+test grown_and_shrunk_nexts_hold_byte_identity ... ok
+test the_exported_image_reopens_through_the_format ... ok
+test the_incremental_export_reproduces_the_cold_image ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m4_release.rs (target/debug/build/smelt-cas/650c3ac6d659c834/out/m4_release-650c3ac6d659c834)
+
+running 11 tests
+test compact_layout_sorts_ingots_by_content_hash ... ok
+test build_twice_yields_byte_identical_images ... ok
+test content_uuid_discriminates_ingot_sets ... ok
+test cross_host_layout_is_insertion_order_invariant ... ok
+test release_reports_a_missing_ingot_as_not_found ... ok
+test release_round_trips_through_its_own_bytes ... ok
+test release_rejects_a_non_ingot_record ... ok
+test release_round_trips_through_the_store ... ok
+test the_record_walk_carries_the_unwind_section ... ok
+test the_release_body_parses_into_vouched_ingots ... ok
+test the_cold_export_writes_one_pwritev_pass_and_verifies ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m5_remote_cas.rs (target/debug/build/smelt-cas/55991e05e2086898/out/m5_remote_cas-55991e05e2086898)
+
+running 10 tests
+test a_remote_hit_is_verified_by_sampled_recompute ... ok
+test fetched_bytes_match_the_publishing_store ... ok
+test sampled_recompute_selects_deterministically ... ok
+test an_expired_statement_is_refused_before_any_fetch ... ok
+test the_machine_path_scan_blocks_publish ... ok
+test the_signature_binds_every_d06_header_field ... ok
+test the_statement_encoding_is_deterministic ... ok
+test the_statement_is_verified_before_any_payload_is_read ... ok
+test the_statement_verifies_under_the_publishers_public_key_only ... ok
+test the_durability_oracle_runs_honest_and_catches_both_planted_bugs ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/m5_remote_net.rs (target/debug/build/smelt-cas/c2b48770927876ed/out/m5_remote_net-c2b48770927876ed)
+
+running 6 tests
+test a_network_fetch_serves_the_signed_record_over_one_range_read ... ok
+test a_lying_publisher_is_caught_by_sampled_recompute_over_the_wire ... ok
+test the_in_memory_range_reader_matches_the_slice_fetch ... ok
+test an_expired_statement_is_refused_at_connect_before_any_fetch ... ok
+test the_machine_path_scan_blocks_publish_before_the_server_sees_it ... ok
+test the_statement_verifies_over_the_wire_before_any_payload_is_fetched ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/m5_test_selection.rs (target/debug/build/smelt-cas/4c824644c5b1a37b/out/m5_test_selection-4c824644c5b1a37b)
+
+running 6 tests
+test code_id_round_trips_through_its_bytes ... ok
+test a_changed_code_no_test_entered_selects_nothing ... ok
+test only_tests_entering_a_changed_code_identity_rerun ... ok
+test select_reports_absent_postings_as_not_found ... ok
+test selection_deduplicates_tests_entering_many_changed_codes ... ok
+test postings_round_trip_through_the_store ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m6_bounds.rs (target/debug/build/smelt-cas/8f792085364d6b98/out/m6_bounds-8f792085364d6b98)
+
+running 14 tests
+test an_unmeasured_bound_is_flagged ... ok
+test a_dev_sandbox_run_never_claims_launch_green ... ok
+test budgets_match_the_plan_table ... ok
+test duplicate_measurements_resolve_to_the_last_one ... ok
+test every_bound_measured_within_ten_percent_passes ... ok
+test exactly_ten_percent_over_the_bound_passes ... ok
+test faster_than_budget_is_never_a_violation ... ok
+test more_than_ten_percent_over_the_bound_is_caught ... ok
+test planted_over_budget_is_caught_and_the_honest_fixture_is_clean ... ok
+test runner_classes_match_the_plan_names_and_gate_rule ... ok
+test the_dev_verdict_still_carries_the_row_facts ... ok
+test the_launch_gate_composes_over_drive_bounds ... ok
+test the_launch_gates_hard_limits_are_enforced ... ok
+test the_ref_mac_class_binds_the_gate ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m6_speculate.rs (target/debug/build/smelt-cas/0a13088153fcf6cb/out/m6_speculate-0a13088153fcf6cb)
+
+running 13 tests
+test a_save_on_one_crate_does_not_cancel_another_crate_session ... ok
+test a_stale_completed_session_is_never_served ... ok
+test build_does_not_wait_for_in_flight_speculation ... ok
+test build_serves_the_completed_speculation ... ok
+test fresh_speculation_is_committed_as_metadata_and_stale_is_not ... ok
+test newer_save_cancels_in_flight_speculation ... ok
+test planted_rebuild_is_caught ... ok
+test planted_stale_serve_is_caught ... ok
+test reports_carry_the_schedule_shape ... ok
+test the_head_names_the_freshest_record_under_its_own_domain ... ok
+test speculation_completes_after_exactly_four_stages ... ok
+test unmapped_save_is_flagged ... ok
+test the_record_round_trips_with_the_evidence_the_gate_vouches ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m6_watch.rs (target/debug/build/smelt-cas/f57aae0f0d3f51d3/out/m6_watch-f57aae0f0d3f51d3)
+
+running 5 tests
+test certificate_round_trips_through_the_cas ... ok
+test no_op_path_compares_generation_against_the_certificate ... ok
+test watcher_overflow_sets_history_lost ... ok
+test watcher_reports_the_changed_path ... ok
+test watcher_increments_generation_per_close_write ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/m6_watch_macos.rs (target/debug/build/smelt-cas/87127b2cd7fe6d30/out/m6_watch_macos-87127b2cd7fe6d30)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m6_watch_macos_plan.rs (target/debug/build/smelt-cas/d0cf5bd505ec3538/out/m6_watch_macos_plan-d0cf5bd505ec3538)
+
+running 8 tests
+test a_registration_error_refuses_the_watch ... ok
+test a_quiet_fflags_serves_no_decision ... ok
+test an_unwatched_ident_serves_no_decision ... ok
+test the_decode_maps_a_save_to_the_watched_path ... ok
+test the_decode_maps_a_vanish_to_history_lost ... ok
+test the_decode_serves_the_save_before_its_vanish ... ok
+test the_kqueue_registration_watches_vnode_write_events ... ok
+test the_o_evtonly_open_reads_nothing_writes_nothing ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m6_watch_sweep.rs (target/debug/build/smelt-cas/bd78ab0f09ce5a1e/out/m6_watch_sweep-bd78ab0f09ce5a1e)
+
+running 4 tests
+test the_planted_stat_only_sweep_misses_the_racy_save_and_is_caught ... ok
+test a_stat_only_decision_is_counted_never_vouched ... ok
+test the_sweep_schedule_fixture_is_clean ... ok
+test the_sweep_surfaces_exactly_what_the_events_lost ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/m9_warm_path_reuse.rs (target/debug/build/smelt-cas/20fdac8b17fcded5/out/m9_warm_path_reuse-20fdac8b17fcded5)
+
+running 7 tests
+test a_commit_without_new_records_bumps_no_segment ... ok
+test a_torn_record_never_serves_bytes_even_with_the_cached_tip ... ok
+test a_flush_without_staged_records_never_rereads_or_rewrites ... ok
+test a_torn_slot_is_never_served_past_the_cached_tip ... ok
+test the_memory_store_shares_the_commit_rules ... ok
+test the_mapped_store_commits_nothing_when_nothing_changed ... ok
+test the_tip_is_parsed_once_per_commit_not_once_per_lookup ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mmap_arena.rs (target/debug/build/smelt-cas/9e8a21c0af5a6dc2/out/mmap_arena-9e8a21c0af5a6dc2)
+
+running 3 tests
+test a_torn_slot_rolls_back_to_the_prior_generation ... ok
+test one_mapping_serves_commit_flush_and_reopen ... ok
+test open_ftruncates_a_short_file_to_the_cas_size ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/native_cache.rs (target/debug/build/smelt-cas/61a2c1285cc0f03b/out/native_cache-61a2c1285cc0f03b)
+
+running 7 tests
+test a_missing_link_input_is_caught ... ok
+test a_hardlinked_restore_is_caught ... ok
+test a_stale_reuse_is_caught ... ok
+test the_compiler_flags_and_source_are_keyed ... ok
+test the_linker_stage_pulls_a_committed_record ... ok
+test the_object_record_is_content_addressed_in_the_same_cas ... ok
+test cross_filesystem_restores_copy_never_hardlink ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/refinement.rs (target/debug/build/smelt-cas/d0cc702e32657a37/out/refinement-d0cc702e32657a37)
+
+running 3 tests
+test incremental_commits_equal_the_from_scratch_tip ... ok
+test refinement_holds_on_the_file_backend ... ok
+test refinement_holds_on_the_mapped_backend ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/sandbox_reads.rs (target/debug/build/smelt-cas/5a3dc343f334a270/out/sandbox_reads-5a3dc343f334a270)
+
+running 7 tests
+test a_content_keyed_manifest_reader_is_caught ... ok
+test a_failing_proc_macro_falls_back_and_is_recorded ... ok
+test a_read_served_but_not_recorded_is_caught ... ok
+test a_manifest_reading_macro_is_keyed_checkout_local ... ok
+test every_recorded_read_becomes_part_of_the_result_key ... ok
+test the_expansion_is_stored_under_its_result_key ... ok
+test the_recorded_ledger_explains_the_rerun ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/test_exec.rs (target/debug/build/smelt-cas/f97b4e128a9a3ea2/out/test_exec-f97b4e128a9a3ea2)
+
+running 6 tests
+test fork_server_runs_one_test_per_process ... ok
+test reused_process_attempts_are_untrusted ... ok
+test result_records_key_tuple_and_round_trip ... ok
+test same_inputs_same_stored_verdict ... ok
+test selection_feeds_the_executor ... ok
+test timeouts_retry_within_budget_then_record_timeout ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests smelt_cas
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+CAS_RC=0
