@@ -30,23 +30,34 @@
 //!   placeholders for unit values — by value, the width the type names,
 //!   sign- or zero-extended into the Forge word);
 //! * integer arithmetic `Add`/`Sub`/`Mul` and the `Lt` comparison — the
-//!   core's unchecked 64-bit word ops. Overflow-checked arithmetic
-//!   (`AddWithOverflow` and friends) and every other binop record a
-//!   fallback reason: the core's op set has no overflow or shift encodings
-//!   yet;
+//!   core's unchecked 64-bit word ops — plus the W51 D-04 v2 sub-order
+//!   (`docs/ARCHITECTURE.md` §5, Phase P10): the overflow-checked
+//!   `AddWithOverflow`/`SubWithOverflow`/`MulWithOverflow` — the tuple's
+//!   wrapping value rides the unchecked op, the machine's overflow flag
+//!   rides the core's new `AddOv`/`SubOv`/`MulOv` flag ops — the pure `^`
+//!   (`BitXr`, the corpus leaf's second-op bodies), and the overflow
+//!   `Assert` edge (the core's [`Op::Check`] guard on the flag word: trap
+//!   unless flag < 1). The stock panic-message call path stays outside the
+//!   mini-ABI, so an overflowing body TRAPS instead of printing "attempt
+//!   to add with overflow" — the deviation §5 W51 names for
+//!   maintainer review, never a silent wrap. Every other binop records a
+//!   fallback reason: the core's op set still has no overflow-neg, shift,
+//!   or divide encodings;
 //! * loads/stores through a pointer whose pointee is a word ([`Op::Load`]
 //!   / [`Op::Store`]); other pointee widths, and indexed places (arrays,
 //!   slices, fields — they need address arithmetic the core does not
 //!   encode), record fallback reasons;
 //! * control flow: `Return`, `Goto`, one-arm `SwitchInt` (the
 //!   zero-target branch, [`Op::Bz`], with the otherwise branch on the
-//!   physical fallthrough), bounds-check `Assert` (the core's
-//!   [`Op::Check`] guard, plan §2.4.3 "trap unless a < b"), direct `FnDef`
-//!   calls with zero to two word arguments and no cleanup unwind edge
-//!   (the call reserves the §2.5.3 GOT-trampoline span), and a trap for
-//!   `Unreachable`. Loops (a back edge makes the loop head a value join
-//!   and Forge SSA has no φ), multi-arm switches, drop glue, cleanup
-//!   unwind edges, inline asm, and tail calls record fallback reasons.
+//!   physical fallthrough), bounds-check and overflow `Assert` (the
+//!   core's [`Op::Check`] guard, plan §2.4.3 "trap unless a < b" — the
+//!   bounds shape on the index, the W51 overflow shape on the flag word),
+//!   direct `FnDef` calls with zero to two word arguments and no cleanup
+//!   unwind edge (the call reserves the §2.5.3 GOT-trampoline span), and a
+//!   trap for `Unreachable`. Loops (a back edge makes the loop head a
+//!   value join and Forge SSA has no φ), multi-arm switches, drop glue,
+//!   cleanup unwind edges, inline asm, and tail calls record fallback
+//!   reasons.
 //!
 //! Determinism (§3.6 invariant 3): the lowering reads no spans, no names
 //! for its *structure* (only the symbol id hashes the crate-qualified
@@ -320,6 +331,13 @@ struct Lowering<'tcx> {
     /// Current handle per local; `_0` (the return place) starts absent
     /// until its first assignment.
     current: BTreeMap<mir::Local, u32>,
+    /// The two SSA handles a W51 checked-op tuple names: the destination
+    /// local of an `AddWithOverflow`/`SubWithOverflow`/`MulWithOverflow`
+    /// assign maps to its (value, flag) handles — the `!(_N.1)` overflow
+    /// assert and the `(_N.0)` value read resolve through this map (the
+    /// shape the rustc 1.102 checked-op MIR emits: the tuple local is
+    /// never re-read whole, its fields are read inline).
+    tuple_parts: BTreeMap<(mir::Local, u8), u32>,
     /// The exit map of every emitted block, for the entry-map discipline.
     exits: BTreeMap<mir::BasicBlock, BTreeMap<mir::Local, u32>>,
     /// Predecessors per block, from every terminator's continuation.
@@ -390,6 +408,7 @@ impl<'tcx> Lowering<'tcx> {
             typing,
             body,
             current: BTreeMap::new(),
+            tuple_parts: BTreeMap::new(),
             exits: BTreeMap::new(),
             preds,
             order: Vec::new(),
@@ -595,12 +614,24 @@ impl<'tcx> Lowering<'tcx> {
     /// Emit one MIR statement (§2.4.3's input subset; the bookkeeping
     /// kinds are no-ops, everything else outside the subset errors).
     fn emit_statement(&mut self, statement: &mir::Statement<'tcx>) -> Result<(), String> {
-        use rustc_middle::mir::StatementKind;
+        use rustc_middle::mir::{BinOp, StatementKind};
         match &statement.kind {
             StatementKind::Assign(assign) => {
                 let (place, rvalue) = (&assign.0, &assign.1);
-                let handle = self.emit_rvalue(rvalue)?;
-                self.define(place, handle)?;
+                if let mir::Rvalue::BinaryOp(
+                    op @ (BinOp::AddWithOverflow | BinOp::SubWithOverflow | BinOp::MulWithOverflow),
+                    pair,
+                ) = rvalue
+                {
+                    // The W51 two-result path: the tuple's value and flag
+                    // handles mint here, the destination must stay a bare
+                    // local (the v1 assign rule), and the fields read
+                    // through `tuple_parts` below.
+                    self.emit_checked_binary(place, *op, pair)?;
+                } else {
+                    let handle = self.emit_rvalue(rvalue)?;
+                    self.define(place, handle)?;
+                }
             }
             StatementKind::StorageLive(_)
             | StatementKind::StorageDead(_)
@@ -650,10 +681,23 @@ impl<'tcx> Lowering<'tcx> {
             Rvalue::BinaryOp(BinOp::Add, pair) => self.emit_binary(pair, Op::Add),
             Rvalue::BinaryOp(BinOp::Sub, pair) => self.emit_binary(pair, Op::Sub),
             Rvalue::BinaryOp(BinOp::Mul, pair) => self.emit_binary(pair, Op::Mul),
+            Rvalue::BinaryOp(BinOp::BitXor, pair) => self.emit_binary(pair, Op::Xor),
             Rvalue::BinaryOp(BinOp::Lt, pair) => self.emit_binary(pair, Op::CmpLt),
+            // The checked ops mint their tuple handles through the
+            // statement path (the only shape rustc emits them in — a
+            // tuple-valued rvalue cannot feed an operand, so this arm
+            // answers honestly for any other context).
+            Rvalue::BinaryOp(
+                op @ (BinOp::AddWithOverflow | BinOp::SubWithOverflow | BinOp::MulWithOverflow),
+                _,
+            ) => Err(format!(
+                "the checked op `{op:?}` outside an assignment to a bare local is outside \
+                     the D-04 v2 subset: the tuple's value and flag handles mint at the \
+                     destination assign"
+            )),
             Rvalue::BinaryOp(op, _) => Err(format!(
-                "the binary op `{op:?}` is outside the D-04 v1 subset: the core encodes \
-                 Add/Sub/Mul/Lt (overflow-checked arithmetic grows by explicit sub-orders)"
+                "the binary op `{op:?}` is outside the D-04 v2 subset: the core encodes \
+                 Add/Sub/Mul/Xor/Lt (more arithmetic grows by explicit sub-orders)"
             )),
             Rvalue::UnaryOp(op, _) => Err(format!(
                 "the unary op `{op:?}` is outside the D-04 v1 subset"
@@ -681,10 +725,59 @@ impl<'tcx> Lowering<'tcx> {
             Op::Add => Inst::add(self.at, left, right),
             Op::Sub => Inst::sub(self.at, left, right),
             Op::Mul => Inst::mul(self.at, left, right),
+            Op::Xor => Inst::xor(self.at, left, right),
             Op::CmpLt => Inst::cmp_lt(self.at, left, right),
             _ => return Err("the op is not a Forge binary op".to_owned()),
         };
         Ok(self.out.push(inst))
+    }
+
+    /// Emit one W51 checked-op assign: the MIR `AddWithOverflow` family
+    /// names a `(T, bool)` tuple — the wrapping value and the overflow
+    /// flag — and rustc 1.102's shape reads the fields inline
+    /// (`!move (_N.1: bool)` in the assert, `move (_N.0: T)` at the value
+    /// use). The lowering mints BOTH handles at the assign: the value via
+    /// the unchecked word op (the same machine word the checked tuple's
+    /// `.0` carries) and the flag via the core's new `AddOv`/`SubOv`/
+    /// `MulOv` op (the machine's overflow condition folded into a 0/1
+    /// word). The destination must be a bare local — the v1 assign rule.
+    fn emit_checked_binary(
+        &mut self,
+        place: &mir::Place<'tcx>,
+        op: rustc_middle::mir::BinOp,
+        pair: &(mir::Operand<'tcx>, mir::Operand<'tcx>),
+    ) -> Result<(), String> {
+        use rustc_middle::mir::BinOp;
+        if !place.projection.is_empty() {
+            return Err(format!(
+                "the checked-op destination `{place:?}` is projected, outside the D-04 v2 \
+                 subset: the tuple mints its handles at a bare local"
+            ));
+        }
+        let left = self.emit_operand(&pair.0)?;
+        let right = self.emit_operand(&pair.1)?;
+        let (value_inst, flag_inst) = match op {
+            BinOp::AddWithOverflow => (
+                Inst::add(self.at, left, right),
+                Inst::add_ov(self.at, left, right),
+            ),
+            BinOp::SubWithOverflow => (
+                Inst::sub(self.at, left, right),
+                Inst::sub_ov(self.at, left, right),
+            ),
+            BinOp::MulWithOverflow => (
+                Inst::mul(self.at, left, right),
+                Inst::mul_ov(self.at, left, right),
+            ),
+            _ => return Err("the op is not a Forge checked binary op".to_owned()),
+        };
+        let value = self.out.push(value_inst);
+        let flag = self.out.push(flag_inst);
+        let local = place.local;
+        self.tuple_parts.insert((local, 0), value);
+        self.tuple_parts.insert((local, 1), flag);
+        self.current.insert(local, value);
+        Ok(())
     }
 
     /// Emit one operand: a bare local reads its current handle; one
@@ -709,6 +802,28 @@ impl<'tcx> Lowering<'tcx> {
                         ));
                     }
                     return Ok(self.out.push(Inst::load(self.at, pointer)));
+                }
+                // The W51 checked-op tuple fields: a checked assign
+                // recorded both handles at its bare-local destination, so
+                // the rustc 1.102 shape's inline `move (_N.0: T)` /
+                // `!move (_N.1: bool)` reads resolve here. Any other field
+                // (a struct field, an unwritten tuple) stays refused.
+                if place.projection.len() == 1
+                    && let ProjectionElem::Field(field, _) = place.projection[0]
+                {
+                    let index = field.as_usize();
+                    if index <= 1
+                        && let Some(&handle) = self
+                            .tuple_parts
+                            .get(&(place.local, u8::try_from(index).unwrap_or(u8::MAX)))
+                    {
+                        return Ok(handle);
+                    }
+                    return Err(format!(
+                        "the field projection `{place:?}` is outside the D-04 v2 subset: only \
+                         a checked-op tuple's `.0`/`.1` are readable, and only at the local \
+                         its assign minted"
+                    ));
                 }
                 Err(format!(
                     "the place `{place:?}` is outside the D-04 v1 subset: the core encodes \
@@ -782,15 +897,36 @@ impl<'tcx> Lowering<'tcx> {
                 ..
             } => self.emit_call(func, args, destination, *target, *unwind),
             TerminatorKind::Assert {
+                cond,
                 expected,
                 msg,
                 target,
                 ..
             } => {
                 let mir::AssertKind::BoundsCheck { len, index } = &**msg else {
+                    // The W51 overflow edge: rustc 1.102's checked-op
+                    // shape asserts `!move (_N.1: bool)` with the machine
+                    // flag in the condition operand — the core's Check
+                    // guard on the flag word (trap unless flag < 1, the
+                    // same contract the bounds check rides). The stock
+                    // panic message stays out: the trap is the §5 W51
+                    // named deviation, never a silent wrap.
+                    if let mir::AssertKind::Overflow(op, ..) = &**msg {
+                        if *expected {
+                            return Err(format!(
+                                "the overflow assert `{op:?}` whose success continues is \
+                                 outside the D-04 v2 subset (the checked shape asserts the \
+                                 flag and continues on its absence)"
+                            ));
+                        }
+                        let flag = self.emit_operand(cond)?;
+                        let one = self.out.push(Inst::const_(self.at, 1));
+                        self.out.push(Inst::check(self.at, flag, one));
+                        return Ok(Step::Continue(*target));
+                    }
                     return Err(format!(
                         "the assert `{msg:?}` is outside the D-04 v1 subset (only bounds \
-                         checks encode, as the core's Check guard)"
+                         checks and overflow flags encode, as the core's Check guard)"
                     ));
                 };
                 if *expected {
