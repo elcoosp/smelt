@@ -553,27 +553,16 @@ fn run_warm_edit_probe(
         // leaf is the root package's bin (the one unit nothing depends on)
         // and the label is the launch-gate corpus's own name. A plain
         // corpus dir keeps the generated-shape leaf (the last member).
-        let probe_leaf =
-            xtask::bounds::rg_probe_leaf(dir).map_err(|error| Failure::Run(error.to_string()))?;
-        if let Some(leaf) = probe_leaf {
-            (
-                dir.clone(),
-                leaf.unit_name,
-                Some(leaf.source_path.display().to_string()),
-                xtask::bounds::RG_CORPUS_NAME.to_owned(),
-            )
-        } else {
-            let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).map_err(|error| {
-                Failure::Run(format!("{}: {error}", dir.join("Cargo.toml").display()))
-            })?;
-            let members = xtask::corpus::workspace_members(&manifest);
-            let leaf = members
-                .last()
-                .cloned()
-                .ok_or_else(|| Failure::Run("the corpus names no workspace members".to_owned()))?;
-            let label = format!("CORPUS-{}", members.len());
-            (dir.clone(), leaf, None, label)
-        }
+        // Both probes share the seam (`warm_edit_probe_target`), so the
+        // stock row and the plugin variant row stay the same edit's pair.
+        let target = xtask::bounds::warm_edit_probe_target(dir)
+            .map_err(|error| Failure::Run(error.to_string()))?;
+        (
+            target.corpus_root,
+            target.leaf,
+            target.leaf_path,
+            target.label,
+        )
     } else {
         let spec = CorpusSpec::new(
             warm.crates.unwrap_or(9),
@@ -643,21 +632,27 @@ fn run_warm_edit_plugin_probe(
     probe: &mut xtask::bounds::CorpusProbe,
     warm: &WarmProbeArgs,
 ) -> Result<(), Failure> {
-    let (corpus_root, leaf, label) = if let Some(dir) = &warm.plugin_corpus_dir {
+    let (corpus_root, leaf, leaf_path, label) = if let Some(dir) = &warm.plugin_corpus_dir {
         // The pristine snapshot `run_corpus_tier` prepared: the same
-        // bytes the stock variant measured, unedited.
-        let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).map_err(|error| {
-            Failure::Run(format!("{}: {error}", dir.join("Cargo.toml").display()))
-        })?;
-        let members = xtask::corpus::workspace_members(&manifest);
-        let leaf = members
-            .last()
-            .cloned()
-            .ok_or_else(|| Failure::Run("the corpus names no workspace members".to_owned()))?;
-        let label = format!("CORPUS-{}", members.len());
-        (dir.clone(), leaf, label)
+        // bytes the stock variant measured, unedited. The shared
+        // probe-target seam resolves the SAME leaf the stock row edits —
+        // a receipt-carrying snapshot is a materialized CORPUS-RG, and
+        // its root package's bin is the one leaf whose warm edit holds
+        // INV-04's exactly-one-unit granularity; the generated-shape
+        // fallback (the last member's lib) edits a dependent lib there,
+        // the cycle rebuilds past its unit, and the §4.3 protocol can
+        // never complete.
+        let target = xtask::bounds::warm_edit_probe_target(dir)
+            .map_err(|error| Failure::Run(error.to_string()))?;
+        (
+            target.corpus_root,
+            target.leaf,
+            target.leaf_path,
+            target.label,
+        )
     } else {
-        fresh_plugin_corpus(warm.crates, warm.loc)?
+        let (dir, leaf, label) = fresh_plugin_corpus(warm.crates, warm.loc)?;
+        (dir, leaf, None, label)
     };
     let driver = ensure_driver(root).map_err(|error| Failure::Run(error.to_string()))?;
     let dylib =
@@ -668,7 +663,7 @@ fn run_warm_edit_plugin_probe(
     );
     let opts = WarmEditOpts {
         flags: Vec::new(),
-        leaf_path: None,
+        leaf_path,
         resident: warm.resident,
         root: corpus_root,
         leaf,
