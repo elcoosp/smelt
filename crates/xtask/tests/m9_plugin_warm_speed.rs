@@ -342,8 +342,10 @@ fn a_covered_leaf_rides_forge_emit_and_a_refused_leaf_names_the_fallback() {
                 .plugin
                 .as_ref()
                 .is_some_and(|evidence| evidence.fallback_added),
-            "the covered cycle re-invokes stock for the artifact of record (§2.4.5, until \
-             W16 links ingots) — the honest two-phase shape, cycle {index}"
+            "the attempt's fallback record rides every cycle (the emit aborts, §2.4.5), \
+             but the covered close's artifact of record is the linked ingot — the stock CG \
+             re-invocation eliminated since W52's schedule-order binding-table ride \
+             (cycle {index})"
         );
         assert_eq!(cycle.units_rebuilt, 1, "INV-04 holds on the fixture");
     }
@@ -384,7 +386,7 @@ fn a_covered_leaf_rides_forge_emit_and_a_refused_leaf_names_the_fallback() {
     }
     let clause = refused.forge_coverage.as_deref().unwrap_or_default();
     assert!(
-        clause.contains("refused the v1 subset"),
+        clause.contains("refused the subset"),
         "the coverage clause names the refused arm: {clause}"
     );
 

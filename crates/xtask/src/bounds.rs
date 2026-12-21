@@ -2026,15 +2026,19 @@ fn warm_edit_command(opts: &WarmEditOpts, plugin: Option<&PathBuf>) -> String {
     ) + &flags_suffix(&opts.flags)
 }
 
-/// The Forge coverage clause (§5 W45's S3): the covered/refused split the
-/// per-cycle evidence deltas show over the measured cycles. A covered
-/// cycle EMITTED (the plugin's ingot-write counter ticked); a refused
-/// cycle emitted nothing and honestly rode stock alone. Every
-/// plugin-attempted cycle also re-invokes stock for the artifact of
-/// record (§2.4.5: the stock rlib remains the artifact until W16 links
-/// ingots) — the fallback counter ticks on both arms, so the emit
-/// counter, never the fallback counter, is the covered/refused
-/// discriminator. Cycles with no plugin evidence carry no clause.
+/// The Forge coverage clause (§5 W45's S3, the W52 artifact-of-record
+/// update): the covered/refused split the per-cycle evidence deltas show
+/// over the measured cycles. A covered cycle EMITTED (the plugin's
+/// ingot-write counter ticked) and the covered gate closed the unit on
+/// the linked ingots — the artifact of record is the binding table (§5
+/// W52: the covered leaf rides W46's path at corpus scale, the binding
+/// table riding the warm cycles through the schedule-order re-links), so
+/// no stock re-invocation rides for it. A refused cycle emitted nothing
+/// and honestly rode stock alone (§2.4.5), and an R5 link refusal
+/// degrades the unit the same measured way. The fallback counter ticks
+/// on both arms (the attempt always aborts), so the emit counter, never
+/// the fallback counter, is the covered/refused discriminator. Cycles
+/// with no plugin evidence carry no clause.
 #[must_use]
 fn forge_coverage_clause(cycles: &[CycleRow]) -> Option<String> {
     let (mut covered, mut refused) = (0_u64, 0_u64);
@@ -2054,8 +2058,9 @@ fn forge_coverage_clause(cycles: &[CycleRow]) -> Option<String> {
     let pct = covered * 100 / attempts;
     Some(format!(
         "{covered}/{attempts} warm cycles rode Forge emit ({pct} % coverage); {refused} \
-         refused the v1 subset and rode stock alone; every plugin-attempted cycle re-invoked \
-         stock for the artifact of record (§2.4.5, until W16 links ingots)"
+         refused the subset and rode stock alone; the covered cycles close covered-done — \
+         the linked ingot is the artifact of record, the stock CG re-invocation eliminated \
+         (§5 W52)"
     ))
 }
 

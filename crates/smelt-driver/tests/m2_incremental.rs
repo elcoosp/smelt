@@ -69,11 +69,32 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+/// The stock request. `plugin: None` is the pool's AUTO-LOCATE (the W37
+/// default-attempt: `request.plugin.or_else(plugin_beside(driver))`), and
+/// since W51 grew the D-04 subset the fixture's plain-arithmetic bodies
+/// EMIT covered — the auto-located plugin closes every unit covered-done
+/// and the stock CG session this test's premise reads (the work products
+/// under `incremental_root/stock`) never runs. The §5 W09 acceptance is
+/// the STOCK incremental store's red-green behavior, so the request pins
+/// it honestly: a copy of the driver binary in a directory with no dylib
+/// beside it (the `bounds.rs::stock_driver_copy` precedent) makes the
+/// locator's `plugin_beside` miss and the build rides stock.
+fn stock_driver(dir: &Path) -> PathBuf {
+    let copy = dir.join("stock-driver-bin").join("smelt-driver");
+    fs::create_dir_all(copy.parent().expect("the copy dir exists"))
+        .expect("the stock-driver copy dir creates");
+    if !copy.is_file() {
+        fs::copy(PathBuf::from(env!("CARGO_BIN_EXE_smelt-driver")), &copy)
+            .expect("the driver binary copies");
+    }
+    copy
+}
+
 fn request(dir: &Path) -> BuildRequest {
     BuildRequest {
         root: dir.to_path_buf(),
         workers: 1,
-        driver: Some(PathBuf::from(env!("CARGO_BIN_EXE_smelt-driver"))),
+        driver: Some(stock_driver(dir)),
         plugin: None,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,

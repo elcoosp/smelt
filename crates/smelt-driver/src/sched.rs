@@ -1549,6 +1549,15 @@ fn propagate_stock_demand(slice: &[SliceUnit], children: &[Vec<usize>]) -> Vec<b
 /// same way: its stale ingot-link artifact is removed, the stage resets,
 /// and the CG re-invocation replaces the artifact of record. Returns
 /// whether anything resolved: `false` means the stall is real.
+///
+/// W52 (§5): the decisions run in the slice's schedule order and the
+/// inherited closes RIDE the cycle's binding table — each inherited
+/// covered unit re-links its recorded ingot set into the cycle's fresh
+/// dev image (the real [`smelt_image::link_crate_ingots`] edge) before a
+/// parked dependent harvests, so a cross-crate call's relocation patches
+/// against the dependency's published GOT entry across the warm cycles.
+/// The artifact of record an inherited close exported stands untouched;
+/// the re-link is the binding-table half of the ride.
 fn resolve_covered_pending(
     pass: &BuildPass<'_>,
     records: &mut FileStore,
@@ -1643,6 +1652,27 @@ fn resolve_covered_pending(
         smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
         return resolved;
     }
+    // W52: the decision order is the SCHEDULE order — the union of the
+    // parked and inherited positions, sorted (the slice is topo, deps sit
+    // at lower positions), so an inherited dependency is decided before a
+    // parked dependent. The parked-then-inherited chain this replaces
+    // broke the cycle's shared image on every warm cycle after a covered
+    // close: a fresh build pass maps a FRESH image (the drive loop's
+    // `image` starts `None`), a parked dependent's cross-crate calls
+    // patch against the dependency's published GOT entries, and an
+    // inherited dependency skipped its link — the dependent's harvest
+    // refused (the R5 boundary), the flip cascaded, and the demand
+    // re-propagation flipped the whole covered closure back to stock
+    // (the m2_build_why warm-edit red, root-caused 2026-12-21).
+    let mut decision_order: Vec<usize> = parked
+        .iter()
+        .copied()
+        .chain(inherited.iter().copied())
+        .collect();
+    decision_order.sort_unstable();
+    // The inherited units this resolution already re-linked: one link per
+    // unit per resolution (the loop re-runs after a flip).
+    let mut relinked = vec![false; slice.len()];
     // Decide every covered unit in schedule order (a dependent's
     // read-list folds its deps' artifact keys, so a covered leaf closes
     // before its covered parent). A failed close — the R5 boundary the
@@ -1655,7 +1685,7 @@ fn resolve_covered_pending(
     loop {
         let demand = propagate_stock_demand(slice, &children);
         let mut flipped = false;
-        for position in parked.iter().copied().chain(inherited.iter().copied()) {
+        for position in decision_order.iter().copied() {
             let unit = &slice[position];
             let needs_decision = unit.covered == Some(true) && !unit.cg_queued;
             if !needs_decision {
@@ -1671,9 +1701,52 @@ fn resolve_covered_pending(
                 continue;
             }
             if unit.stage == Stage::Done {
-                // The inherited close stands: the exported artifact
-                // verifies by content, no re-link needed.
-                continue;
+                // W52: the inherited close's ARTIFACT stands (it verifies
+                // by content — the reuse gate vouched it), but its
+                // BINDINGS ride the cycle's shared image only if this
+                // cycle re-links them: the record's ingot set is in the
+                // evidence store, the fresh image has no GOT entries, and
+                // a parked dependent's cross-crate calls patch against
+                // them (the schedule-order discipline the harvest names).
+                // The re-link is the same real
+                // [`smelt_image::link_crate_ingots`] edge, accounted under
+                // `INGOT_LINK` like the harvest's; the artifact and the
+                // record stand untouched (the link is a pure function of
+                // the record set — the cross-checkout byte-identity the
+                // W46 gate proved — so a re-linked binding table would
+                // re-encode the same bytes). A re-link refusal is the
+                // honest R5 degradation: the recorded set no longer
+                // links, the unit takes the stock path back, and the
+                // demand re-propagates.
+                if image.is_none() || relinked[position] {
+                    continue;
+                }
+                let mapped = image.as_mut().expect("the image is open");
+                // The store open rides the gate's own cost convention (the
+                // covered_vouch shape): a failed open is a link refusal —
+                // the recorded set is unreachable, the unit takes the
+                // stock path back.
+                let Ok(evidence) = FileStore::open_evidence(pass.evidence_path) else {
+                    smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
+                    resolved |= flip_to_stock(slice, position);
+                    flipped = true;
+                    break;
+                };
+                let link_started = std::time::Instant::now();
+                let link = smelt_image::link_crate_ingots(&evidence, mapped, &unit.name);
+                if link.is_ok() {
+                    relinked[position] = true;
+                    smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
+                    smelt_cas::stats::add_us(
+                        smelt_cas::stats::INGOT_LINK,
+                        smelt_cas::stats::elapsed_us(link_started.elapsed()),
+                    );
+                    continue;
+                }
+                smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
+                resolved |= flip_to_stock(slice, position);
+                flipped = true;
+                break;
             }
             let Some(mapped) = image.as_mut() else {
                 continue;

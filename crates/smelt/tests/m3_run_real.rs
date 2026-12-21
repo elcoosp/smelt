@@ -181,17 +181,16 @@ fn the_run_command_answers_the_build_and_executes_the_fixture() {
 
     // The build lifecycle's answer is the same answer the build command
     // gives on the same fixture content — same units, same profiles, same
-    // rebuild decisions, same target kinds. The ARTIFACT shape is the one
-    // field the two commands legitimately differ on since W46's covered
-    // gate: the run lifecycle compiles with the forge emit's
-    // `-Cdebug-assertions=no` (the §2.1 flags group), every body of this
-    // fixture is inside the D-04 v1 subset there, and the linked ingots are
-    // the artifact of record; the build command's default flags leave the
-    // overflow-checked `*` in `libb::doubled` outside the subset, that crate
-    // falls back to stock honestly, and the demand propagation keeps `liba`
-    // on the stock path too (its rlib is a live consumer demand). Both
-    // shapes are asserted explicitly — the run's ingot-link artifact of
-    // record AND the build's measured stock fallback — so a regression in
+    // rebuild decisions, same target kinds, and — since W51 grew the D-04
+    // subset — the same ARTIFACT shape: the fixture's bodies (the checked
+    // `*` in `libb::doubled` included) sit inside the covered subset at
+    // DEFAULT dev flags now, so the build command's attempt emits and the
+    // covered gate closes both units on the linked ingots exactly like the
+    // run lifecycle's `-Cdebug-assertions=no` sessions do. The artifact
+    // divergence the W46-era comment named (run: ingot-link, build: stock
+    // fallback) is retired by the subset growth — W52's binding-table ride
+    // keeps the covered close standing across the warm cycles — and the
+    // assertion pins BOTH commands' covered-done shape, so a regression in
     // either direction fails here.
     assert_eq!(
         run_units.len(),
@@ -214,22 +213,11 @@ fn the_run_command_answers_the_build_and_executes_the_fixture() {
             "the unit answer is the build command's"
         );
     }
-    for unit in &run_units {
+    for unit in run_units.iter().chain(build_units.iter()) {
         assert!(
             unit.rlib_file.ends_with(".ingot-link"),
-            "the covered gate's artifact of record is the ingot link: {unit:?}"
-        );
-    }
-    for unit in &build_units {
-        assert!(
-            // The gate-debt fix (the 2026-12-15 clippy leg): the pedantic
-            // extension-comparison lint reads `ends_with(".rlib")` as a
-            // case-sensitive extension compare — the read goes through the
-            // Path extension API instead (the m9_multiversion precedent).
-            std::path::Path::new(&unit.rlib_file)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib")),
-            "the default-flags build keeps the measured stock fallback: {unit:?}"
+            "the covered gate's artifact of record is the ingot link (W51's subset covers \
+             the fixture at default dev flags too): {unit:?}"
         );
     }
 

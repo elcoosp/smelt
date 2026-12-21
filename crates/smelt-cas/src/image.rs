@@ -440,6 +440,15 @@ pub struct Image {
     unwind_cursor: usize,
     /// Symbol → current binding.
     bound: BTreeMap<u64, Bound>,
+    /// Symbol → the compile identity (`IngotHeader::key`) of the version
+    /// currently bound. W52: two crates' mono-item sets share foreign
+    /// items (the checked-arithmetic panic shim the corpus's default-flags
+    /// bodies instantiate), so a crate's emit index names a symbol this
+    /// image already bound from an earlier crate's set — the re-link is
+    /// IDEMPOTENT when the key matches (the same body; the live binding
+    /// serves it) and the honest [`Error::Conflict`] when it does not
+    /// (two bodies claiming one symbol).
+    bound_keys: BTreeMap<u64, [u8; 32]>,
     /// Symbol → the relocation table the current version was patched with.
     /// A §2.5.5 relayout moves a function's slot, which changes every
     /// PC-relative site's address, so the table is retained to re-patch the
@@ -475,6 +484,7 @@ impl Image {
             got_cursor: 0,
             unwind_cursor: 0,
             bound: BTreeMap::new(),
+            bound_keys: BTreeMap::new(),
             live_relocs: BTreeMap::new(),
             publish_log: Vec::new(),
         })
@@ -513,6 +523,7 @@ impl Image {
                 got_cursor: 0,
                 unwind_cursor: 0,
                 bound: BTreeMap::new(),
+                bound_keys: BTreeMap::new(),
                 live_relocs: BTreeMap::new(),
                 publish_log: Vec::new(),
             })
@@ -535,6 +546,7 @@ impl Image {
                 got_cursor: 0,
                 unwind_cursor: 0,
                 bound: BTreeMap::new(),
+                bound_keys: BTreeMap::new(),
                 live_relocs: BTreeMap::new(),
                 publish_log: Vec::new(),
             })
@@ -600,12 +612,30 @@ impl Image {
     /// and [`Error::Overflow`] when an offset does not fit.
     pub fn link(&mut self, ingot: &Ingot) -> Result<Binding, Error> {
         let symbol = ingot.header().symbol;
-        if self.bound.contains_key(&symbol) {
-            return Err(Error::Conflict);
+        if let Some(bound) = self.bound.get(&symbol) {
+            // W52: the shared foreign mono item's idempotent re-link — the
+            // same compile identity already binds this symbol from an
+            // earlier crate's set, and the live binding serves the new
+            // index's relocations. A different identity under one symbol
+            // is the honest conflict (two bodies claiming one symbol).
+            let same_body = self
+                .bound_keys
+                .get(&symbol)
+                .is_some_and(|key| *key == ingot.header().key);
+            if !same_body {
+                return Err(Error::Conflict);
+            }
+            return Ok(Binding {
+                symbol,
+                slot_addr: bound.slot_addr,
+                got_entry: bound.got_entry,
+                code_len: bound.code_len,
+            });
         }
         let placed = self.place(ingot)?;
         let got_entry = self.alloc_got()?;
         let binding = self.bind(symbol, &placed, got_entry);
+        self.bound_keys.insert(symbol, ingot.header().key);
         self.emit(&binding, ingot, true, true)?;
         // The table is retained for §2.5.5: a relayout that moves this slot
         // re-patches the sites against their new addresses.
@@ -648,6 +678,10 @@ impl Image {
         }
         let placed = self.place_with(ingot, republish)?;
         let binding = self.bind(symbol, &placed, got_entry);
+        // The patched version carries its own compile identity: the map's
+        // entry moves with it, so a subsequent link's idempotency check
+        // compares against the LIVE body, never the patched-over one.
+        self.bound_keys.insert(symbol, ingot.header().key);
         self.emit(&binding, ingot, true, true)?;
         self.live_relocs.insert(symbol, ingot.relocs().to_vec());
         Ok(binding)
