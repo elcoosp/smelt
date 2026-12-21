@@ -100,3 +100,36 @@ stable prefix (`1.100.1`) carried the ship install.
   accumulating (`corpora/corpus-rg-plugin-path/target/smelt/`). The next
   session reads the leg's row where the process landed.
 - Not-run (honest): REF-MAC/cross-host/macOS lanes (unchanged).
+
+## The legs-restart completion session (base `df7dae7`, 2026-12-21 — the leaf-targeting fix)
+
+The sandbox recycled again; the toolchains were re-bootstrapped from the dated
+manifests (`scripts/tc-bootstrap.py`, both prefixes tc-repair green:
+nightly-2026-12-06 `rustc 1.102.0-nightly (522d96a57 2026-12-05)`, stable
+`1.100.1` for the ship install). CORPUS-RG re-materialized BYTE-IDENTICAL
+(pin `4649aa9…`, tree key `b09eb924…`, 213 files, the 51-package closure
+fetched through real `cargo fetch --locked`).
+
+- **The stock comparator leg COMPLETED on this host**
+  (`gate50-logs/inv12-corpusrg-legs.log`): p50 3 358 417 µs / p99 3 462 938 µs
+  over 20 reps, 3 warmups discarded, exactly 1 unit rebuilt per cycle —
+  INV-04 holds; the band matches the W49/W50 rows (3 435 482 / 3 505 084 /
+  3 482 239).
+- **The leg surfaced the defect every prior session died before reaching:**
+  the plugin snapshot probe targeted `members.last()` on a CORPUS-RG
+  snapshot — a dependent lib, whose edit rebuilds past its unit and refuses
+  INV-04, so the §4.3 protocol could never complete. The red test
+  (`crates/xtask/tests/m9_rg_plugin_leaf.rs`) pins it through the REAL
+  binary; the fix lands the shared probe-target seam
+  (`xtask::bounds::warm_edit_probe_target`) and the bin-leaf closure-wide
+  evidence clause (W37: the receipt bin is CG-only, it never attempts; the
+  closure's own records vouch the run — INV-01's relabel control intact).
+- **The re-launched plugin leg passed every prior mark** (28 rlibs of the
+  closure built, 27 honest fallback records, the store 641 MB) and the
+  session budget cut it mid-cold-build. The next session re-runs the
+  harness; the remaining work is pure wall time.
+- Gates on the delivered slice: fmt green, clippy pedantic ZERO,
+  allow-scan empty, the xtask probe suites green (the new suite 2/2; the
+  m9_plugin_warm_speed 10, m8_warm_edit_scale 4, m9_warm_path_reuse 2+1
+  ignored, w31_warm_edit 9). Not-run (honest): the full workspace suite on
+  this session's wall budget; REF-MAC/cross-host/macOS lanes (unchanged).
