@@ -125,6 +125,21 @@ pub enum Op {
     /// Jump to block `imm` when `a == 0`, else fall through; no dst,
     /// terminator.
     Bz = 11,
+    /// `dst = a ^ b` — the W51 D-04 v2 sub-order's pure word XOR (the
+    /// corpus leaf's `^` bodies carry it; no overflow edge exists).
+    Xor = 13,
+    /// `dst = the signed-overflow flag (0|1) of a + b` — the W51 D-04 v2
+    /// sub-order's checked-add flag. The wrapping value rides [`Op::Add`]
+    /// (the same machine word), the flag rides the machine's overflow
+    /// condition; together they are the MIR `AddWithOverflow` tuple.
+    AddOv = 14,
+    /// `dst = the signed-overflow flag (0|1) of a - b` — the checked-sub
+    /// flag beside [`Op::Sub`].
+    SubOv = 15,
+    /// `dst = the signed-overflow flag (0|1) of a * b` — the checked-mul
+    /// flag beside [`Op::Mul`] (the full 128-bit product must sign-extend
+    /// the low word for the flag to clear).
+    MulOv = 16,
     /// Return `a`; no dst, terminator.
     Ret = 12,
 }
@@ -153,6 +168,10 @@ impl Op {
             10 => Some(Self::Br),
             11 => Some(Self::Bz),
             12 => Some(Self::Ret),
+            13 => Some(Self::Xor),
+            14 => Some(Self::AddOv),
+            15 => Some(Self::SubOv),
+            16 => Some(Self::MulOv),
             _ => None,
         }
     }
@@ -165,13 +184,17 @@ impl Op {
             Self::Add
             | Self::Sub
             | Self::Mul
+            | Self::Xor
             | Self::CmpLt
             | Self::Load
             | Self::Store
             | Self::Check
             | Self::Call
             | Self::Bz
-            | Self::Ret => true,
+            | Self::Ret
+            | Self::AddOv
+            | Self::SubOv
+            | Self::MulOv => true,
         }
     }
 
@@ -183,10 +206,14 @@ impl Op {
             Self::Add
             | Self::Sub
             | Self::Mul
+            | Self::Xor
             | Self::CmpLt
             | Self::Store
             | Self::Check
-            | Self::Call => true,
+            | Self::Call
+            | Self::AddOv
+            | Self::SubOv
+            | Self::MulOv => true,
         }
     }
 
@@ -195,7 +222,17 @@ impl Op {
     pub const fn defines_dst(self) -> bool {
         matches!(
             self,
-            Self::Const | Self::Add | Self::Sub | Self::Mul | Self::CmpLt | Self::Load | Self::Call
+            Self::Const
+                | Self::Add
+                | Self::Sub
+                | Self::Mul
+                | Self::Xor
+                | Self::CmpLt
+                | Self::Load
+                | Self::Call
+                | Self::AddOv
+                | Self::SubOv
+                | Self::MulOv
         )
     }
 
@@ -348,6 +385,38 @@ impl Inst {
     pub const fn mul(block: u32, a: u32, b: u32) -> Self {
         let mut inst = Self::add(block, a, b);
         inst.op = Op::Mul.code();
+        inst
+    }
+
+    /// A [`Op::Xor`] in `block` over `a`, `b`.
+    #[must_use]
+    pub const fn xor(block: u32, a: u32, b: u32) -> Self {
+        let mut inst = Self::add(block, a, b);
+        inst.op = Op::Xor.code();
+        inst
+    }
+
+    /// A [`Op::AddOv`] in `block` reading the overflow flag of `a`, `b`.
+    #[must_use]
+    pub const fn add_ov(block: u32, a: u32, b: u32) -> Self {
+        let mut inst = Self::add(block, a, b);
+        inst.op = Op::AddOv.code();
+        inst
+    }
+
+    /// A [`Op::SubOv`] in `block` reading the overflow flag of `a`, `b`.
+    #[must_use]
+    pub const fn sub_ov(block: u32, a: u32, b: u32) -> Self {
+        let mut inst = Self::add(block, a, b);
+        inst.op = Op::SubOv.code();
+        inst
+    }
+
+    /// A [`Op::MulOv`] in `block` reading the overflow flag of `a`, `b`.
+    #[must_use]
+    pub const fn mul_ov(block: u32, a: u32, b: u32) -> Self {
+        let mut inst = Self::add(block, a, b);
+        inst.op = Op::MulOv.code();
         inst
     }
 
@@ -902,11 +971,24 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
     match target {
         Target::AppleSilicon | Target::LinuxArm64 => match op {
             // One word per fixed encoding.
-            Op::Nop | Op::Add | Op::Sub | Op::Mul | Op::Load | Op::Store | Op::Br | Op::Bz => 4,
+            Op::Nop
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Xor
+            | Op::Load
+            | Op::Store
+            | Op::Br
+            | Op::Bz => 4,
             // CmpLt is SUBS + CSET; Ret is the move into x0 plus RET — the
             // value never sits in the return register (x0 is the
             // arriving/call-argument register), so the move is unconditional.
-            Op::CmpLt | Op::Ret => 8,
+            // The W51 flag ops weigh the same two words: ADDS/SUBS-to-xzr
+            // (the discarded-result form that still sets V) plus the CSET
+            // VS; MulOv rides SMULH — MUL (dst), SMULH (x17), the SUBS
+            // against the sign-extended low half, and the CSET — four words.
+            Op::CmpLt | Op::Ret | Op::AddOv | Op::SubOv => 8,
+            Op::MulOv => 16,
             Op::Const => {
                 // MOVZ plus a MOVK for every non-zero half above the first.
                 let mut words = 1;
@@ -923,19 +1005,29 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
         Target::LinuxX86_64 => match op {
             Op::Nop => 1,
             Op::Const => 10, // MOV r64, imm64
-            Op::Add | Op::Sub | Op::Load | Op::Store => 3,
+            // Add/Sub/Xor are two-operand (`dst = dst op b`), so the SSA
+            // `dst = a op b` moves `a` into `dst` before the op — the same
+            // shape IMUL always needed (the fresh-dst defect the W51
+            // differential control caught: `ADD dst, b` alone computed
+            // garbage + b whenever the destination was not already `a`).
+            Op::Add | Op::Sub | Op::Xor => 6,
+            Op::Load | Op::Store => 3,
             // Mul: the move into the destination (3) plus REX 0F AF (4) —
             // IMUL is two-operand, so `dst = a * b` moves `a` into `dst`
             // first. Ret: move into rax + RET — the value never sits in
             // rax (the call-clobbered return register).
             Op::Mul => 7,
             Op::Ret => 4,
-            Op::Check => 11, // CMP + JGE + UD2
+            Op::Check => 11, // CMP + JL + UD2
             Op::Br => 5,     // JMP rel32
             Op::Bz => 9,     // TEST + JE rel32
             // CmpLt (MOV imm32 + CMP + SETL) and Call (two arg moves + the
-            // 5-byte CALL span + result move) both weigh 14 bytes.
-            Op::CmpLt | Op::Call => 14,
+            // 5-byte CALL span + result move) both weigh 14 bytes — the same
+            // shape the W51 flag ops ride: the move into dst (3), the op (3,
+            // or the two-byte-opcode IMUL's 4), SETO (4), and the MOVZX that
+            // materializes the flag byte as the 0/1 word (4).
+            Op::CmpLt | Op::Call | Op::AddOv | Op::SubOv => 14,
+            Op::MulOv => 15,
         },
     }
 }
@@ -996,6 +1088,36 @@ fn encode_aarch64_inst(
             out.push(0x9B00_7C00 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
             Ok(None)
         }
+        Op::Xor => {
+            out.push(0x8A00_0000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
+            Ok(None)
+        }
+        // The W51 flag ops: the discarded-result `ADDS XZR, a, b` (or
+        // `SUBS`, the CMP form) still sets the V flag, and the CSET folds
+        // it into the flag word.
+        Op::AddOv => {
+            out.push(0xAB00_0000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | 31);
+            out.push(cset_vs(reg(inst.dst)));
+            Ok(None)
+        }
+        Op::SubOv => {
+            out.push(0xEB00_0000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | 31);
+            out.push(cset_vs(reg(inst.dst)));
+            Ok(None)
+        }
+        // The 64-bit product overflows iff the high half (`SMULH`) is not
+        // the sign-extension of the low half: MUL into dst, SMULH into the
+        // intra-procedure scratch x17, SUBS xzr against `dst ASR #63`, and
+        // the CSET reads the V the comparison sets.
+        Op::MulOv => {
+            out.push(0x9B00_7C00 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
+            out.push(0x9B40_7C00 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | 0x11);
+            out.push(
+                0xEB00_0000 | (0b10 << 22) | (reg(inst.dst) << 16) | (63 << 10) | (17 << 5) | 31,
+            );
+            out.push(cset_vs(reg(inst.dst)));
+            Ok(None)
+        }
         Op::CmpLt => {
             out.push(0xEB00_0000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | 31);
             out.push(
@@ -1022,6 +1144,13 @@ fn encode_aarch64_inst(
             encode_aarch64_control(inst, alloc, offset, block_starts, out)
         }
     }
+}
+
+/// `CSET Xd, VS` — `CSINC Xd, XZR, XZR, VC`: the machine overflow flag
+/// folded into a 0/1 word (the same CSET form the `CmpLt` encoding rides,
+/// with the inverted condition VC for the VS read).
+const fn cset_vs(rd: u32) -> u32 {
+    0x9A80_0000 | (31 << 16) | (7 << 12) | (1 << 10) | (31 << 5) | rd
 }
 
 /// Encode the `AArch64` guard, call, and terminator ops — everything that
@@ -1104,6 +1233,33 @@ fn encode_aarch64_control(
 
 /// Encode one instruction into the x86-64 byte buffer at `offset`. Returns
 /// the relocation a call site contributes.
+/// `dst = a <op> b` for the two-operand one-byte forms (`ADD`/`SUB`/`XOR`):
+/// move `a` into the destination first, then apply the op against `b` — the
+/// fresh-dst discipline the W51 differential control pinned.
+fn encode_x86_64_move_op(out: &mut Vec<u8>, dst: u8, a: u8, b: u8, opcode: u8) {
+    out.push(rex(true, a >= 8, dst >= 8));
+    out.push(0x89); // MOV r/m64, r64
+    out.push(mod_rm(a, dst));
+    out.push(rex(true, b >= 8, dst >= 8));
+    out.push(opcode);
+    out.push(mod_rm(b, dst));
+}
+
+/// Fold the machine's overflow flag into `dst` as a 0/1 word: SETO writes
+/// the flag into dst's low byte (the op result still sits in the upper
+/// bytes), and the MOVZX materializes that byte as the whole word — the
+/// same register, no scratch clobber.
+fn encode_x86_64_flag_word(out: &mut Vec<u8>, dst: u8) {
+    out.push(rex(true, false, dst >= 8));
+    out.push(0x0F);
+    out.push(0x90); // SETO r/m8
+    out.push(mod_rm(0, dst));
+    out.push(rex(true, dst >= 8, dst >= 8));
+    out.push(0x0F);
+    out.push(0xB6); // MOVZX r64, r/m8
+    out.push(mod_rm(dst, dst));
+}
+
 fn encode_x86_64_inst(
     inst: &Inst,
     alloc: &Alloc,
@@ -1138,18 +1294,39 @@ fn encode_x86_64_inst(
             out.extend_from_slice(&inst.imm.to_le_bytes());
             Ok(None)
         }
-        Op::Add => {
-            let (dst, src) = (reg(inst.dst), reg(inst.b));
-            out.push(rex(true, src >= 8, dst >= 8));
-            out.push(0x01); // ADD r/m64, r64
-            out.push(mod_rm(src, dst));
+        Op::Add | Op::Sub | Op::Xor => {
+            // Two-operand ISA: move `a` into the destination first, then
+            // apply the op against `b` (the fresh-dst defect the W51
+            // differential control caught — `ADD dst, b` alone computed
+            // garbage + b whenever the destination was not already `a`).
+            let (dst, a, b) = (reg(inst.dst), reg(inst.a), reg(inst.b));
+            let opcode = match op {
+                Op::Add => 0x01, // ADD r/m64, r64
+                Op::Sub => 0x29, // SUB r/m64, r64
+                _ => 0x31,       // XOR r/m64, r64
+            };
+            encode_x86_64_move_op(out, dst, a, b, opcode);
             Ok(None)
         }
-        Op::Sub => {
-            let (dst, src) = (reg(inst.dst), reg(inst.b));
-            out.push(rex(true, src >= 8, dst >= 8));
-            out.push(0x29); // SUB r/m64, r64
-            out.push(mod_rm(src, dst));
+        // The W51 flag ops: the op runs into dst (whose wrapping word the
+        // checked tuple's `.0` names), then SETO folds the machine's OF
+        // into dst's low byte and the MOVZX materializes the 0/1 flag word
+        // — every instruction inside dst, no scratch clobber.
+        Op::AddOv | Op::SubOv | Op::MulOv => {
+            let (dst, a, b) = (reg(inst.dst), reg(inst.a), reg(inst.b));
+            if op == Op::MulOv {
+                out.push(rex(true, a >= 8, dst >= 8));
+                out.push(0x89); // MOV r/m64, r64
+                out.push(mod_rm(a, dst));
+                out.push(rex(true, dst >= 8, b >= 8));
+                out.push(0x0F);
+                out.push(0xAF); // IMUL r64, r/m64 (sets OF on the full product)
+                out.push(mod_rm(dst, b));
+            } else {
+                let opcode = if op == Op::AddOv { 0x01 } else { 0x29 };
+                encode_x86_64_move_op(out, dst, a, b, opcode);
+            }
+            encode_x86_64_flag_word(out, dst);
             Ok(None)
         }
         Op::Mul => {
@@ -1175,7 +1352,9 @@ fn encode_x86_64_inst(
             out.extend_from_slice(&0_u32.to_le_bytes());
             let (dst_cmp, src_cmp) = (reg(inst.a), reg(inst.b));
             out.push(rex(true, src_cmp >= 8, dst_cmp >= 8));
-            out.push(0x3B); // CMP r/m64, r64
+            out.push(0x39); // CMP r/m64(a), r64(b) — SETL reads a < b (the
+            // 0x3B the encoding used read b - a, inverting
+            // the comparison; the W51 probe caught it)
             out.push(mod_rm(src_cmp, dst_cmp));
             out.push(rex(true, false, dst >= 8));
             out.push(0x0F);
@@ -1240,10 +1419,16 @@ fn encode_x86_64_control(
         Op::Check => {
             let (a, b) = (reg(inst.a), reg(inst.b));
             out.push(rex(true, b >= 8, a >= 8));
-            out.push(0x3B); // CMP a, b
+            out.push(0x39); // CMP r/m64(a), r64(b) — the guard reads a - b
             out.push(mod_rm(b, a));
             out.push(0x0F);
-            out.push(0x8D); // JGE over the trap
+            out.push(0x8C); // JL over the trap — continue when a < b, the
+            // AArch64 B.LT contract ("trap unless a < b"):
+            // the guard fires the UD2 on a >= b (the W51
+            // differential caught the pair: the old
+            // 0x3B/JGE encoding read b - a and continued
+            // on a >= b — the trap fired no case, and a
+            // bounds check inverted)
             out.extend_from_slice(&2_u32.to_le_bytes());
             out.push(0x0F);
             out.push(0x0B); // UD2
