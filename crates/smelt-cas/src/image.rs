@@ -1416,6 +1416,65 @@ impl EntryHandle {
         entry()
     }
 
+    /// Execute the published version with the mini-ABI's two arriving word
+    /// arguments and the 64-bit return word (x86-64): the `SysV` convention
+    /// passes the two words in rdi/rsi, exactly the arrival registers the
+    /// emitter's prologue moves out of, and returns in rax. The W51
+    /// differential edge: the
+    /// checked-arithmetic acceptance executes forged bodies with runtime
+    /// operands and compares the words against stock semantics.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the published entry leaves the mapping — a publication
+    /// bug, since every published address is a slot this image allocated.
+    #[must_use]
+    pub fn call_x86_64_words(&self, a: u64, b: u64) -> u64 {
+        let addr = usize::try_from(self.load_entry()).expect("entry fits usize");
+        assert!(addr < self.len, "the published entry left the mapping");
+        // SAFETY: the address is inside the mapping and holds a complete
+        // function (the release store publishes only fully written slots).
+        let code =
+            unsafe { std::slice::from_raw_parts(self.rx_base.add(addr), self.code_len.max(1)) };
+        let entry: extern "C" fn(u64, u64) -> u64 = unsafe {
+            // SAFETY: the bytes are executable machine code published
+            // through the GOT; the mini-ABI's calling convention is
+            // `extern "C"` with the two word args in rdi/rsi and the return
+            // word in rax.
+            core::mem::transmute::<*const u8, extern "C" fn(u64, u64) -> u64>(code.as_ptr())
+        };
+        entry(a, b)
+    }
+
+    /// Execute the published version with the two arriving word arguments
+    /// and the 64-bit return word on the `AArch64` lane: `extern "C"
+    /// fn(u64, u64) -> u64` — x0/x1 carry the args (the arrival registers
+    /// the prologue moves out of), x0 the return word. The macOS-lane twin
+    /// of [`call_x86_64_words`](Self::call_x86_64_words), reported not-run
+    /// on hosts the arm lane cannot execute (W18's standing not-run).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the published entry leaves the mapping — a publication
+    /// bug, since every published address is a slot this image allocated.
+    #[must_use]
+    pub fn call_aarch64_words(&self, a: u64, b: u64) -> u64 {
+        let addr = usize::try_from(self.load_entry()).expect("entry fits usize");
+        assert!(addr < self.len, "the published entry left the mapping");
+        // SAFETY: the address is inside the mapping and holds a complete
+        // function (the release store publishes only fully written slots).
+        let code =
+            unsafe { std::slice::from_raw_parts(self.rx_base.add(addr), self.code_len.max(1)) };
+        let entry: extern "C" fn(u64, u64) -> u64 = unsafe {
+            // SAFETY: the bytes are executable machine code published
+            // through the GOT; the mini-ABI's calling convention is
+            // `extern "C"` with the two word args in x0/x1 and the return
+            // word in x0.
+            core::mem::transmute::<*const u8, extern "C" fn(u64, u64) -> u64>(code.as_ptr())
+        };
+        entry(a, b)
+    }
+
     /// The RX view of the published code, for readers that inspect bytes
     /// instead of executing them.
     ///
