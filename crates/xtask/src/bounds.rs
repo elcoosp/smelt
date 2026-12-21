@@ -1633,6 +1633,49 @@ pub struct PluginEvidence {
     /// plugin session ran on this crate — plus its own `"identity"`
     /// (W10b), `"selection"` (W26), and `"ingot-index"` (§2.4.4) records.
     pub kinds: Vec<&'static str>,
+    /// The closure-wide record family the run's store carries, counted
+    /// over the corpus's attempt-eligible members — the receipt-carrying
+    /// corpus's bin-leaf clause (the root package's `[[bin]]` leaf is
+    /// attempt-ineligible: W37 — a bin unit is CG-only, it skips the FE
+    /// phase and the §2.4.1 plugin attempt entirely, so its warm cycle
+    /// leaves no per-unit record BY DESIGN; the cold build's
+    /// attempt→refuse→record chain over the closure's libs is the run's
+    /// plugin-run evidence). `None` keeps the per-unit reading.
+    pub closure_records: Option<usize>,
+}
+
+/// The closure-wide record count the bin-leaf clause reads: how many of
+/// the corpus's workspace members carry any of the plugin's own records
+/// (the per-crate fallback/identity/selection/ingot-index family) in the
+/// run's store. The member's crate name is the member path's final
+/// segment, dash-normalized the way the driver normalizes crate names
+/// (the W36 `same-file`→`same_file` rule). A plugin:None run writes none
+/// of these — the relabel control holds (§5 W39's S1, INV-01).
+fn closure_plugin_records(store: &FileStore, root: &Path) -> Result<usize, BoundsError> {
+    let manifest_path = root.join("Cargo.toml");
+    let manifest = fs::read_to_string(&manifest_path)
+        .map_err(|error| BoundsError::Io(format!("{}: {error}", manifest_path.display())))?;
+    let present = |key: &Key| store.get(key).ok().flatten().is_some();
+    Ok(crate::corpus::workspace_members(&manifest)
+        .iter()
+        .map(|member| {
+            member
+                .rsplit('/')
+                .next()
+                .unwrap_or(member)
+                .replace('-', "_")
+        })
+        .filter(|crate_name| {
+            [
+                plugin_fallback_key(crate_name),
+                crate_identity_key(crate_name),
+                selection_key(crate_name),
+                crate_ingot_index_key(crate_name),
+            ]
+            .iter()
+            .any(present)
+        })
+        .count())
 }
 
 /// Read the plugin-run evidence for `crate_name` out of the build's
@@ -1640,7 +1683,9 @@ pub struct PluginEvidence {
 /// coordinator names for the plugin's env-edge writes): the plugin's
 /// fallback record plus its own identity/selection/ingot-index records.
 /// A store without the fallback record REFUSES — a plugin-path row never
-/// records without the plugin's own bytes in the store.
+/// records without the plugin's own bytes in the store. The receipt-
+/// carrying corpus's bin leaf is the named exception (the closure-wide
+/// clause: the bin never attempts, the closure's records vouch the run).
 ///
 /// # Errors
 ///
@@ -1656,6 +1701,30 @@ pub fn plugin_ran_evidence(root: &Path, crate_name: &str) -> Result<PluginEviden
             store_path.display()
         ))
     })?;
+    // The receipt-carrying corpus's bin leaf (rg_probe_leaf's answer) is
+    // attempt-ineligible — W37: a bin unit is CG-only, it skips the FE
+    // phase and the plugin attempt entirely, so a per-leaf fallback record
+    // can never exist and demanding one would refuse the CORPUS-RG leg
+    // forever. The run's plugin evidence is the closure-wide record
+    // family: the cold build's attempt→refuse→record chain over the
+    // closure's attempt-eligible units, each vouched per-crate in the
+    // store. A plugin:None run leaves none of them (INV-01 holds).
+    if rg_probe_leaf(root)?.is_some_and(|leaf| leaf.unit_name == crate_name) {
+        let count = closure_plugin_records(&store, root)?;
+        if count == 0 {
+            return Err(BoundsError::Io(format!(
+                "the plugin-path row refuses: the plugin left no record for any attempt-eligible \
+                 closure member in {} — the warm cycle did not drive the plugin (the edited \
+                 {crate_name} bin is CG-only stock, W37), and a plugin:None row relabeled \
+                 \"plugin\" is forbidden (§5 W39's S1)",
+                store_path.display()
+            )));
+        }
+        return Ok(PluginEvidence {
+            kinds: Vec::new(),
+            closure_records: Some(count),
+        });
+    }
     let present = |key: &Key| store.get(key).ok().flatten().is_some();
     let mut kinds: Vec<&'static str> = Vec::new();
     if present(&plugin_fallback_key(crate_name)) {
@@ -1689,7 +1758,10 @@ pub fn plugin_ran_evidence(root: &Path, crate_name: &str) -> Result<PluginEviden
             store_path.display()
         )));
     }
-    Ok(PluginEvidence { kinds })
+    Ok(PluginEvidence {
+        kinds,
+        closure_records: None,
+    })
 }
 
 /// The evidence summary a recorded plugin row carries: the plugin's own
@@ -2143,11 +2215,22 @@ fn warm_edit_variant(
     let evidence = plugin_ran_evidence(root, leaf)?;
     Ok((
         "plugin",
-        Some(format!(
-            "plugin ran: {} records for {} in target/smelt/fallbacks.cas",
-            evidence_summary(&evidence),
-            leaf
-        )),
+        Some(match evidence.closure_records {
+            // The bin-leaf clause (W37): the edited bin never attempts —
+            // the closure-wide chain the cold build recorded vouches the
+            // run, and the summary names the boundary honestly.
+            Some(count) => format!(
+                "plugin ran: {count} closure members' records in \
+                 target/smelt/fallbacks.cas — the edited {leaf} bin is CG-only stock (W37, \
+                 no plugin attempt per cycle); the cold build's closure-wide \
+                 attempt→refuse→record chain is the row's plugin-run evidence"
+            ),
+            None => format!(
+                "plugin ran: {} records for {} in target/smelt/fallbacks.cas",
+                evidence_summary(&evidence),
+                leaf
+            ),
+        }),
     ))
 }
 
@@ -2439,6 +2522,65 @@ pub fn rg_probe_leaf(corpus_root: &Path) -> Result<Option<LeafTarget>, BoundsErr
 #[must_use]
 pub fn json_escape(text: &str) -> String {
     escape(text)
+}
+
+/// The probe target a corpus dir resolves to for a warm-edit probe — the
+/// seam BOTH the stock probe and the plugin snapshot probe call, so the
+/// variant rows stay the same edit's before/after pair: a receipt-carrying
+/// dir is a materialized CORPUS-RG and the target is its root package's
+/// bin (the one unit nothing depends on — [`rg_probe_leaf`]); a plain dir
+/// keeps the generated-corpus shape (the last workspace member's
+/// `src/lib.rs`). The label rides the target so both rows record the same
+/// corpus name — a `members.last()` leaf on a CORPUS-RG snapshot edits a
+/// dependent lib, the cycle rebuilds past its unit, and INV-04's
+/// granularity assertion refuses the §4.3 protocol before the variant row
+/// can ever record.
+///
+/// # Errors
+///
+/// Returns [`BoundsError::Io`] when the root manifest cannot be read (the
+/// generated-shape fallback), when the members list is empty, or when a
+/// receipt-carrying corpus's root package declares no bin target.
+pub fn warm_edit_probe_target(corpus_root: &Path) -> Result<ProbeTarget, BoundsError> {
+    if let Some(leaf) = rg_probe_leaf(corpus_root)? {
+        return Ok(ProbeTarget {
+            corpus_root: corpus_root.to_path_buf(),
+            leaf: leaf.unit_name,
+            leaf_path: Some(leaf.source_path.display().to_string()),
+            label: RG_CORPUS_NAME.to_owned(),
+        });
+    }
+    let manifest_path = corpus_root.join("Cargo.toml");
+    let manifest = fs::read_to_string(&manifest_path)
+        .map_err(|error| BoundsError::Io(format!("{}: {error}", manifest_path.display())))?;
+    let members = crate::corpus::workspace_members(&manifest);
+    let leaf = members
+        .last()
+        .cloned()
+        .ok_or_else(|| BoundsError::Io("the corpus names no workspace members".to_owned()))?;
+    Ok(ProbeTarget {
+        corpus_root: corpus_root.to_path_buf(),
+        leaf,
+        leaf_path: None,
+        label: format!("CORPUS-{}", members.len()),
+    })
+}
+
+/// The target a warm-edit probe resolves for a corpus dir: the root the
+/// cycles build, the leaf unit the §4.3 edit lands on, the file the edit
+/// writes (`None` keeps the generated shape's `<leaf>/src/lib.rs`), and
+/// the INV-12 corpus label the reading records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeTarget {
+    /// The corpus root the cycles build (the probe's `WarmEditOpts.root`).
+    pub corpus_root: PathBuf,
+    /// The leaf unit the build report answers (`WarmEditOpts.leaf`).
+    pub leaf: String,
+    /// The leaf's source file, corpus-root-relative (`WarmEditOpts.
+    /// leaf_path`); `None` keeps the generated-corpus shape.
+    pub leaf_path: Option<String>,
+    /// The INV-12 corpus label the reading records (`WarmEditOpts.corpus`).
+    pub label: String,
 }
 
 fn escape(text: &str) -> String {
