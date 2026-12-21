@@ -362,6 +362,16 @@ pub fn link_crate_ingots(
         ingots.push((*key, ingot));
     }
 
+    // The W53 panic seam: every covered crate's overflow edges call the
+    // stock panic body through the foreign symbol's GOT entry — the entry
+    // reserves before any link, so a covered call reloc resolves against
+    // it (pending until the EXECUTING process binds the stock address via
+    // `Image::bind_extern`; the binding is process-local, never CAS
+    // bytes). Idempotent: one entry per image, shared by every crate.
+    image
+        .reserve_extern(smelt_cas::panic_extern_symbol())
+        .map_err(LinkError::from)?;
+
     // Link callees first (a leaf carries no code-control relocation, a
     // caller's patch names a bound symbol), then increasing key order.
     ingots.sort_by(|(left_key, left), (right_key, right)| {

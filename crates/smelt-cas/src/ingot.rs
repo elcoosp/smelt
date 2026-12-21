@@ -45,7 +45,7 @@ pub const MAGIC: [u8; 4] = *b"INGT";
 pub const VERSION: u32 = 2;
 
 /// Relocation kind, the §2.5.6 `Reloc.kind` discriminant:
-/// `AdrpAdd|AdrpLdrGot|Bl|B|LdrLit|RipRel|RodataPtr`.
+/// `AdrpAdd|AdrpLdrGot|Bl|B|LdrLit|RipRel|RodataPtr|GotIndirectCall|DataPtr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum RelocKind {
@@ -64,6 +64,17 @@ pub enum RelocKind {
     /// A pointer to rodata, patched as an `ADRP+ADD` (`AArch64`) or RIP-relative
     /// load (`x86-64`).
     RodataPtr = 6,
+    /// The W53 panic edge's call: an indirect call THROUGH a GOT entry, so
+    /// the entry can name a FOREIGN address (the stock `core::panicking`
+    /// body the executor binds). `x86-64` `CALL [RIP+disp32]` (6 B, the
+    /// disp patches to the entry's address); `AArch64` the §2.5.3
+    /// `ADRP+LDR+BR` trampoline (the [`RelocKind::AdrpLdrGot`] shape).
+    GotIndirectCall = 7,
+    /// A 64-bit pointer word inside the ingot's RODATA, patched to another
+    /// rodata offset of the same ingot — the W53 Location record's file
+    /// pointer. `code_off` names the RODATA offset of the pointer word
+    /// (not a code site); `target` names the rodata offset it points at.
+    DataPtr = 8,
 }
 
 impl RelocKind {
@@ -84,6 +95,8 @@ impl RelocKind {
             4 => Some(Self::LdrLit),
             5 => Some(Self::RipRel),
             6 => Some(Self::RodataPtr),
+            7 => Some(Self::GotIndirectCall),
+            8 => Some(Self::DataPtr),
             _ => None,
         }
     }

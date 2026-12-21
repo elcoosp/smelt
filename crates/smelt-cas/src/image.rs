@@ -123,7 +123,7 @@ const CACHE_LINE: usize = 64;
 const FIXTURE_LEN: usize = 6;
 
 /// Bytes of the x86-64 `MOV r64,[RIP+disp32]`. §2.5.3.
-const MOV_RIP_BYTES: usize = 7;
+#[allow(dead_code)]
 
 /// The §2.5.3 patching dialect a link composes its relocations for.
 ///
@@ -394,6 +394,12 @@ struct Bound {
     /// Address of this version's stack-map bytes, as `unwind_addr`.
     stackmap_addr: u64,
     code_len: usize,
+    /// The W53 foreign-symbol marker: the entry was reserved for a symbol
+    /// the EXECUTING process binds (`bind_extern`) — the stock
+    /// `core::panicking` body. A pending bound carries no code (the GOT
+    /// entry sits unfilled until the executor publishes the address), and
+    /// only the `GotIndirectCall` relocation resolves through it.
+    pending: bool,
 }
 
 /// The public view of a successful [`Image::link`] or [`Image::hot_patch`].
@@ -684,6 +690,78 @@ impl Image {
         self.bound_keys.insert(symbol, ingot.header().key);
         self.emit(&binding, ingot, true, true)?;
         self.live_relocs.insert(symbol, ingot.relocs().to_vec());
+        Ok(binding)
+    }
+
+    /// Reserve a GOT entry for a FOREIGN symbol the executing process
+    /// binds later (`Image::bind_extern`): the W53 panic edge's call sites
+    /// relocate through this entry, so a covered crate links before any
+    /// stock address is known. Idempotent — a reserved symbol returns its
+    /// existing binding. The entry stays unfilled (zero) until the
+    /// executor publishes; only the `GotIndirectCall` relocation resolves
+    /// through a pending reserve.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Full`] when the GOT region is exhausted.
+    pub fn reserve_extern(&mut self, symbol: u64) -> Result<Binding, Error> {
+        if let Some(bound) = self.bound.get(&symbol) {
+            return Ok(Binding {
+                symbol,
+                slot_addr: bound.slot_addr,
+                got_entry: bound.got_entry,
+                code_len: bound.code_len,
+            });
+        }
+        let got_entry = self.alloc_got()?;
+        self.bound.insert(
+            symbol,
+            Bound {
+                slot_addr: 0,
+                got_entry,
+                rod_addr: 0,
+                unwind_addr: 0,
+                stackmap_addr: 0,
+                code_len: 0,
+                pending: true,
+            },
+        );
+        Ok(Binding {
+            symbol,
+            slot_addr: 0,
+            got_entry,
+            code_len: 0,
+        })
+    }
+
+    /// Publish the executing process's address for a reserved foreign
+    /// symbol into its GOT entry (one release store — the §2.5.4 publish
+    /// order). The W53 covered overflow edge's indirect call reaches the
+    /// stock panic body through exactly this entry; the binding is
+    /// process-local by construction (never baked into CAS bytes, never
+    /// into an artifact).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Conflict`] when the symbol carries a real in-image
+    /// binding (two bodies claiming one symbol's slot semantics).
+    pub fn bind_extern(&mut self, symbol: u64, address: u64) -> Result<Binding, Error> {
+        if !self.bound.contains_key(&symbol) {
+            self.reserve_extern(symbol)?;
+        }
+        let bound = self.bound.get_mut(&symbol).ok_or(Error::NotFound)?;
+        if !bound.pending && bound.code_len != 0 {
+            return Err(Error::Conflict);
+        }
+        bound.slot_addr = address;
+        bound.pending = false;
+        let binding = Binding {
+            symbol,
+            slot_addr: address,
+            got_entry: bound.got_entry,
+            code_len: 0,
+        };
+        self.publish(&binding);
         Ok(binding)
     }
 
@@ -1039,6 +1117,7 @@ impl Image {
                 unwind_addr: placed.unwind_addr,
                 stackmap_addr: placed.stackmap_addr,
                 code_len: placed.code_len,
+                pending: false,
             },
         );
         Binding {
@@ -1170,15 +1249,76 @@ impl Image {
                     .rod_addr
                     .checked_add(reloc.target)
                     .ok_or(Error::Overflow)?;
-                let bytes = x86_64::load_rip(0, site, addr);
-                self.write_bytes(binding, site, MOV_RIP_BYTES, &bytes)
+                // W53: the disp32 patches IN PLACE (the site's opcode and
+                // ModRM are the encoder's — the demo fixtures' `MOV` load
+                // form and the emitter's `LEA` pointer form share the
+                // layout, disp32 at site+3), so the patch serves both
+                // shapes with the final bytes the full rewrite produced.
+                let disp = i32::try_from(addr as i64 - (site as i64 + 7))
+                    .map_err(|_| Error::Layout)?;
+                let bytes = disp.to_le_bytes();
+                self.write_bytes(binding, site + 3, 4, &bytes)
+            }
+            // The W53 panic edge's call: indirect THROUGH the GOT entry,
+            // so the entry can carry a FOREIGN address (the stock panic
+            // body the executor binds). The x86-64 form is the plan's
+            // `CALL [RIP+disp32]` (6 B) with disp patched to the entry's
+            // address; the `AArch64` form is the §2.5.3 ADRP+LDR+BR
+            // trampoline (the AdrpLdrGot shape) loading the same entry.
+            (Isa::X86_64, RelocKind::GotIndirectCall) => {
+                let target = self.resolve(reloc.target)?;
+                let got_addr = self.got_addr(target.got_entry)?;
+                let disp =
+                    i32::try_from(got_addr as i64 - (site as i64 + 6)).map_err(|_| Error::Layout)?;
+                let mut bytes = Vec::with_capacity(6);
+                bytes.push(0xFF);
+                bytes.push(0x15); // CALL [RIP+disp32]
+                bytes.extend_from_slice(&disp.to_le_bytes());
+                self.write_bytes(binding, site, 6, &bytes)
+            }
+            (Isa::Aarch64, RelocKind::GotIndirectCall) => {
+                let target = self.resolve(reloc.target)?;
+                let got_addr = self.got_addr(target.got_entry)?;
+                self.write_words(
+                    binding,
+                    site,
+                    TRAMPOLINE_BYTES,
+                    &[
+                        aarch64::adrp(16, site, got_addr),
+                        aarch64::ldr(16, 16, u32::try_from((got_addr & 0xFFF) / 8).unwrap_or(0)),
+                        aarch64::br(16),
+                    ],
+                )
+            }
+            // The W53 Location record's file pointer: an 8-byte word inside
+            // the ingot's RODATA patched to another rodata offset of the
+            // same ingot. `code_off` names the RODATA offset of the word —
+            // the site arithmetic runs on the binding's rodata base, not
+            // the slot.
+            (_, RelocKind::DataPtr) => {
+                let bound = self.bound.get(&binding.symbol).ok_or(Error::NotFound)?;
+                let rod_site = bound
+                    .rod_addr
+                    .checked_add(u64::try_from(code_off).map_err(|_| Error::Overflow)?)
+                    .ok_or(Error::Overflow)?;
+                let addr = bound
+                    .rod_addr
+                    .checked_add(reloc.target)
+                    .ok_or(Error::Overflow)?;
+                let offset = Self::offset_of(rod_site)?;
+                let rw = self
+                    .backing
+                    .rw_slice_mut(offset, 8)
+                    .map_err(|_| Error::Layout)?;
+                rw.copy_from_slice(&addr.to_le_bytes());
+                Ok(())
             }
             // §2.5.3 gives the x86-64 dialect only the two RIP-relative
-            // forms above; the GOT-indirect trampoline, the direct branch,
-            // and the ADRP+ADD pair are `AArch64` encodings, and `LdrLit`
-            // has no encoder at all (either dialect). Refusing with
-            // [`Error::Layout`] keeps the plan's "never invent a second
-            // format" honesty on the new dialect.
+            // forms above; the direct branch and the ADRP+ADD pair are
+            // `AArch64` encodings, and `LdrLit` has no encoder at all
+            // (either dialect). Refusing with [`Error::Layout`] keeps the
+            // plan's "never invent a second format" honesty on the new
+            // dialect.
             (Isa::X86_64, RelocKind::AdrpLdrGot | RelocKind::B | RelocKind::AdrpAdd)
             | (_, RelocKind::LdrLit) => Err(Error::Layout),
             // §2.5.1 invariant 1: calls reach their target through the GOT.

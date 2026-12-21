@@ -155,6 +155,14 @@ pub fn inline(body: &mut Body, callees: &BTreeMap<u64, Body>) -> usize {
         if !single_block_return(callee) {
             continue;
         }
+        // The W53 panic edges' rodata and data relocations do not splice:
+        // a spliced copy would keep the callee's rodata offsets in the
+        // caller's rodata space. The panic-edge callees are multi-block
+        // and excluded above; this guard keeps any rodata-carrying body
+        // out of the splicer too.
+        if !callee.rodata().is_empty() || !callee.data_relocs().is_empty() {
+            continue;
+        }
         let Some(spliced_insts) = splice(call, callee, body) else {
             continue;
         };

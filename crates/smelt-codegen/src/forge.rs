@@ -77,6 +77,7 @@ use std::collections::BTreeMap;
 
 use rustc_middle::mir;
 use rustc_middle::ty::TyCtxt;
+use smelt_cas::{Reloc, RelocKind};
 use smelt_cas::{
     Body, Ingot, Inst, Key, MAX_ARGS, Op, Tier, bce, cse, emit, inline, licm, mem2reg,
 };
@@ -312,7 +313,12 @@ pub fn lower_body<'tcx>(
     let typing = rustc_middle::ty::TypingEnv::non_body_analysis(tcx, owner);
     let mut lowering = Lowering::layout(tcx, typing, body)?;
     lowering.emit_all()?;
-    Ok(lowering.out)
+    let mut out = lowering.out;
+    for (site, target) in lowering.data_relocs.iter().map(|reloc| (reloc.code_off, reloc.target)) {
+        out.push_data_reloc(u64::from(site), target);
+    }
+    let _ = out.push_rodata(&lowering.rodata);
+    Ok(out)
 }
 
 /// The one-line lowering state: which SSA handle currently holds each MIR
@@ -353,6 +359,19 @@ struct Lowering<'tcx> {
     at: u32,
     /// The Forge body under construction.
     out: Body,
+    /// The W53 panic edge's rodata: the stock message strings and the
+    /// Location records the overflow edges materialize, appended to the
+    /// body at the lower's end.
+    rodata: Vec<u8>,
+    /// The rodata-relative pointer patches (the Location record's file
+    /// pointer).
+    data_relocs: Vec<Reloc>,
+    /// The synthesized panic block id per overflow-assert block (the W53
+    /// branch-to-call's second block).
+    panic_block_of: BTreeMap<mir::BasicBlock, u32>,
+    /// The next unassigned Forge block id — the layout's fresh-id counter
+    /// (the reserve bumps it past the synthesized panic block).
+    id_count: u32,
 }
 
 /// The result of lowering one MIR block's terminator: whether control
@@ -415,6 +434,10 @@ impl<'tcx> Lowering<'tcx> {
             forge_of: BTreeMap::new(),
             at: 0,
             out: Body::new(arity),
+            rodata: Vec::new(),
+            data_relocs: Vec::new(),
+            panic_block_of: BTreeMap::new(),
+            id_count: 0,
         };
         // Incoming arguments are the SSA handles 0..arity.
         for index in 0..body.arg_count {
@@ -447,11 +470,17 @@ impl<'tcx> Lowering<'tcx> {
             let at = self.at;
             self.order.push(block);
             self.forge_of.insert(block, at);
+            // An overflow assert can share its predecessor's block (the
+            // trap shape's continuation); the W53 panic edge still needs
+            // its synthesized block after the SHARED id.
+            self.reserve_panic_block(block);
         } else {
-            let fresh = u32::try_from(self.forge_of.len()).unwrap_or(u32::MAX);
+            let fresh = self.id_count;
+            self.id_count += 1;
             self.order.push(block);
             self.forge_of.insert(block, fresh);
             self.at = fresh;
+            self.reserve_panic_block(block);
         }
         // The DFS branches: a continuation target is consumed in place
         // (contiguity); a switch's otherwise branch is placed on the
@@ -475,10 +504,31 @@ impl<'tcx> Lowering<'tcx> {
         }
     }
 
+    /// The W53 synthesized panic block for an overflow-assert block: its
+    /// id slots immediately after the block's own (the emission order's
+    /// ascending-id discipline — the panic block's instructions sit
+    /// between the branch and the successor's).
+    fn reserve_panic_block(&mut self, block: mir::BasicBlock) {
+        if self.panic_block_of.contains_key(&block) {
+            return;
+        }
+        if let mir::TerminatorKind::Assert { msg, expected: false, .. } =
+            &self.body[block].terminator.kind
+            && matches!(&**msg, mir::AssertKind::Overflow(..))
+        {
+            let panic_id = self.id_count;
+            self.id_count += 1;
+            self.panic_block_of.insert(block, panic_id);
+        }
+    }
+
     /// Whether `block`'s terminator continues into `successor` as a
     /// consumed continuation: `successor`'s only predecessor is `block`
     /// and the terminator hands control straight over (a `Goto`, a
-    /// non-diverging `Call` target, an `Assert`'s success path).
+    /// non-diverging `Call` target, an `Assert`'s success path). The W53
+    /// overflow assert hands control to its successor only through the
+    /// panic edge's branch — the successor is a join, never a consumed
+    /// continuation.
     fn continues(&self, block: mir::BasicBlock, successor: mir::BasicBlock) -> bool {
         self.continuation(block)
             .is_some_and(|target| target == successor)
@@ -497,8 +547,19 @@ impl<'tcx> Lowering<'tcx> {
             | mir::TerminatorKind::Call {
                 target: Some(target),
                 ..
+            } => Some(*target),
+            mir::TerminatorKind::Assert { msg, target, .. } => {
+                if matches!(&**msg, mir::AssertKind::Overflow(..)) {
+                    // The W53 panic edge: the successor joins from the
+                    // branch (the clean path) and the unreachable
+                    // structural join — a fresh block, never a shared one.
+                    None
+                } else {
+                    // The bounds-check trap falls through to its target
+                    // (the W51/W16 Check shape).
+                    Some(*target)
+                }
             }
-            | mir::TerminatorKind::Assert { target, .. } => Some(*target),
             _ => None,
         }
     }
@@ -608,7 +669,60 @@ impl<'tcx> Lowering<'tcx> {
         for statement in &data.statements {
             self.emit_statement(statement)?;
         }
-        self.emit_terminator(&data.terminator.kind)
+        let span = data.terminator.source_info.span;
+        self.emit_terminator(block, &data.terminator.kind, span)
+    }
+
+    /// The stock overflow-panic message class for one checked op — the
+    /// exact strings `core::panicking` prints (the differential's fidelity
+    /// clause rides them).
+    fn overflow_message(op: &mir::BinOp) -> Result<&'static str, String> {
+        match op {
+            mir::BinOp::Add => Ok("attempt to add with overflow"),
+            mir::BinOp::Sub => Ok("attempt to subtract with overflow"),
+            mir::BinOp::Mul => Ok("attempt to multiply with overflow"),
+            other => Err(format!(
+                "the checked op `{other:?}` carries no stock message class (the W53 edge lowers                  add/sub/mul)"
+            )),
+        }
+    }
+
+    /// Append the message bytes to the body's rodata; returns the offset
+    /// and the length the call carries.
+    fn push_message_rodata(&mut self, op: &mir::BinOp) -> Result<(u64, u64), String> {
+        let text = Self::overflow_message(op)?;
+        let offset = self.out.push_rodata(text.as_bytes());
+        Ok((offset, u64::try_from(text.len()).unwrap_or(0)))
+    }
+
+    /// Append the Location record the stock panic prints: the file bytes
+    /// (NUL-padded), then the 24-byte record — the file pointer (patched
+    /// at link time through the DataPtr relocation), the file length, the
+    /// line, and the 1-based column of the assert's own span. The layout
+    /// mirrors stock rustc's `.data.rel.ro` record byte for byte.
+    fn push_location_rodata(&mut self, span: rustc_span::Span) -> Result<u64, String> {
+        let loc = self
+            .tcx
+            .sess
+            .source_map()
+            .lookup_char_pos(span.lo());
+        let file = loc.file.name.display(rustc_span::RemapPathScopeComponents::DOCUMENTATION).to_string();
+        self.out.align_rodata();
+        let file_off = self.out.push_rodata(file.as_bytes());
+        self.out.push_rodata(&[0_u8]); // the NUL stock's .asciz carries
+        self.out.align_rodata();
+        let record_off = self.out.push_rodata(&0_u64.to_le_bytes());
+        self.out
+            .push_rodata(&u64::try_from(file.len()).unwrap_or(0).to_le_bytes());
+        self.out.push_rodata(&u32::try_from(loc.line).unwrap_or(0).to_le_bytes());
+        self.out
+            .push_rodata(&u32::try_from(loc.col.0 + 1).unwrap_or(0).to_le_bytes());
+        self.data_relocs.push(Reloc::new(
+            u32::try_from(record_off).unwrap_or(u32::MAX),
+            RelocKind::DataPtr,
+            file_off,
+        ));
+        Ok(record_off)
     }
 
     /// Emit one MIR statement (§2.4.3's input subset; the bookkeeping
@@ -878,7 +992,12 @@ impl<'tcx> Lowering<'tcx> {
     /// Emit one terminator (§2.4.3: `Return`, one-arm `SwitchInt`,
     /// non-diverging `Call`, bounds-check `Assert`; everything else
     /// outside the subset errors).
-    fn emit_terminator(&mut self, kind: &mir::TerminatorKind<'tcx>) -> Result<Step, String> {
+    fn emit_terminator(
+        &mut self,
+        block: mir::BasicBlock,
+        kind: &mir::TerminatorKind<'tcx>,
+        span: rustc_span::Span,
+    ) -> Result<Step, String> {
         use rustc_middle::mir::TerminatorKind;
         match kind {
             TerminatorKind::Return => {
@@ -919,10 +1038,38 @@ impl<'tcx> Lowering<'tcx> {
                                  flag and continues on its absence)"
                             ));
                         }
+                        // The W53 panic edge: branch to the successor when
+                        // the flag is clear (bz — the core's zero-branch),
+                        // then the synthesized panic block calls the stock
+                        // panic body through the GOT-indirect seam with the
+                        // stock message class + this span's Location; the
+                        // trailing join is the unreachable structural
+                        // branch the sketch names. The flag word stays the
+                        // no-silent-wrapping invariant's lever: a wrapping
+                        // plant returns the wrapped word, the branch never
+                        // fires, and the differential's catch sees `Ok`.
                         let flag = self.emit_operand(cond)?;
-                        let one = self.out.push(Inst::const_(self.at, 1));
-                        self.out.push(Inst::check(self.at, flag, one));
-                        return Ok(Step::Continue(*target));
+                        let ok_target = self
+                            .forge_of
+                            .get(target)
+                            .copied()
+                            .ok_or_else(|| "the layout missed a successor".to_owned())?;
+                        self.out.push(Inst::bz(self.at, flag, ok_target));
+                        let panic_id = self
+                            .panic_block_of
+                            .get(&block)
+                            .copied()
+                            .ok_or_else(|| {
+                                "the layout reserved no panic block for the overflow assert"
+                                    .to_owned()
+                            })?;
+                        let (msg_off, msg_len) = self.push_message_rodata(op)?;
+                        let loc_off = self.push_location_rodata(span)?;
+                        let msg_ptr = self.out.push(Inst::rodata_ref(panic_id, msg_off));
+                        let loc_ptr = self.out.push(Inst::rodata_ref(panic_id, loc_off));
+                        self.out.push(Inst::panic_call(panic_id, msg_ptr, loc_ptr, msg_len));
+                        self.out.push(Inst::br(panic_id, ok_target));
+                        return Ok(Step::End);
                     }
                     return Err(format!(
                         "the assert `{msg:?}` is outside the D-04 v1 subset (only bounds \

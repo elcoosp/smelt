@@ -40,3 +40,7 @@ core
 # CORPUS-300 leg's record) — delivered in the zip beside the perf/
 # artifacts.
 /gate300-logs
+
+# The gate53 evidence logs (the W52 AFTER row + the W53 gate record) —
+# delivered in the zip beside the perf/ artifacts.
+/gate53-logs

@@ -89,6 +89,34 @@ pub const MAX_ARGS: usize = 2;
 /// The fixture callee symbol the §2.5.3 relocation targets.
 pub const CALLED_SYMBOL: u64 = 0x5E17;
 
+/// The crate-qualified def path of the stock panic body the W53 overflow
+/// edges call: `core::panicking::panic` (the `&str` + `&Location` form
+/// the panic-const bodies forward to). The emitter's reloc, the image's
+/// foreign binding, and the executor's address derivation all fold this
+/// one path — the seam's symbol is a constant of the plan, never a
+/// per-crate derivation.
+pub const PANIC_EXTERN_PATH: &str = "core::panicking::panic";
+
+/// The stable symbol id of [`PANIC_EXTERN_PATH`] — the first eight bytes
+/// of the domain-separated BLAKE3 over the path, the same fold
+/// `smelt_codegen::forge::symbol_of` applies to a foreign def's
+/// crate-qualified path. The executor binds the stock body's address
+/// under this symbol; the covered call relocs resolve through it.
+#[must_use]
+pub fn panic_extern_symbol() -> u64 {
+    let folded = Key::domain(SYMBOL_LABEL, &[PANIC_EXTERN_PATH.as_bytes()]);
+    let raw: [u8; 8] = folded
+        .as_bytes()
+        .first_chunk::<8>()
+        .expect("a 32-byte key has an 8-byte prefix")
+        .to_owned();
+    u64::from_le_bytes(raw)
+}
+
+/// The symbol-label domain the plan's symbol folds share (the codegen
+/// crate's `SYMBOL_LABEL` carries the same literal).
+pub const SYMBOL_LABEL: &str = "smelt symbol 1";
+
 /// The dst sentinel: an instruction that produces no value.
 pub const NO_VALUE: u32 = u32::MAX;
 
@@ -142,6 +170,19 @@ pub enum Op {
     MulOv = 16,
     /// Return `a`; no dst, terminator.
     Ret = 12,
+    /// `dst = &rodata[imm]` — a pointer to the body's rodata at byte
+    /// offset `imm`. The W53 panic edge's message and Location constants
+    /// materialize through it; the pointer reloc rides
+    /// [`crate::ingot::RelocKind::RodataPtr`].
+    RodataRef = 17,
+    /// `panic(a, b, imm)` — the W53 overflow edge's diverging call to the
+    /// stock panic body through the GOT-indirect seam:
+    /// [`crate::ingot::RelocKind::GotIndirectCall`] names the foreign
+    /// symbol ([`panic_extern_symbol`]), `a` carries the message pointer,
+    /// `b` the Location pointer, `imm` the message length. No dst; the
+    /// call never returns — the block's trailing join is the unreachable
+    /// structural branch.
+    PanicCall = 18,
 }
 
 impl Op {
@@ -172,6 +213,8 @@ impl Op {
             14 => Some(Self::AddOv),
             15 => Some(Self::SubOv),
             16 => Some(Self::MulOv),
+            17 => Some(Self::RodataRef),
+            18 => Some(Self::PanicCall),
             _ => None,
         }
     }
@@ -180,7 +223,7 @@ impl Op {
     #[must_use]
     pub const fn reads_a(self) -> bool {
         match self {
-            Self::Nop | Self::Const | Self::Br => false,
+            Self::Nop | Self::Const | Self::Br | Self::RodataRef => false,
             Self::Add
             | Self::Sub
             | Self::Mul
@@ -194,7 +237,8 @@ impl Op {
             | Self::Ret
             | Self::AddOv
             | Self::SubOv
-            | Self::MulOv => true,
+            | Self::MulOv
+            | Self::PanicCall => true,
         }
     }
 
@@ -202,7 +246,13 @@ impl Op {
     #[must_use]
     pub const fn reads_b(self) -> bool {
         match self {
-            Self::Nop | Self::Const | Self::Br | Self::Bz | Self::Ret | Self::Load => false,
+            Self::Nop
+            | Self::Const
+            | Self::Br
+            | Self::Bz
+            | Self::Ret
+            | Self::Load
+            | Self::RodataRef => false,
             Self::Add
             | Self::Sub
             | Self::Mul
@@ -213,7 +263,8 @@ impl Op {
             | Self::Call
             | Self::AddOv
             | Self::SubOv
-            | Self::MulOv => true,
+            | Self::MulOv
+            | Self::PanicCall => true,
         }
     }
 
@@ -233,6 +284,7 @@ impl Op {
                 | Self::AddOv
                 | Self::SubOv
                 | Self::MulOv
+                | Self::RodataRef
         )
     }
 
@@ -246,7 +298,10 @@ impl Op {
     /// the `-O2` passes ([`crate::passes`]) may neither merge nor hoist.
     #[must_use]
     pub const fn is_impure(self) -> bool {
-        matches!(self, Self::Load | Self::Store | Self::Call | Self::Check)
+        matches!(
+            self,
+            Self::Load | Self::Store | Self::Call | Self::Check | Self::PanicCall
+        )
     }
 }
 
@@ -518,6 +573,37 @@ impl Inst {
         }
     }
 
+    /// A [`Op::RodataRef`] in `block` pointing at rodata byte `offset`.
+    #[must_use]
+    pub const fn rodata_ref(block: u32, offset: u64) -> Self {
+        Self {
+            op: Op::RodataRef.code(),
+            block,
+            imm: offset,
+            dst: NO_VALUE,
+            a: 0,
+            b: 0,
+            aux: 0,
+        }
+    }
+
+    /// A [`Op::PanicCall`] in `block`: the stock panic body through the
+    /// GOT-indirect seam, called with the message pointer `msg`, the
+    /// Location pointer `loc`, and the message length `len`. The call
+    /// never returns.
+    #[must_use]
+    pub const fn panic_call(block: u32, msg: u32, loc: u32, len: u64) -> Self {
+        Self {
+            op: Op::PanicCall.code(),
+            block,
+            imm: len,
+            dst: NO_VALUE,
+            a: msg,
+            b: loc,
+            aux: 0,
+        }
+    }
+
     /// A [`Op::Ret`] in `block` returning `val`.
     #[must_use]
     pub const fn ret(block: u32, val: u32) -> Self {
@@ -545,6 +631,15 @@ pub struct Body {
     arity: u32,
     next: u32,
     insts: Vec<Inst>,
+    /// The body's rodata bytes — the W53 panic edges' message strings and
+    /// Location records. Offsets are byte positions in this buffer; a
+    /// [`Op::RodataRef`] names one and the ingot tiling appends it.
+    rodata: Vec<u8>,
+    /// RODATA-relative pointer patches: a [`crate::ingot::RelocKind::DataPtr`]
+    /// record's `code_off` names the rodata offset of the pointer word,
+    /// `target` the rodata offset it points at (the Location record's
+    /// file pointer rides it).
+    data_relocs: Vec<crate::ingot::Reloc>,
 }
 
 impl Body {
@@ -565,6 +660,8 @@ impl Body {
             arity,
             next: arity,
             insts: Vec::new(),
+            rodata: Vec::new(),
+            data_relocs: Vec::new(),
         }
     }
 
@@ -584,6 +681,45 @@ impl Body {
     #[must_use]
     pub fn insts(&self) -> &[Inst] {
         &self.insts
+    }
+
+    /// The body's rodata bytes (the W53 panic edges' constants).
+    #[must_use]
+    pub fn rodata(&self) -> &[u8] {
+        &self.rodata
+    }
+
+    /// Append bytes to the body's rodata; returns the byte offset the
+    /// bytes landed at.
+    pub fn push_rodata(&mut self, bytes: &[u8]) -> u64 {
+        let offset = u64::try_from(self.rodata.len()).unwrap_or(u64::MAX);
+        self.rodata.extend_from_slice(bytes);
+        offset
+    }
+
+    /// Pad the rodata to an 8-byte boundary.
+    pub fn align_rodata(&mut self) {
+        while self.rodata.len() % 8 != 0 {
+            self.rodata.push(0);
+        }
+    }
+
+    /// The rodata-relative pointer patches (the Location record's file
+    /// pointer).
+    #[must_use]
+    pub fn data_relocs(&self) -> &[crate::ingot::Reloc] {
+        &self.data_relocs
+    }
+
+    /// Record a rodata-relative pointer patch: the 64-bit word at rodata
+    /// offset `site` patches to rodata offset `target` at link time.
+    pub fn push_data_reloc(&mut self, site: u64, target: u64) {
+        let code_off = u32::try_from(site).unwrap_or(u32::MAX);
+        self.data_relocs.push(crate::ingot::Reloc::new(
+            code_off,
+            crate::ingot::RelocKind::DataPtr,
+            target,
+        ));
     }
 
     /// The mutable instruction slice: the harness lever the planted-bug
@@ -1001,6 +1137,11 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             }
             Op::Check => 12, // SUBS + B.LT + BRK
             Op::Call => 24,  // two arg moves + the 12-byte trampoline span + result move
+            // RodataRef: ADRP x8 + ADD x8 + the move into dst.
+            Op::RodataRef => 12,
+            // PanicCall: the message pointer move, the length MOVZ+MOVK,
+            // the Location pointer move, and the 12-byte trampoline span.
+            Op::PanicCall => 28,
         },
         Target::LinuxX86_64 => match op {
             Op::Nop => 1,
@@ -1017,17 +1158,29 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             // first. Ret: move into rax + RET — the value never sits in
             // rax (the call-clobbered return register).
             Op::Mul => 7,
-            Op::Ret => 4,
+            // Ret: move into rax + the four callee-saved pops (the SysV
+            // prologue's pushes) + RET.
+            Op::Ret => 10,
             Op::Check => 11, // CMP + JL + UD2
             Op::Br => 5,     // JMP rel32
             Op::Bz => 9,     // TEST + JE rel32
-            // CmpLt (MOV imm32 + CMP + SETL) and Call (two arg moves + the
-            // 5-byte CALL span + result move) both weigh 14 bytes — the same
-            // shape the W51 flag ops ride: the move into dst (3), the op (3,
-            // or the two-byte-opcode IMUL's 4), SETO (4), and the MOVZX that
-            // materializes the flag byte as the 0/1 word (4).
-            Op::CmpLt | Op::Call | Op::AddOv | Op::SubOv => 14,
+            // CmpLt and the W51 flag ops weigh 14 bytes — the move into dst
+            // (3), the op (3, or the two-byte-opcode IMUL's 4), SETO (4),
+            // and the MOVZX that materializes the flag byte as the 0/1
+            // word (4).
+            Op::CmpLt | Op::AddOv | Op::SubOv => 14,
             Op::MulOv => 15,
+            // Call: the alignment push (1), the two arg moves into the
+            // SysV argument registers (3 + 3), the 6-byte indirect-call
+            // span, the result move (3), and the alignment pop (1).
+            Op::Call => 17,
+            // RodataRef: LEA r64, [RIP+disp32].
+            Op::RodataRef => 7,
+            // PanicCall: the alignment push (1), the message pointer move
+            // (3), the message length movabs (10), the Location pointer
+            // move (3), and the 6-byte indirect-call span — the call
+            // diverges, so no result move and no pop.
+            Op::PanicCall => 23,
         },
     }
 }
@@ -1140,7 +1293,13 @@ fn encode_aarch64_inst(
         }
         // The guard, the call, and the terminators share the block map and
         // the branch-range checks; they encode in one place.
-        Op::Check | Op::Call | Op::Br | Op::Bz | Op::Ret => {
+        Op::Check
+        | Op::Call
+        | Op::Br
+        | Op::Bz
+        | Op::Ret
+        | Op::RodataRef
+        | Op::PanicCall => {
             encode_aarch64_control(inst, alloc, offset, block_starts, out)
         }
     }
@@ -1226,6 +1385,43 @@ fn encode_aarch64_control(
             }
             out.push(0xD65F_03C0); // RET x30
             Ok(None)
+        }
+        Op::RodataRef => {
+            // ADRP x8 + ADD x8, low12 — the pointer the RodataPtr relocation
+            // patches — then the move into dst (x8 is the patcher's fixed
+            // pair register, never allocatable).
+            let dst = aarch64_reg(
+                alloc
+                    .reg_of(inst.dst)
+                    .expect("verify() proved every used handle is allocated"),
+            );
+            out.push(crate::ingot::aarch64::adrp(8, offset, 0));
+            out.push(crate::ingot::aarch64::add(8, 8, 0));
+            out.push(0xAA00_0000 | (8 << 16) | (31 << 5) | dst); // mov dst, x8
+            let site = u32::try_from(offset).map_err(|_| Error::Overflow)?;
+            Ok(Some(Reloc::new(site, RelocKind::RodataPtr, inst.imm)))
+        }
+        Op::PanicCall => {
+            // The W53 diverging call to the stock panic body: the message
+            // pointer into x0, the message length into x1 (MOVZ+MOVK, one
+            // fixed two-word form for the plan's message lengths), the
+            // Location pointer into x2, then the §2.5.3 trampoline span the
+            // GotIndirectCall relocation resolves through the foreign
+            // symbol's GOT entry. No result move — the call never returns.
+            out.push(0xAA00_0000 | (reg(inst.a) << 16) | (31 << 5)); // mov x0, msg
+            let len = u32::try_from(inst.imm).unwrap_or(u32::MAX);
+            out.push(0xD280_0000 | ((len & 0xFFFF) << 5) | 1); // movz x1, len
+            out.push(0xF2A0_0000 | ((len >> 16) << 5) | 1); // movk x1, len>>16
+            out.push(0xAA00_0000 | (reg(inst.b) << 16) | (31 << 5) | 2); // mov x2, loc
+            let span = u32::try_from(offset).map_err(|_| Error::Overflow)? + 16;
+            out.push(0xD503_201F);
+            out.push(0xD503_201F);
+            out.push(0xD503_201F);
+            Ok(Some(Reloc::new(
+                span,
+                RelocKind::GotIndirectCall,
+                panic_extern_symbol(),
+            )))
         }
         _ => Err(Error::Integrity),
     }
@@ -1378,7 +1574,13 @@ fn encode_x86_64_inst(
         }
         // The guard, the call, and the terminators share the branch
         // encoders and the §2.5.3 CALL span; they encode in one place.
-        Op::Check | Op::Call | Op::Br | Op::Bz | Op::Ret => {
+        Op::Check
+        | Op::Call
+        | Op::Br
+        | Op::Bz
+        | Op::Ret
+        | Op::RodataRef
+        | Op::PanicCall => {
             encode_x86_64_control(inst, alloc, offset, block_starts, out)
         }
     }
@@ -1435,13 +1637,21 @@ fn encode_x86_64_control(
             Ok(None)
         }
         Op::Call => {
-            // Mini-ABI: args move into rcx/rdx, the CALL rel32 span is
-            // reserved as five nops, the result moves out of rax.
-            mov_rr(out, 1, reg(inst.a)); // mov rcx, a
-            mov_rr(out, 2, reg(inst.b)); // mov rdx, b
-            let span = u32::try_from(offset).map_err(|_| Error::Overflow)? + 6;
-            out.extend_from_slice(&[0x90; 5]);
+            // W53 mini-ABI: the alignment push keeps the call site 16-byte
+            // aligned (the prologue's four callee-saved pushes leave rsp at
+            // entry-32, an odd multiple of 8), the args move into the SysV
+            // argument registers rdi/rsi — the registers the callee's
+            // prologue moves out of — the 6-byte span covers either the
+            // direct `CALL rel32` or the indirect `CALL [RIP+disp32]` the
+            // image's patcher resolves, the result moves out of rax, and
+            // the alignment pops.
+            out.push(0x50); // push rax
+            mov_rr(out, 7, reg(inst.a)); // mov rdi, a
+            mov_rr(out, 6, reg(inst.b)); // mov rsi, b
+            let span = u32::try_from(offset).map_err(|_| Error::Overflow)? + 7;
+            out.extend_from_slice(&[0x90; 6]);
             mov_rr(out, reg(inst.dst), 0); // mov dst, rax
+            out.push(0x58); // pop rax
             Ok(Some(Reloc::new(span, RelocKind::RipRel, inst.imm)))
         }
         Op::Br => {
@@ -1474,8 +1684,47 @@ fn encode_x86_64_control(
             if ra != 0 {
                 mov_rr(out, 0, ra); // mov rax, a
             }
+            // The SysV epilogue: restore the four callee-saved registers the
+            // prologue pushed, in reverse order (r13, r12, rbp, rbx).
+            out.push(0x41); out.push(0x5D); // pop r13
+            out.push(0x41); out.push(0x5C); // pop r12
+            out.push(0x5D); // pop rbp
+            out.push(0x5B); // pop rbx
             out.push(0xC3); // RET
             Ok(None)
+        }
+        Op::RodataRef => {
+            // LEA r64, [RIP+disp32] — the pointer the RodataPtr relocation
+            // patches to the ingot's rodata base plus the named offset. The
+            // disp32 sits at site+3 (REX + opcode + ModRM).
+            let dst = reg(inst.dst);
+            out.push(rex(true, dst >= 8, false));
+            out.push(0x8D);
+            out.push(((dst & 0x7) << 3) | 0x05); // mod=00, rm=101: RIP-relative
+            out.extend_from_slice(&0_i32.to_le_bytes());
+            let site = u32::try_from(offset).map_err(|_| Error::Overflow)?;
+            Ok(Some(Reloc::new(site, RelocKind::RodataPtr, inst.imm)))
+        }
+        Op::PanicCall => {
+            // The W53 diverging call to the stock panic body: the alignment
+            // push, the message pointer into rdi, the message length into
+            // rsi (movabs, one fixed form), the Location pointer into rdx,
+            // then the 6-byte indirect-call span the GotIndirectCall
+            // relocation resolves through the foreign symbol's GOT entry.
+            // No result move, no pop — the call never returns.
+            out.push(0x50); // push rax
+            mov_rr(out, 7, reg(inst.a)); // mov rdi, msg
+            out.push(rex(true, false, false));
+            out.push(0xBE); // movabs rsi, imm64
+            out.extend_from_slice(&inst.imm.to_le_bytes());
+            mov_rr(out, 2, reg(inst.b)); // mov rdx, loc
+            let span = u32::try_from(offset).map_err(|_| Error::Overflow)? + 17;
+            out.extend_from_slice(&[0x90; 6]);
+            Ok(Some(Reloc::new(
+                span,
+                RelocKind::GotIndirectCall,
+                panic_extern_symbol(),
+            )))
         }
         _ => Err(Error::Integrity),
     }
@@ -1528,10 +1777,15 @@ pub fn emit(
     // Pre-pass: byte lengths place every block before the encoders run.
     let prologue_words = usize::try_from(body.arity()).unwrap_or(0).min(MAX_ARGS);
     let mut block_starts: BTreeMap<u32, u64> = BTreeMap::new();
-    let mut offset = match target {
-        Target::AppleSilicon | Target::LinuxArm64 => u64::try_from(prologue_words).unwrap_or(0) * 4,
-        Target::LinuxX86_64 => u64::try_from(prologue_words * 3).unwrap_or(0),
+    // W53: the x86-64 prologue pushes the four callee-saved registers the
+    // plan's register set allocates (SysV compliance — a stock caller's
+    // live rbx/rbp/r12/r13 survive a forged call, and the unwinder's CFI
+    // names the save slots), then moves the arriving arguments.
+    let prologue_len = match target {
+        Target::AppleSilicon | Target::LinuxArm64 => prologue_words * 4,
+        Target::LinuxX86_64 => 6 + prologue_words * 3,
     };
+    let mut offset = u64::try_from(prologue_len).unwrap_or(0);
     for inst in body.insts() {
         block_starts.entry(inst.block).or_insert(offset);
         offset += u64::try_from(inst_bytes(inst, target)).unwrap_or(0);
@@ -1543,7 +1797,9 @@ pub fn emit(
         Target::AppleSilicon | Target::LinuxArm64 => {
             let mut words = Vec::new();
             // Prologue: move each arriving arg out of its call-argument
-            // register (x0/x1) into its allocated register.
+            // register (x0/x1) into its allocated register. The plan's
+            // AArch64 register set (x2-x9) is caller-saved, so the prologue
+            // needs no callee-saved saves.
             for arg in 0..prologue_words {
                 let arrival = u32::try_from(arg).unwrap_or(NO_VALUE);
                 let assigned = aarch64_reg(
@@ -1568,10 +1824,16 @@ pub fn emit(
             for word in &words {
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
-            build_ingot(key, symbol, &bytes, relocs)
+            build_ingot(key, symbol, &bytes, relocs, body)
         }
         Target::LinuxX86_64 => {
             let mut bytes = Vec::new();
+            // W53: the four callee-saved pushes (rbx, rbp, r12, r13 — 6
+            // bytes) the SysV contract and the composed CFI both name.
+            bytes.push(0x53); // push rbx
+            bytes.push(0x55); // push rbp
+            bytes.push(0x41); bytes.push(0x54); // push r12
+            bytes.push(0x41); bytes.push(0x55); // push r13
             for arg in 0..prologue_words {
                 let arrival = ARG_REGS[arg];
                 let assigned = X86_REGS[usize::try_from(
@@ -1595,18 +1857,91 @@ pub fn emit(
                 }
                 offset += u64::try_from(inst_bytes(inst, target)).unwrap_or(0);
             }
-            build_ingot(key, symbol, &bytes, relocs)
+            build_ingot(key, symbol, &bytes, relocs, body)
         }
     }
 }
 
+/// The x86-64 CFI chain the W53 unwinding rides: one CIE whose initial
+/// rule names the forged prologue's steady-state CFA (rsp + 48 — the four
+/// callee-saved pushes plus the call sites' alignment push) and one FDE
+/// whose rules place the prologue's save slots (rbx/rbp/r12/r13, then the
+/// return address) after the prologue's length. The frame address is a
+/// zero placeholder the executor patches at registration time (the
+/// absptr cannot ride CAS bytes under ASLR — the D-08 composer's own
+/// contract).
+#[must_use]
+fn compose_cfi_chain(code_len: u64, prologue_len: u8) -> Vec<u8> {
+    let mut cie: Vec<u8> = vec![
+        0, 0, 0, 0, // length placeholder
+        0, 0, 0, 0, // CIE_id: zero distinguishes a CIE
+        0x01, // version
+        0x00, // augmentation: empty — absptr FDE encoding
+        0x01, // code_alignment_factor
+        0x78, // data_alignment_factor (sleb128 -8)
+        0x10, // return_address_register
+        0x0C, 0x07, 0x30, // DW_CFA_def_cfa rsp(7), 48
+    ];
+    while cie.len() != 16 {
+        cie.push(0x00); // DW_CFA_nop padding; the FDE lands 8-aligned at 16
+    }
+    let content_len = (cie.len() - 4) as u32;
+    cie[0..4].copy_from_slice(&content_len.to_le_bytes());
+    // The FDE's CFI: advance past the prologue, then the save-slot offsets
+    // (each rule: DW_CFA_offset reg, uleb slot — slot steps of 8 down from
+    // the CFA).
+    let mut cfi: Vec<u8> = vec![0x40 | prologue_len]; // DW_CFA_advance_loc
+    let rule = |out: &mut Vec<u8>, reg: u8, slot: u8| {
+        out.push(0x80 | reg);
+        out.push(slot);
+    };
+    rule(&mut cfi, 3, 2); // rbx at CFA-16
+    rule(&mut cfi, 6, 3); // rbp at CFA-24
+    rule(&mut cfi, 12, 4); // r12 at CFA-32
+    rule(&mut cfi, 13, 5); // r13 at CFA-40
+    rule(&mut cfi, 16, 1); // the return address at CFA-8
+    while cfi.len() % 4 != 0 {
+        cfi.push(0x00);
+    }
+    let fde_content_len = (4 + 8 + 8 + cfi.len()) as u32;
+    let mut chain = cie;
+    chain.extend_from_slice(&fde_content_len.to_le_bytes());
+    chain.extend_from_slice(&20_u32.to_le_bytes()); // the cie_ptr field's own offset
+    chain.extend_from_slice(&0_u64.to_le_bytes()); // pc_begin: the executor's placeholder
+    chain.extend_from_slice(&code_len.to_le_bytes());
+    chain.extend_from_slice(&cfi);
+    chain.extend_from_slice(&0_u32.to_le_bytes()); // the section terminator
+    chain
+}
+
 /// Assemble the ingot record: header keyed by the compile identity, the
-/// code bytes, and the sorted relocation table.
-fn build_ingot(key: Key, symbol: u64, code: &[u8], mut relocs: Vec<Reloc>) -> Result<Ingot, Error> {
+/// code bytes, the sorted relocation table (the W53 panic edge's
+/// data-reloc pointers merge in), the body's rodata (the message +
+/// Location constants), and — on the x86-64 lane — the CFI chain the
+/// D-08 registration walks.
+fn build_ingot(
+    key: Key,
+    symbol: u64,
+    code: &[u8],
+    mut relocs: Vec<Reloc>,
+    body: &Body,
+) -> Result<Ingot, Error> {
+    relocs.extend_from_slice(body.data_relocs());
     relocs.sort_by_key(|reloc| reloc.code_off);
     let mut builder = IngotBuilder::new(key);
     builder.symbol(symbol);
     builder.code(code);
+    builder.rodata(body.rodata());
+    // The unwind region: the x86-64 lane composes the forged prologue's
+    // CFI (the unwinding the W53 panic edge rides); the AArch64 lane's
+    // unwinding stays the macOS compact-unwind lane's (the standing
+    // not-run).
+    let prologue_bytes = 6 + 3 * usize::try_from(body.arity()).unwrap_or(0);
+    let prologue_len = u8::try_from(prologue_bytes).unwrap_or(u8::MAX);
+    builder.unwind(&compose_cfi_chain(
+        u64::try_from(code.len()).unwrap_or(0),
+        prologue_len,
+    ));
     for reloc in &relocs {
         builder.reloc(*reloc);
     }

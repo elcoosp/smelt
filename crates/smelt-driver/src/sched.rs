@@ -1558,16 +1558,12 @@ fn propagate_stock_demand(slice: &[SliceUnit], children: &[Vec<usize>]) -> Vec<b
 /// against the dependency's published GOT entry across the warm cycles.
 /// The artifact of record an inherited close exported stands untouched;
 /// the re-link is the binding-table half of the ride.
-fn resolve_covered_pending(
-    pass: &BuildPass<'_>,
-    records: &mut FileStore,
-    slice: &mut [SliceUnit],
-    image: &mut Option<Image>,
-) -> bool {
-    // The covered units this cycle owes a decision: the parked attempts
-    // (FeCommitted, covered) and the prior generations' covered closes the
-    // reuse resolution carried in (Done, their record's primary artifact
-    // is the ingot link — a stock rlib never landed for them here).
+/// The covered positions this resolution owes a decision: the parked
+/// attempts (`FeCommitted`, covered) and the prior generations' covered
+/// closes the reuse resolution carried in (`Done`, their record's
+/// primary artifact is the ingot link — a stock rlib never landed for
+/// them here).
+fn covered_positions(pass: &BuildPass<'_>, slice: &[SliceUnit]) -> (Vec<usize>, Vec<usize>) {
     let parked: Vec<usize> = (0..slice.len())
         .filter(|&position| {
             slice[position].stage == Stage::FeCommitted && slice[position].covered == Some(true)
@@ -1581,10 +1577,44 @@ fn resolve_covered_pending(
                 })
         })
         .collect();
-    if parked.is_empty() && inherited.is_empty() {
-        return false;
+    (parked, inherited)
+}
+
+/// The inherited close's binding-table ride: the recorded ingot set
+/// re-links into the cycle's shared image through the real
+/// [`smelt_image::link_crate_ingots`] edge (the W52 schedule-order
+/// discipline), accounted under `INGOT_LINK` like the harvest's. Returns
+/// whether the ride held; a refusal — the store unreachable, the link
+/// error — is the honest R5 degradation the caller flips to stock.
+fn relink_inherited_close(
+    evidence_path: &Path,
+    mapped: &mut Image,
+    unit_name: &str,
+    relinked: bool,
+) -> bool {
+    if relinked {
+        return true;
     }
-    // The dependents per slice position: the graph's dep edges reversed.
+    // The store open rides the gate's own cost convention (the
+    // covered_vouch shape): a failed open is a link refusal — the
+    // recorded set is unreachable, the unit takes the stock path back.
+    let Ok(evidence) = FileStore::open_evidence(evidence_path) else {
+        return false;
+    };
+    let link_started = std::time::Instant::now();
+    let link = smelt_image::link_crate_ingots(&evidence, mapped, unit_name);
+    if link.is_ok() {
+        smelt_cas::stats::add_us(
+            smelt_cas::stats::INGOT_LINK,
+            smelt_cas::stats::elapsed_us(link_started.elapsed()),
+        );
+        return true;
+    }
+    false
+}
+
+/// The dependents per slice position: the graph's dep edges reversed.
+fn child_positions(pass: &BuildPass<'_>, slice: &[SliceUnit]) -> Vec<Vec<usize>> {
     let position_of: BTreeMap<usize, usize> = pass
         .slice_units
         .iter()
@@ -1599,7 +1629,23 @@ fn resolve_covered_pending(
             }
         }
     }
-    let demand = propagate_stock_demand(slice, &children);
+    children
+}
+
+fn resolve_covered_pending(
+    pass: &BuildPass<'_>,
+    records: &mut FileStore,
+    slice: &mut [SliceUnit],
+    image: &mut Option<Image>,
+) -> bool {
+    // The covered units this cycle owes a decision (the parked attempts
+    // and the inherited closes).
+    let (parked, inherited) = covered_positions(pass, slice);
+    if parked.is_empty() && inherited.is_empty() {
+        return false;
+    }
+    let children = child_positions(pass, slice);
+    let demand = propagate_stock_demand(slice, &child_positions(pass, slice));
     // The stock flip: the stale ingot-link artifact (an inherited close's)
     // is removed and the CG re-invocation becomes this generation's
     // record. Guarded: a flipped unit never flips twice (the decision loop
@@ -1718,32 +1764,20 @@ fn resolve_covered_pending(
                 // honest R5 degradation: the recorded set no longer
                 // links, the unit takes the stock path back, and the
                 // demand re-propagates.
-                if image.is_none() || relinked[position] {
+                if image.is_none() {
                     continue;
                 }
                 let mapped = image.as_mut().expect("the image is open");
-                // The store open rides the gate's own cost convention (the
-                // covered_vouch shape): a failed open is a link refusal —
-                // the recorded set is unreachable, the unit takes the
-                // stock path back.
-                let Ok(evidence) = FileStore::open_evidence(pass.evidence_path) else {
-                    smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
-                    resolved |= flip_to_stock(slice, position);
-                    flipped = true;
-                    break;
-                };
-                let link_started = std::time::Instant::now();
-                let link = smelt_image::link_crate_ingots(&evidence, mapped, &unit.name);
-                if link.is_ok() {
+                smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
+                if relink_inherited_close(
+                    pass.evidence_path,
+                    mapped,
+                    &unit.name,
+                    relinked[position],
+                ) {
                     relinked[position] = true;
-                    smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
-                    smelt_cas::stats::add_us(
-                        smelt_cas::stats::INGOT_LINK,
-                        smelt_cas::stats::elapsed_us(link_started.elapsed()),
-                    );
                     continue;
                 }
-                smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
                 resolved |= flip_to_stock(slice, position);
                 flipped = true;
                 break;

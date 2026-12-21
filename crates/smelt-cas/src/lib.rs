@@ -142,9 +142,9 @@ pub use fallback::{
 pub use filemap::FileStore;
 pub use forge::{
     Body, CALLED_SYMBOL, ForgeReport, ForgeViolation, INST_BYTES, Inst, MAX_ARGS, NO_VALUE, Op,
-    OverwritePlant, REGISTERS, drive_forge, drive_forge_lever, emit, forge_schedule,
-    planted_dangling_handle, planted_double_assign, planted_read_before_def,
-    planted_register_overwrite, regalloc, verify,
+    OverwritePlant, PANIC_EXTERN_PATH, REGISTERS, SYMBOL_LABEL, drive_forge, drive_forge_lever,
+    emit, forge_schedule, panic_extern_symbol, planted_dangling_handle, planted_double_assign,
+    planted_read_before_def, planted_register_overwrite, regalloc, verify,
 };
 pub use format::{
     ARENA_OFF, COLD_BIT, EXEC_BIT, FORMAT_VERSION, HEAD_BYTES, IndexEntry, Key, NAMESPACE,

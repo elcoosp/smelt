@@ -283,9 +283,15 @@ fn checked_bodies_emit_ingots_and_execute_value_identically() {
         code.windows(2).any(|w| w == [0x0F, 0xB6]),
         "the flag word materializes as 0/1 (MOVZX)"
     );
+    // W53: the overflow edge calls the stock panic body through the
+    // GOT-indirect seam — the W51 trap is replaced, never a silent wrap.
     assert!(
-        code.windows(2).any(|w| w == [0x0F, 0x0B]),
-        "the overflow edge encodes the trap (UD2), never a silent wrap"
+        code.windows(2).any(|w| w == [0xFF, 0x15]),
+        "the overflow edge encodes the GOT-indirect call to the stock panic body"
+    );
+    assert!(
+        !code.windows(2).any(|w| w == [0x0F, 0x0B]),
+        "the overflow edge no longer traps (the W51 UD2 deviation is closed)"
     );
 
     // The differential execution: every covered pair through the W16
@@ -303,6 +309,13 @@ fn checked_bodies_emit_ingots_and_execute_value_identically() {
 fn execute_value_identically(ingots: &[(Key, Ingot)]) {
     let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
         .expect("the dual-map W^X image opens on Linux");
+    // The W53 panic seam: the covered bodies' overflow edges call the
+    // stock panic body through the foreign symbol's GOT entry — reserved
+    // before any link (pending; the differential pairs never take the
+    // edge, so the entry stays unfilled here).
+    image
+        .reserve_extern(smelt_cas::panic_extern_symbol())
+        .expect("the panic symbol's GOT entry reserves");
     for (_, ingot) in ingots {
         image
             .link(ingot)
@@ -379,70 +392,105 @@ fn mul_stock(a: i64, b: i64) -> i64 {
 /// overflow"), the honest Forge encoding traps (SIGILL), and a planted
 /// wrapping-instead-of-checked encoding would RETURN the wrapped word and
 /// exit 0. The parent asserts the signal death.
+/// The W53 differential `should_panic` leg (the SIGILL trap control
+/// replaced): the overflow arms panic with the stock message class
+/// through the linked image — the panics are CATCHABLE (stock semantics),
+/// so the leg runs in-process under `catch_unwind`. A planted
+/// wrapping-instead-of-checked encoding would return the wrapped word and
+/// the catch would see `Ok`, which fails the leg.
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn the_overflow_edge_traps_instead_of_returning_the_wrapped_word() {
-    // The child leg: execute the named op's overflowing pair (the pair
-    // itself recomputed in `trap_exec_leg`).
-    use std::os::unix::process::ExitStatusExt;
-    if let Ok(op) = std::env::var("SMELT_W51_TRAP") {
-        trap_exec_leg(&op);
-        return; // unreachable: the trap kills the process first
-    }
-    for (op, _, _) in [
-        ("add", i64::MAX, 1),
-        ("sub", i64::MIN, 1),
-        ("mul", (1_i64 << 31), (1_i64 << 33)),
+fn the_overflow_edge_panics_with_the_stock_message() {
+    use std::panic::AssertUnwindSafe;
+    let driver = driver_binary();
+    let plugin = plugin_dylib();
+    for (op, a, b, expected) in [
+        ("add", i64::MAX, 1, "attempt to add with overflow"),
+        ("sub", i64::MIN, 1, "attempt to subtract with overflow"),
+        ("mul", (1_i64 << 31), (1_i64 << 33), "attempt to multiply with overflow"),
     ] {
-        let status = Command::new(std::env::current_exe().expect("the test exe resolves"))
-            .arg("the_overflow_edge_traps_instead_of_returning_the_wrapped_word")
-            .arg("--exact")
-            .arg("--nocapture")
-            .env("SMELT_W51_TRAP", op)
-            .status()
-            .expect("the child spawns");
-        assert!(
-            status.signal() == Some(4), // SIGILL — the core's trap
-            "`{op}` on an overflowing pair must trap (SIGILL), never return the wrapped \
-             word: {status:?}"
+        let dir = workspace_with(&format!("panic-{op}"), "checked", CHECKED_LIB);
+        build(&dir, &driver, &plugin);
+        let evidence = FileStore::open(&dir.join("target/smelt/fallbacks.cas"))
+            .expect("the evidence store opens");
+        let ingots = crate_ingots(&evidence, "checked");
+        let symbol = symbol_of(&format!("checked::{op}"));
+        let ingot = &ingots
+            .iter()
+            .find(|(_, ingot)| ingot.header().symbol == symbol)
+            .expect("the body's ingot is in the index")
+            .1;
+        let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
+            .expect("the dual-map image opens");
+        image
+            .reserve_extern(smelt_cas::panic_extern_symbol())
+            .expect("the panic symbol reserves");
+        image.link(ingot).expect("the body links");
+        image
+            .bind_extern(smelt_cas::panic_extern_symbol(), stock_panic_address())
+            .expect("the stock panic body binds");
+        // The D-08 walkability: the emitter's CFI chain rides the ingot's
+        // unwind region; patch the frame address and register it.
+        let binding = image.binding(symbol).expect("the binding answers");
+        let mut chain = ingot.unwind().to_vec();
+        assert!(chain.len() >= 48, "the emitter composed the CFI chain");
+        chain[24..32].copy_from_slice(&binding.slot_addr.to_le_bytes());
+        let words = chain.len().div_ceil(8);
+        let storage: &'static mut [u64] = Box::leak(vec![0_u64; words].into_boxed_slice());
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<u8>(), words * 8)
+        };
+        bytes[..chain.len()].copy_from_slice(&chain);
+        // The D-08 host seam, declared locally (the registration the walk
+        // through the forged frame needs).
+        unsafe extern "C" {
+            fn __register_frame(begin: *const u8);
+        }
+        unsafe { __register_frame(bytes.as_ptr()) };
+
+        let handle = image
+            .entry_handle(symbol)
+            .expect("the body published through the GOT");
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            handle.call_x86_64_words(a.cast_unsigned(), b.cast_unsigned())
+        }));
+        let payload = outcome
+            .err()
+            .unwrap_or_else(|| panic!("the overflowing {op} returned instead of panicking"));
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or_else(|| panic!("the {op} panic payload is a string"));
+        assert_eq!(
+            message, expected,
+            "the forged {op} panics with the stock message class"
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
-/// The child's leg: build through the real driver, link, execute the
-/// overflowing pair. Every exit path below is a control failure — the
-/// honest encoding never reaches the `return`.
+/// The stock panic body's address in this process (the mangled-name
+/// linkage the W53 executor seam derives).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn trap_exec_leg(op: &str) {
-    let (a, b) = match op {
-        "add" => (i64::MAX, 1),
-        "sub" => (i64::MIN, 1),
-        "mul" => ((1_i64 << 31), (1_i64 << 33)),
-        other => panic!("no such trap leg: {other}"),
-    };
-    let driver = driver_binary();
-    let plugin = plugin_dylib();
-    let dir = workspace_with(&format!("trap-{op}"), "checked", CHECKED_LIB);
-    build(&dir, &driver, &plugin);
-    let evidence =
-        FileStore::open(&dir.join("target/smelt/fallbacks.cas")).expect("the evidence store opens");
-    let ingots = crate_ingots(&evidence, "checked");
-    let symbol = symbol_of(&format!("checked::{op}"));
-    let ingot = &ingots
-        .iter()
-        .find(|(_, ingot)| ingot.header().symbol == symbol)
-        .unwrap_or_else(|| panic!("the {op} body's ingot is in the index"))
-        .1;
-    let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
-        .expect("the dual-map image opens");
-    image.link(ingot).expect("the body links");
-    let handle = image
-        .entry_handle(symbol)
-        .expect("the body published through the GOT");
-    // The honest encoding traps here (SIGILL). A wrapping plant would
-    // fall through to this unreachable return and FAIL the leg.
-    let _ = handle.call_x86_64_words(a.cast_unsigned(), b.cast_unsigned());
-    panic!("the overflowing {op} returned instead of trapping");
+#[repr(C)]
+struct StockLocation {
+    file_ptr: *const u8,
+    file_len: u64,
+    line: u32,
+    col: u32,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "Rust" {
+    #[link_name = "_RNvNtCshASGq61UpBG_4core9panicking5panic"]
+    fn stock_panic(msg_ptr: *const u8, msg_len: usize, location: *const StockLocation) -> !;
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn stock_panic_address() -> u64 {
+    let pointer: unsafe extern "Rust" fn(*const u8, usize, *const StockLocation) -> ! = stock_panic;
+    pointer as *const () as usize as u64
 }
 
 /// §3.6 invariant 3 at the v2 subset: two fresh default-flag builds of the
