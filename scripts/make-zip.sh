@@ -12,7 +12,14 @@ cd "$ROOT"
 LIST="$(mktemp)"
 git ls-files > "$LIST"
 # The explicit untracked enumeration: the delivery's own artifacts.
+# W53's lesson (this session's anchor miss): every new test file is named
+# here EXPLICITLY — the W53 session's zip dropped
+# crates/smelt-codegen/tests/m9_w53_panic_edge_fidelity.rs because only
+# the gate-log directory enumeration matched, and the dropped file cost
+# the next session its acceptance suite.
 for f in ship.toml .github/pr-body.md W50-FINAL-STATE.md crates/smelt-driver/tests/m9_corpus_covered_artifact.rs \
+    crates/smelt-codegen/tests/m9_w53_panic_edge_fidelity.rs \
+    crates/smelt/tests/m9_w53_test_path_panic.rs \
     crates/smelt-cas/src/session_clock.rs \
     vendor/cc_vendor/cc/src/target/apple.rs \
     vendor/cc_vendor/cc/src/target/generated.rs \
