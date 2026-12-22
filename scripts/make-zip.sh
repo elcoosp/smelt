@@ -20,6 +20,8 @@ git ls-files > "$LIST"
 for f in ship.toml .github/pr-body.md W50-FINAL-STATE.md crates/smelt-driver/tests/m9_corpus_covered_artifact.rs \
     crates/smelt-driver/tests/m9_w55_covered_warm_load.rs \
     crates/smelt-codegen/tests/m9_w53_panic_edge_fidelity.rs \
+    crates/smelt-codegen/tests/m9_w55_chained_checked_add.rs \
+    crates/smelt-codegen/tests/m9_w54_bitwise_trio.rs \
     crates/smelt-codegen/tests/m9_w56_shift_edge.rs \
     crates/smelt-cas/tests/m9_w56_shift_encodings.rs \
     crates/smelt/tests/m9_w53_test_path_panic.rs \
