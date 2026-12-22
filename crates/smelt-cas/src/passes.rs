@@ -130,7 +130,14 @@ pub struct PipelineReport {
 /// The ops whose duplicate can be merged or whose instruction can be
 /// hoisted without changing what the program does.
 const fn is_pure(op: Op) -> bool {
-    matches!(op, Op::Const | Op::Add | Op::Sub | Op::Mul | Op::CmpLt)
+    // The W56 growth: the -O2 table recognizes the pure word arithmetic
+    // the emitter covers — the bitwise/shift ops are functions of their
+    // operands alone (no machine flag, no memory, no panic edge), so CSE
+    // and LICM may merge and hoist them exactly like Add/Sub/Mul.
+    matches!(
+        op,
+        Op::Const | Op::Add | Op::Sub | Op::Mul | Op::Xor | Op::Shl | Op::Shr | Op::CmpLt
+    )
 }
 
 /// Splice every call whose callee is on file. A callee qualifies when it
