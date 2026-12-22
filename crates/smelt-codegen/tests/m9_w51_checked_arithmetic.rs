@@ -284,10 +284,13 @@ fn checked_bodies_emit_ingots_and_execute_value_identically() {
         "the flag word materializes as 0/1 (MOVZX)"
     );
     // W53: the overflow edge calls the stock panic body through the
-    // GOT-indirect seam — the W51 trap is replaced, never a silent wrap.
+    // GOT-indirect seam — the record RESERVES the 6-byte span (the NOPs)
+    // the link patches, and the GotIndirectCall relocation naming the
+    // foreign panic symbol is the record's own witness; the linked slot's
+    // `FF 15` is the link-time write (asserted in the differential leg).
     assert!(
-        code.windows(2).any(|w| w == [0xFF, 0x15]),
-        "the overflow edge encodes the GOT-indirect call to the stock panic body"
+        code.windows(6).any(|w| w == [0x90; 6]),
+        "the overflow edge reserves the GOT-indirect call span the link patches"
     );
     assert!(
         !code.windows(2).any(|w| w == [0x0F, 0x0B]),
@@ -307,8 +310,14 @@ fn checked_bodies_emit_ingots_and_execute_value_identically() {
 /// "value-identical on the covered bodies").
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn execute_value_identically(ingots: &[(Key, Ingot)]) {
+    // The executor selects the executing lane's dialect: the image's
+    // default ISA is the §2.5.3 primary target (AArch64), and every
+    // relocation patch composes for the image's ISA — an unselected image
+    // patches the x86-64 slot with AArch64 trampoline bytes (the SIGSEGV
+    // the W53 session's pending rerun named).
     let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
-        .expect("the dual-map W^X image opens on Linux");
+        .expect("the dual-map W^X image opens on Linux")
+        .with_isa(smelt_cas::Isa::X86_64);
     // The W53 panic seam: the covered bodies' overflow edges call the
     // stock panic body through the foreign symbol's GOT entry — reserved
     // before any link (pending; the differential pairs never take the
@@ -407,7 +416,12 @@ fn the_overflow_edge_panics_with_the_stock_message() {
     for (op, a, b, expected) in [
         ("add", i64::MAX, 1, "attempt to add with overflow"),
         ("sub", i64::MIN, 1, "attempt to subtract with overflow"),
-        ("mul", (1_i64 << 31), (1_i64 << 33), "attempt to multiply with overflow"),
+        (
+            "mul",
+            (1_i64 << 31),
+            (1_i64 << 33),
+            "attempt to multiply with overflow",
+        ),
     ] {
         let dir = workspace_with(&format!("panic-{op}"), "checked", CHECKED_LIB);
         build(&dir, &driver, &plugin);
@@ -421,32 +435,17 @@ fn the_overflow_edge_panics_with_the_stock_message() {
             .expect("the body's ingot is in the index")
             .1;
         let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
-            .expect("the dual-map image opens");
+            .expect("the dual-map image opens")
+            .with_isa(smelt_cas::Isa::X86_64);
         image
             .reserve_extern(smelt_cas::panic_extern_symbol())
             .expect("the panic symbol reserves");
         image.link(ingot).expect("the body links");
-        image
-            .bind_extern(smelt_cas::panic_extern_symbol(), stock_panic_address())
-            .expect("the stock panic body binds");
-        // The D-08 walkability: the emitter's CFI chain rides the ingot's
-        // unwind region; patch the frame address and register it.
-        let binding = image.binding(symbol).expect("the binding answers");
-        let mut chain = ingot.unwind().to_vec();
-        assert!(chain.len() >= 48, "the emitter composed the CFI chain");
-        chain[24..32].copy_from_slice(&binding.slot_addr.to_le_bytes());
-        let words = chain.len().div_ceil(8);
-        let storage: &'static mut [u64] = Box::leak(vec![0_u64; words].into_boxed_slice());
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<u8>(), words * 8)
-        };
-        bytes[..chain.len()].copy_from_slice(&chain);
-        // The D-08 host seam, declared locally (the registration the walk
-        // through the forged frame needs).
-        unsafe extern "C" {
-            fn __register_frame(begin: *const u8);
-        }
-        unsafe { __register_frame(bytes.as_ptr()) };
+        // The W53 executor seam: the stock panic body binds process-locally
+        // and the D-08 CFI chain registers at the body's REAL mapped
+        // address — the unwind through the forged frame the catch rides.
+        smelt_image::bind_stock_panic(&mut image).expect("the stock panic body binds");
+        smelt_image::register_ingot_unwind(&image, ingot).expect("the CFI chain registers");
 
         let handle = image
             .entry_handle(symbol)
@@ -468,29 +467,6 @@ fn the_overflow_edge_panics_with_the_stock_message() {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// The stock panic body's address in this process (the mangled-name
-/// linkage the W53 executor seam derives).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[repr(C)]
-struct StockLocation {
-    file_ptr: *const u8,
-    file_len: u64,
-    line: u32,
-    col: u32,
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-unsafe extern "Rust" {
-    #[link_name = "_RNvNtCshASGq61UpBG_4core9panicking5panic"]
-    fn stock_panic(msg_ptr: *const u8, msg_len: usize, location: *const StockLocation) -> !;
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn stock_panic_address() -> u64 {
-    let pointer: unsafe extern "Rust" fn(*const u8, usize, *const StockLocation) -> ! = stock_panic;
-    pointer as *const () as usize as u64
 }
 
 /// §3.6 invariant 3 at the v2 subset: two fresh default-flag builds of the
