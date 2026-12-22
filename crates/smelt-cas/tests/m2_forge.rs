@@ -33,10 +33,10 @@
 
 use smelt_cas::{
     Body, CALLED_SYMBOL, CompileId, ForgeReport, ForgeViolation, INST_BYTES, ImagePlan, Ingot,
-    IngotBuilder, Inst, Key, Op, Panic, Producer, REGISTERS, Target, Tier, aarch64, compile_key,
-    drive_forge, drive_forge_lever, emit, forge_schedule, planted_dangling_handle,
-    planted_double_assign, planted_read_before_def, planted_register_overwrite, regalloc, verify,
-    x86_64,
+    IngotBuilder, Inst, Key, Op, Panic, Producer, REGISTERS, Reloc, RelocKind, Target, Tier,
+    aarch64, compile_key, drive_forge, drive_forge_lever, emit, forge_schedule,
+    planted_dangling_handle, planted_double_assign, planted_read_before_def,
+    planted_register_overwrite, regalloc, verify, x86_64,
 };
 
 /// The fixture caller's own symbol — distinct from `CALLED_SYMBOL`, which
@@ -704,4 +704,51 @@ fn the_x86_forged_call_pair_executes_through_the_image() {
     );
     let callee_handle = image.entry_handle(CALLEE).expect("the callee published");
     assert_eq!(callee_handle.call_x86_64(), 17, "the callee computes 17");
+}
+
+/// The relocation spaces are disjoint (the W53 slice-2 fixture's own
+/// refusal): a `DataPtr` record's `code_off` names a RODATA offset (the
+/// patcher's site arithmetic runs on the binding's rodata base), every
+/// other kind's names a CODE offset. A numeric tie across the two spaces
+/// patches two different bytes, so the builder refuses only same-space
+/// duplicates — and the tie itself is legal (the Location record's rodata
+/// offset lands on a code offset whenever the fixture's file path is
+/// short enough; the crate name must not decide the emit).
+#[test]
+fn a_dataptr_and_a_code_reloc_may_share_a_numeric_offset() {
+    // Same-space duplicates stay refused: two code-space relocs at one
+    // code offset would patch one site twice.
+    let mut builder = IngotBuilder::new(Key::of(b"duplicate code site"));
+    builder.symbol(0xA11CE);
+    builder.code(&[0x90; 16]);
+    builder.reloc(Reloc::new(8, RelocKind::RipRel, 0x51D));
+    builder.reloc(Reloc::new(8, RelocKind::RipRel, 0x51E));
+    let outcome = builder.finish();
+    assert!(
+        outcome.is_err(),
+        "two code-space relocs at one code offset stay refused"
+    );
+
+    // The cross-space tie assembles: the DataPtr's 8 names rodata byte 8
+    // while the code reloc's 8 names code byte 8.
+    let mut builder = IngotBuilder::new(Key::of(b"cross-space tie"));
+    builder.symbol(0xB0B);
+    builder.code(&[0x90; 16]);
+    builder.rodata(&[0x42; 16]);
+    builder.reloc(Reloc::new(8, RelocKind::RipRel, 0x51D));
+    builder.reloc(Reloc::new(8, RelocKind::DataPtr, 4));
+    let ingot = builder
+        .finish()
+        .expect("a DataPtr and a code reloc at one numeric offset are different sites");
+    let mut code_sites = 0;
+    let mut rodata_sites = 0;
+    for reloc in ingot.relocs() {
+        if RelocKind::from_code(reloc.kind) == Some(RelocKind::DataPtr) {
+            rodata_sites += 1;
+        } else {
+            code_sites += 1;
+        }
+    }
+    assert_eq!(code_sites, 1, "the code-space reloc rides");
+    assert_eq!(rodata_sites, 1, "the rodata-space reloc rides");
 }
