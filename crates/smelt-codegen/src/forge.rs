@@ -526,11 +526,11 @@ impl<'tcx> Lowering<'tcx> {
         if self.panic_block_of.contains_key(&block) {
             return;
         }
-        if let mir::TerminatorKind::Assert {
-            msg,
-            expected: false,
-            ..
-        } = &self.body[block].terminator.kind
+        // The W56 shift shape asserts the IN-RANGE condition itself
+        // (expected=true — the assert continues on its presence), so the
+        // reservation no longer pins the W51 polarity: any Overflow
+        // assert's panic block synthesizes the W53 branch-to-call.
+        if let mir::TerminatorKind::Assert { msg, .. } = &self.body[block].terminator.kind
             && matches!(&**msg, mir::AssertKind::Overflow(..))
         {
             let panic_id = self.id_count;
@@ -698,6 +698,8 @@ impl<'tcx> Lowering<'tcx> {
             mir::BinOp::Add => Ok("attempt to add with overflow"),
             mir::BinOp::Sub => Ok("attempt to subtract with overflow"),
             mir::BinOp::Mul => Ok("attempt to multiply with overflow"),
+            mir::BinOp::Shl => Ok("attempt to shift left with overflow"),
+            mir::BinOp::Shr => Ok("attempt to shift right with overflow"),
             other => Err(format!(
                 "the checked op `{other:?}` carries no stock message class (the W53 edge lowers add/sub/mul)"
             )),
@@ -814,8 +816,8 @@ impl<'tcx> Lowering<'tcx> {
             Rvalue::BinaryOp(BinOp::Sub, pair) => self.emit_binary(pair, Op::Sub),
             Rvalue::BinaryOp(BinOp::Mul, pair) => self.emit_binary(pair, Op::Mul),
             Rvalue::BinaryOp(BinOp::BitXor, pair) => self.emit_binary(pair, Op::Xor),
-            Rvalue::BinaryOp(BinOp::BitAnd, pair) => self.emit_binary(pair, Op::And),
-            Rvalue::BinaryOp(BinOp::BitOr, pair) => self.emit_binary(pair, Op::Or),
+            Rvalue::BinaryOp(BinOp::Shl, pair) => self.emit_binary(pair, Op::Shl),
+            Rvalue::BinaryOp(BinOp::Shr, pair) => self.emit_binary(pair, Op::Shr),
             Rvalue::BinaryOp(BinOp::Lt, pair) => self.emit_binary(pair, Op::CmpLt),
             // The checked ops mint their tuple handles through the
             // statement path (the only shape rustc emits them in — a
@@ -830,8 +832,8 @@ impl<'tcx> Lowering<'tcx> {
                      destination assign"
             )),
             Rvalue::BinaryOp(op, _) => Err(format!(
-                "the binary op `{op:?}` is outside the D-04 v3 subset: the core encodes \
-                 Add/Sub/Mul/Xor/And/Or/Lt (more arithmetic grows by explicit sub-orders)"
+                "the binary op `{op:?}` is outside the D-04 v2 subset: the core encodes \
+                 Add/Sub/Mul/Xor/Lt (more arithmetic grows by explicit sub-orders)"
             )),
             Rvalue::UnaryOp(op, _) => Err(format!(
                 "the unary op `{op:?}` is outside the D-04 v1 subset"
@@ -860,8 +862,8 @@ impl<'tcx> Lowering<'tcx> {
             Op::Sub => Inst::sub(self.at, left, right),
             Op::Mul => Inst::mul(self.at, left, right),
             Op::Xor => Inst::xor(self.at, left, right),
-            Op::And => Inst::and(self.at, left, right),
-            Op::Or => Inst::or(self.at, left, right),
+            Op::Shl => Inst::shl(self.at, left, right),
+            Op::Shr => Inst::shr(self.at, left, right),
             Op::CmpLt => Inst::cmp_lt(self.at, left, right),
             _ => return Err("the op is not a Forge binary op".to_owned()),
         };
@@ -1027,11 +1029,27 @@ impl<'tcx> Lowering<'tcx> {
         &mut self,
         block: mir::BasicBlock,
         cond: &mir::Operand<'tcx>,
+        expected: bool,
         op: mir::BinOp,
         target: mir::BasicBlock,
         span: rustc_span::Span,
     ) -> Result<Step, String> {
-        let flag = self.emit_operand(cond)?;
+        let condition = self.emit_operand(cond)?;
+        // The branch leaves for the successor when the PANIC flag reads 0,
+        // and the fall-through is the panic block. The W51 checked shape
+        // carries the machine flag in the condition (1 = the overflow, the
+        // assert expected=false). The W56 shift shape asserts the
+        // IN-RANGE condition itself (rustc's `expected` is true — the
+        // assert continues when the count sits below the width), so the
+        // panic flag folds from the condition by the pure `CmpLt` against
+        // 1 (the flag reads 1 exactly when the condition read 0 — the
+        // overflow), the W53 layout preserved without a second branch op.
+        let flag = if expected {
+            let one = self.out.push(Inst::const_(self.at, 1));
+            self.out.push(Inst::cmp_lt(self.at, condition, one))
+        } else {
+            condition
+        };
         let ok_target = self
             .forge_of
             .get(&target)
@@ -1090,14 +1108,15 @@ impl<'tcx> Lowering<'tcx> {
                     // panic message stays out: the trap is the §5 W51
                     // named deviation, never a silent wrap.
                     if let mir::AssertKind::Overflow(op, ..) = &**msg {
-                        if *expected {
-                            return Err(format!(
-                                "the overflow assert `{op:?}` whose success continues is \
-                                 outside the D-04 v2 subset (the checked shape asserts the \
-                                 flag and continues on its absence)"
-                            ));
-                        }
-                        return self.emit_overflow_panic(block, cond, *op, *target, span);
+                        // The W56 shift shape rides the same panic path
+                        // with the polarity flipped: rustc asserts the
+                        // IN-RANGE condition itself (expected=true — the
+                        // assert continues when the count sits below the
+                        // width), and `emit_overflow_panic` folds the
+                        // panic flag from it. The W51 machine-flag shape
+                        // (expected=false) keeps its own branch.
+                        return self
+                            .emit_overflow_panic(block, cond, *expected, *op, *target, span);
                     }
                     return Err(format!(
                         "the assert `{msg:?}` is outside the D-04 v1 subset (only bounds \
