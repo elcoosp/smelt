@@ -111,6 +111,11 @@ const ADRP_ADD_BYTES: usize = 8;
 /// Bytes of the x86-64 `CALL rel32`. §2.5.3.
 const CALL_BYTES: usize = 5;
 
+/// Bytes of the x86-64 `MOV r64,[RIP+disp32]` the §2.5.3 `RodataPtr` form
+/// writes in full when the site carries no pointer-form opcodes (the
+/// reserved-nop spans): REX.W + 0x8B + `ModRM` + disp32.
+const MOV_RIP_BYTES: usize = 7;
+
 /// Bytes of the `AArch64` `B` direct branch. §2.5.3.
 const BRANCH_BYTES: usize = 4;
 
@@ -1247,15 +1252,7 @@ impl Image {
                     .rod_addr
                     .checked_add(reloc.target)
                     .ok_or(Error::Overflow)?;
-                // W53: the disp32 patches IN PLACE (the site's opcode and
-                // ModRM are the encoder's — the demo fixtures' `MOV` load
-                // form and the emitter's `LEA` pointer form share the
-                // layout, disp32 at site+3), so the patch serves both
-                // shapes with the final bytes the full rewrite produced.
-                let disp = i32::try_from(addr.cast_signed() - (site.cast_signed() + 7))
-                    .map_err(|_| Error::Layout)?;
-                let bytes = disp.to_le_bytes();
-                self.write_bytes(binding, site + 3, 4, &bytes)
+                self.patch_rodata_ptr_x86_64(binding, site, addr)
             }
             // The W53 panic edge's call: indirect THROUGH the GOT entry,
             // so the entry can carry a FOREIGN address (the stock panic
@@ -1365,6 +1362,43 @@ impl Image {
     /// Resolve a relocation target symbol to its binding.
     fn resolve(&self, symbol: u64) -> Result<Bound, Error> {
         self.bound.get(&symbol).copied().ok_or(Error::NotFound)
+    }
+
+    /// The x86-64 `RodataPtr` completion: the site's own bytes name the
+    /// shape the patch serves. An emitter body carries the pointer-form
+    /// opcodes already (the W53 panic path's `LEA r64,[RIP+disp]` — the
+    /// emitter's dst sits in the `ModRM` reg field), so the disp32 patches
+    /// in place and the full rewrite would clobber the emitter's
+    /// register. A reserved span (the W19 fixtures' 7-byte canonical nop)
+    /// carries no opcode bytes, so the patch writes the §2.5.3 form IN
+    /// FULL — `REX.W + 0x8B + ModRM(00,reg,101) || le32(target-(pc+7))`,
+    /// register 0 (RAX), the encoding's reg index — the bytes the W19
+    /// fixture's acceptance reads. The in-place regression (the W53
+    /// change dropped the full rewrite for BOTH shapes) left the reserved
+    /// span's opcode bytes unwritten, the W19 rodata leg red since; the
+    /// read-back names which shape the patch completes, never a guessed
+    /// layout.
+    fn patch_rodata_ptr_x86_64(
+        &mut self,
+        binding: &Binding,
+        site: u64,
+        addr: u64,
+    ) -> Result<(), Error> {
+        let disp = i32::try_from(addr.cast_signed() - (site.cast_signed() + 7))
+            .map_err(|_| Error::Layout)?;
+        let opcodes = self.code_at(site, 3)?;
+        let pointer_form = opcodes.len() == 3
+            && (opcodes[0] & 0xF8) == 0x48 // REX.W (the w bit set)
+            && matches!(opcodes[1], 0x8B | 0x8D) // MOV/LEA r64, r/m64
+            && (opcodes[2] & 0xC7) == 0x05; // mod=00, rm=101: RIP-relative
+        if pointer_form {
+            self.write_bytes(binding, site + 3, 4, &disp.to_le_bytes())
+        } else {
+            let mut bytes = Vec::with_capacity(MOV_RIP_BYTES);
+            bytes.extend_from_slice(&[0x48, 0x8B, 0x05]); // REX.W + 0x8B + ModRM(00,0,101)
+            bytes.extend_from_slice(&disp.to_le_bytes());
+            self.write_bytes(binding, site, MOV_RIP_BYTES, &bytes)
+        }
     }
 
     /// Write `words.len() * 4` bytes of little-endian words at `site`, after
