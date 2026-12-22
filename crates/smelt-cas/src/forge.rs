@@ -198,6 +198,15 @@ pub enum Op {
     /// form, the `AArch64` LSRV) beside [`Op::Shl`]; the same W53 panic
     /// path guards its count edge.
     Shr = 20,
+    /// `dst = a & b` — the W54 D-04 v3 sub-order's pure word AND (the
+    /// bitwise trio's second leg; no overflow edge, no panic path).
+    /// Discriminant 21: the merge reconciliation's renumber — the lost W54
+    /// authored And=19/Or=20, and W56's landed Shl/Shr now own 19/20, so
+    /// the trio rides the next free codes (never reusing 19/20).
+    And = 21,
+    /// `dst = a | b` — the W54 D-04 v3 sub-order's pure word OR (the
+    /// bitwise trio's third leg; no overflow edge, no panic path).
+    Or = 22,
 }
 
 impl Op {
@@ -232,6 +241,8 @@ impl Op {
             18 => Some(Self::PanicCall),
             19 => Some(Self::Shl),
             20 => Some(Self::Shr),
+            21 => Some(Self::And),
+            22 => Some(Self::Or),
             _ => None,
         }
     }
@@ -245,6 +256,8 @@ impl Op {
             | Self::Sub
             | Self::Mul
             | Self::Xor
+            | Self::And
+            | Self::Or
             | Self::Shl
             | Self::Shr
             | Self::CmpLt
@@ -276,6 +289,8 @@ impl Op {
             | Self::Sub
             | Self::Mul
             | Self::Xor
+            | Self::And
+            | Self::Or
             | Self::Shl
             | Self::Shr
             | Self::CmpLt
@@ -283,8 +298,8 @@ impl Op {
             | Self::Check
             | Self::Call
             | Self::AddOv
-            | Self::SubOv
             | Self::MulOv
+            | Self::SubOv
             | Self::PanicCall => true,
         }
     }
@@ -299,6 +314,8 @@ impl Op {
                 | Self::Sub
                 | Self::Mul
                 | Self::Xor
+                | Self::And
+                | Self::Or
                 | Self::Shl
                 | Self::Shr
                 | Self::CmpLt
@@ -487,6 +504,22 @@ impl Inst {
     pub const fn shr(block: u32, a: u32, b: u32) -> Self {
         let mut inst = Self::add(block, a, b);
         inst.op = Op::Shr.code();
+        inst
+    }
+
+    /// A [`Op::And`] in `block` over `a`, `b` (the W54 trio).
+    #[must_use]
+    pub const fn and(block: u32, a: u32, b: u32) -> Self {
+        let mut inst = Self::add(block, a, b);
+        inst.op = Op::And.code();
+        inst
+    }
+
+    /// A [`Op::Or`] in `block` over `a`, `b` (the W54 trio).
+    #[must_use]
+    pub const fn or(block: u32, a: u32, b: u32) -> Self {
+        let mut inst = Self::add(block, a, b);
+        inst.op = Op::Or.code();
         inst
     }
 
@@ -1123,8 +1156,12 @@ const fn aarch64_reg(r: u32) -> u32 {
 }
 
 /// x86-64 allocatable registers: rbx, rbp, r8–r13 — the mini-ABI keeps
-/// rdi/rsi for arriving arguments and rax/rcx/rdx as call clobbers, none of
-/// which the allocator ever binds.
+/// rdi/rsi for arriving arguments. The `SysV` call clobber set the allocator
+/// must never treat as preserved is rax/rcx/rdx **plus r8–r11** (the W55
+/// chained-add defect: a caller value held in r8 was destroyed by a forged
+/// callee's own r8 use — the trampoline now saves/restores r8–r11 around
+/// every call span, and r12/r13 stay callee-saved through the prologue's
+/// pushes).
 const X86_REGS: [u8; REGISTERS] = [3, 5, 8, 9, 10, 11, 12, 13];
 
 /// `REX` prefix byte: `w` (64-bit), `r`/`x`/`b` register-extension bits.
@@ -1151,6 +1188,8 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             | Op::Sub
             | Op::Mul
             | Op::Xor
+            | Op::And
+            | Op::Or
             | Op::Shl
             | Op::Shr
             | Op::Load
@@ -1185,12 +1224,12 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
         Target::LinuxX86_64 => match op {
             Op::Nop => 1,
             Op::Const | Op::Ret => 10, // MOV r64, imm64 / move rax + pops + RET
-            // Add/Sub/Xor are two-operand (`dst = dst op b`), so the SSA
-            // `dst = a op b` moves `a` into `dst` before the op — the same
-            // shape IMUL always needed (the fresh-dst defect the W51
+            // Add/Sub/Xor/And/Or are two-operand (`dst = dst op b`), so the
+            // SSA `dst = a op b` moves `a` into `dst` before the op — the
+            // same shape IMUL always needed (the fresh-dst defect the W51
             // differential control caught: `ADD dst, b` alone computed
             // garbage + b whenever the destination was not already `a`).
-            Op::Add | Op::Sub | Op::Xor => 6,
+            Op::Add | Op::Sub | Op::Xor | Op::And | Op::Or => 6,
             Op::Load | Op::Store => 3,
             // Shl/Shr: the fresh-dst move of `a` into dst (3), the count
             // move of `b` into CL (3) — the x86-64 variable shift reads
@@ -1211,9 +1250,11 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             Op::CmpLt | Op::AddOv | Op::SubOv => 14,
             Op::MulOv => 15,
             // Call: the alignment push (1), the two arg moves into the
-            // SysV argument registers (3 + 3), the 6-byte indirect-call
-            // span, the result move (3), and the alignment pop (1).
-            Op::Call => 17,
+            // SysV argument registers (3 + 3), the W55 clobber-set saves
+            // for r8–r11 (8), the 6-byte indirect-call span, the clobber
+            // restores (8), the result move (3), and the alignment pop
+            // (1).
+            Op::Call => 33,
             // PanicCall: the alignment push (1), the message pointer move
             // (3), the message length movabs (10), the Location pointer
             // move (3), and the 6-byte indirect-call span — the call
@@ -1221,6 +1262,21 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             Op::PanicCall => 23,
         },
     }
+}
+
+/// The W51 `CmpLt` pair: the discarded-result `SUBS XZR, a, b` (the CMP
+/// form) and the CSET folding the LT condition into the flag word (the
+/// `CSINC Xd, XZR, XZR, GE` shape).
+fn encode_aarch64_cmp_lt(out: &mut Vec<u32>, a: u32, b: u32, dst: u32) {
+    out.push(0xEB00_0000 | (b << 16) | (a << 5) | 31);
+    out.push(
+        0x9A80_0000
+            | (31 << 16)
+            | (0xA << 12) // CSET Xd, LT = CSINC Xd, XZR, XZR, GE
+            | (1 << 10)
+            | (31 << 5)
+            | dst,
+    );
 }
 
 /// Encode one instruction into the `AArch64` word buffer at `offset`.
@@ -1279,8 +1335,21 @@ fn encode_aarch64_inst(
             out.push(0x9B00_7C00 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
             Ok(None)
         }
+        // The W54 trio's AArch64 pins: AND = 0x8A (opc 100010 N=0), ORR =
+        // 0xAA (opc 101010), EOR = 0xCA (opc 0100) — the W51 Xor arm had
+        // carried the AND base word (0x8A); the byte rode latent because
+        // the arm lane is feature-gated not-run on the x86-64 hosts (W18's
+        // standing lane).
         Op::Xor => {
+            out.push(0xCA00_0000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
+            Ok(None)
+        }
+        Op::And => {
             out.push(0x8A00_0000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
+            Ok(None)
+        }
+        Op::Or => {
+            out.push(0xAA00_0000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
             Ok(None)
         }
         // The W56 variable shifts: LSLV/LSRV Xd, Xn, Xm — the count rides
@@ -1321,15 +1390,7 @@ fn encode_aarch64_inst(
             Ok(None)
         }
         Op::CmpLt => {
-            out.push(0xEB00_0000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | 31);
-            out.push(
-                0x9A80_0000
-                    | (31 << 16)
-                    | (0xA << 12) // CSET Xd, LT = CSINC Xd, XZR, XZR, GE
-                    | (1 << 10)
-                    | (31 << 5)
-                    | reg(inst.dst),
-            );
+            encode_aarch64_cmp_lt(out, reg(inst.a), reg(inst.b), reg(inst.dst));
             Ok(None)
         }
         Op::Load => {
@@ -1553,7 +1614,7 @@ fn encode_x86_64_inst(
             out.extend_from_slice(&inst.imm.to_le_bytes());
             Ok(None)
         }
-        Op::Add | Op::Sub | Op::Xor => {
+        Op::Add | Op::Sub | Op::Xor | Op::And | Op::Or => {
             // Two-operand ISA: move `a` into the destination first, then
             // apply the op against `b` (the fresh-dst defect the W51
             // differential control caught — `ADD dst, b` alone computed
@@ -1562,6 +1623,8 @@ fn encode_x86_64_inst(
             let opcode = match op {
                 Op::Add => 0x01, // ADD r/m64, r64
                 Op::Sub => 0x29, // SUB r/m64, r64
+                Op::And => 0x21, // AND r/m64, r64
+                Op::Or => 0x09,  // OR r/m64, r64
                 _ => 0x31,       // XOR r/m64, r64
             };
             encode_x86_64_move_op(out, dst, a, b, opcode);
@@ -1650,6 +1713,53 @@ fn encode_x86_64_inst(
     }
 }
 
+/// The W53/W55 call trampoline: the alignment push keeps the call site
+/// 16-byte aligned (the prologue's four callee-saved pushes leave rsp at
+/// entry-32, an odd multiple of 8), the args move into the `SysV` argument
+/// registers rdi/rsi — the registers the callee's prologue moves out of —
+/// the 6-byte span covers either the direct `CALL rel32` or the indirect
+/// `CALL [RIP+disp32]` the image's patcher resolves, the result moves out
+/// of rax, and the alignment pops. W55: the trampoline also SAVES AND
+/// RESTORES r8–r11 — the allocatable registers `SysV` marks caller-saved
+/// (the mini-ABI's old comment named only rax/rcx/rdx, and a forged
+/// callee's own allocator uses of r8–r11 destroyed a caller value held
+/// across the GOT call: the corpus mix's 283 718 vs 280 600 defect, the
+/// chained checked-add reading a stale register after the second/third
+/// call). With the prologue's four pushes and the five saves here, rsp
+/// stays 16-byte aligned at the call (entry−32−40 ≡ 0 mod 16).
+fn encode_x86_64_call(
+    out: &mut Vec<u8>,
+    a: u8,
+    b: u8,
+    dst: u8,
+    offset: u64,
+    imm: u64,
+) -> Result<Reloc, Error> {
+    // MOV r/m64, r64: REX.W 89 /r — src in the reg field, dst in rm (the
+    // same form `encode_x86_64_control`'s local closure carries).
+    let mov_rr = |out: &mut Vec<u8>, dst: u8, src: u8| {
+        out.push(rex(true, src >= 8, dst >= 8));
+        out.push(0x89);
+        out.push(mod_rm(src, dst));
+    };
+    out.push(0x50); // push rax
+    mov_rr(out, 7, a); // mov rdi, a
+    mov_rr(out, 6, b); // mov rsi, b
+    out.extend_from_slice(&[0x41, 0x50]); // push r8
+    out.extend_from_slice(&[0x41, 0x51]); // push r9
+    out.extend_from_slice(&[0x41, 0x52]); // push r10
+    out.extend_from_slice(&[0x41, 0x53]); // push r11
+    let span = u32::try_from(offset).map_err(|_| Error::Overflow)? + 15;
+    out.extend_from_slice(&[0x90; 6]);
+    out.extend_from_slice(&[0x41, 0x5B]); // pop r11
+    out.extend_from_slice(&[0x41, 0x5A]); // pop r10
+    out.extend_from_slice(&[0x41, 0x59]); // pop r9
+    out.extend_from_slice(&[0x41, 0x58]); // pop r8
+    mov_rr(out, dst, 0); // mov dst, rax
+    out.push(0x58); // pop rax
+    Ok(Reloc::new(span, RelocKind::RipRel, imm))
+}
+
 /// Encode the x86-64 guard, call, and terminator ops — everything that
 /// touches the branch encoders or the §2.5.3 `CALL rel32` span.
 fn encode_x86_64_control(
@@ -1688,22 +1798,15 @@ fn encode_x86_64_control(
             Ok(None)
         }
         Op::Call => {
-            // W53 mini-ABI: the alignment push keeps the call site 16-byte
-            // aligned (the prologue's four callee-saved pushes leave rsp at
-            // entry-32, an odd multiple of 8), the args move into the SysV
-            // argument registers rdi/rsi — the registers the callee's
-            // prologue moves out of — the 6-byte span covers either the
-            // direct `CALL rel32` or the indirect `CALL [RIP+disp32]` the
-            // image's patcher resolves, the result moves out of rax, and
-            // the alignment pops.
-            out.push(0x50); // push rax
-            mov_rr(out, 7, reg(inst.a)); // mov rdi, a
-            mov_rr(out, 6, reg(inst.b)); // mov rsi, b
-            let span = u32::try_from(offset).map_err(|_| Error::Overflow)? + 7;
-            out.extend_from_slice(&[0x90; 6]);
-            mov_rr(out, reg(inst.dst), 0); // mov dst, rax
-            out.push(0x58); // pop rax
-            Ok(Some(Reloc::new(span, RelocKind::RipRel, inst.imm)))
+            let reloc = encode_x86_64_call(
+                out,
+                reg(inst.a),
+                reg(inst.b),
+                reg(inst.dst),
+                offset,
+                inst.imm,
+            )?;
+            Ok(Some(reloc))
         }
         Op::Br => {
             let target = target_block(inst)?;
