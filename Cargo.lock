@@ -456,6 +456,7 @@ dependencies = [
  "libc",
  "smelt-cas",
  "smelt-driver",
+ "smelt-image",
 ]
 
 [[package]]
