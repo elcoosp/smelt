@@ -13,6 +13,7 @@ libc.workspace = true
 
 [dev-dependencies]
 smelt-driver = { path = "../smelt-driver" }
+smelt-image = { path = "../smelt-image" }
 
 [lib]
 name = "smelt_codegen"
