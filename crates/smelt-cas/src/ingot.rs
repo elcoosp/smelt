@@ -461,9 +461,19 @@ impl IngotBuilder {
     pub fn finish(mut self) -> Result<Ingot, Error> {
         self.relocs.sort_by_key(|r| r.code_off);
         // §2.5.6: relocs are "sorted by code_off"; duplicates would collide at
-        // the same patch site, which is not a valid record.
+        // the same patch site, which is not a valid record. The spaces are
+        // disjoint: a [`RelocKind::DataPtr`] record's `code_off` names a
+        // RODATA offset (the patcher's site arithmetic runs on the
+        // binding's rodata base), every other kind's names a CODE offset —
+        // so a numeric tie across the two spaces patches two different
+        // bytes and is not a collision (the W53 Location record's rodata
+        // offset lands on a code offset whenever the fixture's file path
+        // is short enough; the crate name must not decide the emit).
+        let in_rodata_space = |kind: u8| RelocKind::from_code(kind) == Some(RelocKind::DataPtr);
         for pair in self.relocs.windows(2) {
-            if pair[0].code_off == pair[1].code_off {
+            if pair[0].code_off == pair[1].code_off
+                && in_rodata_space(pair[0].kind) == in_rodata_space(pair[1].kind)
+            {
                 return Err(Error::Integrity);
             }
         }
