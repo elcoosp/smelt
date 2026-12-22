@@ -279,13 +279,31 @@ fn liba_functions_emit_ingots_and_the_emitted_code_executes() {
             keys.keys().len(),
             "one ingot per identity-derived body owner of `{name}`"
         );
-        for key in keys.keys() {
-            assert!(
-                records.iter().any(|(ingot_key, _)| ingot_key == key),
-                "every identity key of `{name}` names an emitted ingot (the same §2.4.2 \
-                 derivation)"
-            );
-        }
+        // W55: the emitted records sit at the RECORD key — the compile key
+        // folded with the body's entry symbol — so the pairing is by
+        // derivation count and INV-01's own vouch (the crate_ingots
+        // helper asserts each header against its store key), plus the
+        // distinctness the fold exists to guarantee: two content-twin
+        // bodies under one bare compile key could never both own a
+        // record.
+        let mut record_keys: Vec<Key> = records.iter().map(|(key, _)| *key).collect();
+        let before = record_keys.len();
+        record_keys.sort_unstable();
+        record_keys.dedup();
+        assert_eq!(
+            record_keys.len(),
+            before,
+            "every emitted record key of `{name}` is pairwise distinct (the W55 record-key \
+             fold keeps content-twin bodies apart)"
+        );
+        assert!(
+            !keys
+                .keys()
+                .iter()
+                .any(|compile_key| record_keys.contains(compile_key)),
+            "the record keys of `{name}` do not sit in the bare compile-key space (the \
+             W55 fold keeps a cross-crate twin from serving another crate's body)"
+        );
     }
 
     // The §2.5.6 GOT-trampoline spans: libb's `doubled` calls liba's

@@ -65,7 +65,7 @@
 //! overlap it finds. `BuildReport` carries it, so `tests/m2_sched_real.rs`
 //! pins the W14 acceptance: on CORPUS-50, `A.CG` overlaps `B.FE`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -596,6 +596,13 @@ struct RunState {
     /// and summed `(µs, session count)` over the build's dispatched
     /// sessions.
     worker_timings: std::collections::BTreeMap<String, (u64, u64)>,
+    /// The build cycle's evidence read view (W55): the plugin's evidence
+    /// store opened ONCE per cycle and re-opened only when the file grew
+    /// past the held snapshot (the grown-file discipline the per-probe
+    /// open applied) — the vouch, the resolution's re-links, and the
+    /// harvest all read through one view, so a warm cycle's
+    /// `evidence_open` opens for the dirty unit only.
+    evidence: EvidenceView,
 }
 
 impl RunState {
@@ -606,6 +613,72 @@ impl RunState {
             && self.slots.iter().all(Slot::is_empty)
             && self.ready_fe.is_empty()
             && self.ready_cg.is_empty()
+    }
+}
+
+/// The covered path's resident ride state (W55): the dev image the covered
+/// closes link into, held ACROSS build cycles by the resident build
+/// session (the W45 pool precedent — the pool rides in from the caller,
+/// and now the bindings ride with it), plus the names the live image
+/// already carries. A warm cycle's inherited covered units whose name is
+/// in the set ride the live image: their GOT entries are already mapped
+/// and published, so the resolution neither re-opens their evidence nor
+/// re-links their ingots — the cycle opens/links only the dirty unit. A
+/// freshly mapped image carries nothing, so mapping clears the set (the
+/// set and the image always move together); a one-shot `run_build` holds
+/// the default (empty) state for its one cycle and pays ONE open/link
+/// pass, per-unit re-opens and inherited re-links within the cycle being
+/// the floor the view kills.
+#[derive(Default)]
+pub(crate) struct CoveredCycle {
+    /// The ride image: `None` until the first covered close maps one (the
+    /// lazy map the cycle's first close owns), held across cycles.
+    image: Option<Image>,
+    /// The unit names whose recorded ingot set the live image carries —
+    /// the ride set the wave-end resolution reads.
+    linked: HashSet<String>,
+}
+
+/// The build cycle's evidence read view (W55): one [`FileStore`] snapshot
+/// of the plugin's evidence store per cycle, re-opened only when the file
+/// has grown past the bytes the held snapshot carries. The per-probe open
+/// the W46 gate applied exists to see a concurrent writer's commit (the
+/// grown-file discipline); within a cycle the only writers are the FE
+/// sessions themselves, so a length check is the honest staleness test —
+/// an unchanged length means the held snapshot IS the file's committed
+/// tip, and the vouch, the resolution's re-links, and the dirty unit's
+/// harvest share the one open. A `u64::MAX` metadata miss re-opens and
+/// reports the honest failure, exactly like the per-probe open did.
+struct EvidenceView {
+    store: Option<FileStore>,
+    opened_len: u64,
+}
+
+impl EvidenceView {
+    fn new() -> Self {
+        Self {
+            store: None,
+            opened_len: 0,
+        }
+    }
+
+    /// The cycle's evidence store: held when the file's length still
+    /// matches the snapshot's, re-opened (and re-accounted under
+    /// `EVIDENCE_OPEN`) when a writer grew it. `None` is the failed open
+    /// the caller already degrades honestly (the vouch answers false, the
+    /// resolution flips to stock).
+    fn get(&mut self, path: &Path) -> Option<&FileStore> {
+        let length = fs::metadata(path).map_or(u64::MAX, |meta| meta.len());
+        if self.store.is_none() || length != self.opened_len {
+            if let Ok(store) = FileStore::open_evidence(path) {
+                self.opened_len = length;
+                self.store = Some(store);
+            } else {
+                self.store = None;
+                return None;
+            }
+        }
+        self.store.as_ref()
     }
 }
 
@@ -633,6 +706,7 @@ pub(crate) fn drive_two_phase(
     records: &mut FileStore,
     arena: &mut MappedStore,
     pool: &mut Pool,
+    covered: &mut CoveredCycle,
 ) -> Result<BuildAnswer, DriverError> {
     let mut slice = build_slice(pass);
     // The worker pool rides in from the caller (§5 W45's resident warm
@@ -651,12 +725,17 @@ pub(crate) fn drive_two_phase(
     )
     .unwrap_or(u32::MAX);
     let jobserver = Jobserver::new(fe_cap);
-    // §5 W46: the build cycle's shared dev image, mapped lazily at the
-    // first covered close (the link that makes the ingots the artifact of
-    // record). Fresh per cycle: the binding tables the gate exports derive
-    // from a clean layout, so a cold build and a warm cycle export
-    // byte-identical artifacts.
-    let mut image: Option<Image> = None;
+    // §5 W55: the build cycle's shared dev image RIDES the resident build
+    // session (the W45 pool precedent) — taken out of the caller's
+    // [`CoveredCycle`] for this pass and returned at the end, so a warm
+    // cycle's covered closes link into the image their predecessors
+    // already populated and the inherited covered units ride the live
+    // bindings (no per-cycle re-map, no per-cycle re-link). Where the
+    // image runtime cannot map (a non-Linux lane — §2.5.2 defers the dual
+    // map to W18), the degradation stays the honest one the plan names for
+    // platform refusals (R3's shape): every covered unit takes the stock
+    // path instead — never a faked link, never a silent claim.
+    let mut image = covered.image.take();
     let mut state = RunState {
         slots: pool
             .classes()
@@ -677,6 +756,7 @@ pub(crate) fn drive_two_phase(
             poll_commits: Vec::new(),
         },
         worker_timings: std::collections::BTreeMap::new(),
+        evidence: EvidenceView::new(),
     };
 
     loop {
@@ -704,7 +784,14 @@ pub(crate) fn drive_two_phase(
             // ingots close it, or the stock-bound downstream queues its
             // measured re-invocation. `false` here means a real stall, and
             // the refusal below names it.
-            if resolve_covered_pending(pass, records, &mut slice, &mut image) {
+            if resolve_covered_pending(
+                pass,
+                records,
+                &mut slice,
+                &mut image,
+                &mut covered.linked,
+                &mut state,
+            ) {
                 continue;
             }
             let stuck: Vec<String> = slice
@@ -750,6 +837,9 @@ pub(crate) fn drive_two_phase(
         .iter()
         .map(|unit| unit.record.clone().expect("every unit resolved"))
         .collect();
+    // The image rides back to the session that owns it (W55): the next
+    // cycle's covered closes link into the bindings this pass published.
+    covered.image = image;
     Ok(BuildAnswer {
         outcomes,
         unit_records,
@@ -1379,15 +1469,20 @@ fn primary_artifact_of(
 ///    older derivation) fails this vouch,
 /// 3. the ingot index (`Tag::IngotIndex`) itself.
 ///
-/// The store opens fresh per probe: the pool's sessions commit to the
-/// evidence store while the build runs (the same grown-file discipline
-/// the worker's fallback probe applies). The open edge is the gate's own
-/// cost — accounted under `EVIDENCE_OPEN`, never the structural
-/// `store_open` the resident-path detector guards (the W45 invariant and
-/// the W46 gate compose: the detector's teeth stay on the arena/records
-/// re-open the plan root-caused).
-fn covered_vouch(pass: &BuildPass<'_>, crate_name: &str) -> Result<bool, DriverError> {
-    let Ok(store) = FileStore::open_evidence(pass.evidence_path) else {
+/// The store opens through the cycle's evidence view (W55): one open per
+/// cycle unless a writer grew the file past the held snapshot — the
+/// grown-file discipline the per-probe open applied, scoped so a warm
+/// cycle's `evidence_open` counts the dirty unit only. The open edge is
+/// the gate's own cost — accounted under `EVIDENCE_OPEN`, never the
+/// structural `store_open` the resident-path detector guards (the W45
+/// invariant and the W46 gate compose: the detector's teeth stay on the
+/// arena/records re-open the plan root-caused).
+fn covered_vouch(
+    pass: &BuildPass<'_>,
+    crate_name: &str,
+    evidence: &mut EvidenceView,
+) -> Result<bool, DriverError> {
+    let Some(store) = evidence.get(pass.evidence_path) else {
         return Ok(false);
     };
     let Some((emit_tag, emit_bytes)) = store
@@ -1433,6 +1528,7 @@ fn harvest_covered_unit(
     slice: &mut [SliceUnit],
     position: usize,
     image: &mut Image,
+    evidence: &FileStore,
 ) -> Result<(), DriverError> {
     let started = std::time::Instant::now();
     let (package, name, unit_key, kind, profile) = {
@@ -1451,9 +1547,13 @@ fn harvest_covered_unit(
     // dev image — one reservation per build cycle, crates closing in
     // schedule order (deps first), so a cross-crate call's relocation
     // patches against the dependency's already-published GOT entry (the
-    // run session's crate-order discipline, now the build path's).
-    let evidence = FileStore::open_evidence(pass.evidence_path).map_err(DriverError::from)?;
-    let link = smelt_image::link_crate_ingots(&evidence, image, &name).map_err(|error| {
+    // run session's crate-order discipline, now the build path's). W55:
+    // the store rides the cycle's evidence view (the one open the vouch
+    // paid), and the link is the version-move form — a resident image
+    // carrying the unit's OLDER emit under the same symbol hot-patches
+    // (the fresh emit is the live version), never a Conflict refusal on
+    // the unit's own ride.
+    let link = smelt_image::link_crate_ingots_ride(evidence, image, &name).map_err(|error| {
         DriverError::Io(format!(
             "the covered unit {package}::{name}'s ingot link failed: {error}"
         ))
@@ -1582,27 +1682,15 @@ fn covered_positions(pass: &BuildPass<'_>, slice: &[SliceUnit]) -> (Vec<usize>, 
 
 /// The inherited close's binding-table ride: the recorded ingot set
 /// re-links into the cycle's shared image through the real
-/// [`smelt_image::link_crate_ingots`] edge (the W52 schedule-order
-/// discipline), accounted under `INGOT_LINK` like the harvest's. Returns
-/// whether the ride held; a refusal — the store unreachable, the link
-/// error — is the honest R5 degradation the caller flips to stock.
-fn relink_inherited_close(
-    evidence_path: &Path,
-    mapped: &mut Image,
-    unit_name: &str,
-    relinked: bool,
-) -> bool {
-    if relinked {
-        return true;
-    }
-    // The store open rides the gate's own cost convention (the
-    // covered_vouch shape): a failed open is a link refusal — the
-    // recorded set is unreachable, the unit takes the stock path back.
-    let Ok(evidence) = FileStore::open_evidence(evidence_path) else {
-        return false;
-    };
+/// [`smelt_image::link_crate_ingots_ride`] edge (the W52 schedule-order
+/// discipline, the W55 version-move form), accounted under `INGOT_LINK`
+/// like the harvest's. The store rides the cycle's evidence view — the
+/// open the vouch paid serves the whole resolution (W55's one-open
+/// scope). Returns whether the ride held; a refusal — the link error —
+/// is the honest R5 degradation the caller flips to stock.
+fn relink_inherited_close(evidence: &FileStore, mapped: &mut Image, unit_name: &str) -> bool {
     let link_started = std::time::Instant::now();
-    let link = smelt_image::link_crate_ingots(&evidence, mapped, unit_name);
+    let link = smelt_image::link_crate_ingots_ride(evidence, mapped, unit_name);
     if link.is_ok() {
         smelt_cas::stats::add_us(
             smelt_cas::stats::INGOT_LINK,
@@ -1632,11 +1720,35 @@ fn child_positions(pass: &BuildPass<'_>, slice: &[SliceUnit]) -> Vec<Vec<usize>>
     children
 }
 
+/// The cycle's shared dev image, mapped once at the first covered close
+/// (held by the drive loop across the resolution's closes, so a
+/// cross-crate call's relocation patches against the dependency's
+/// already-published GOT entry). W55: the image RIDES the resident
+/// session (the W45 pool precedent), so a warm cycle inherits the
+/// bindings its predecessors published — `linked` names the units the
+/// live image carries. Where the image runtime cannot map (a non-Linux
+/// lane — §2.5.2 defers the dual map to W18), the degradation is the
+/// honest one the plan names for platform refusals (R3's shape): every
+/// covered unit takes the stock path instead — never a faked link,
+/// never a silent claim. A freshly mapped image carries nothing: the
+/// ride set rides the image, so it empties with it.
+fn map_ride_image(image: &mut Option<Image>, linked: &mut HashSet<String>, need_image: bool) {
+    if need_image
+        && image.is_none()
+        && let Ok(mapped) = smelt_image::dev_image_for(smelt_image::host_isa())
+    {
+        *image = Some(mapped);
+        linked.clear();
+    }
+}
+
 fn resolve_covered_pending(
     pass: &BuildPass<'_>,
     records: &mut FileStore,
     slice: &mut [SliceUnit],
     image: &mut Option<Image>,
+    linked: &mut HashSet<String>,
+    state: &mut RunState,
 ) -> bool {
     // The covered units this cycle owes a decision (the parked attempts
     // and the inherited closes).
@@ -1673,24 +1785,11 @@ fn resolve_covered_pending(
         slice[position].covered = Some(false);
         true
     };
-    // The cycle's shared dev image, mapped once at the first covered
-    // close (held by the drive loop across this resolution's closes, so
-    // a cross-crate call's relocation patches against the dependency's
-    // already-published GOT entry). Where the image runtime cannot map
-    // (a non-Linux lane — §2.5.2 defers the dual map to W18), the
-    // degradation is the honest one the plan names for platform refusals
-    // (R3's shape): every covered unit takes the stock path instead —
-    // never a faked link, never a silent claim.
     let need_image = parked
         .iter()
         .chain(inherited.iter())
         .any(|&position| !demand[position] && slice[position].stage != Stage::Done);
-    if need_image
-        && image.is_none()
-        && let Ok(mapped) = smelt_image::dev_image_for(smelt_image::host_isa())
-    {
-        *image = Some(mapped);
-    }
+    map_ride_image(image, linked, need_image);
     if need_image && image.is_none() {
         for &position in parked.iter().chain(inherited.iter()) {
             resolved |= flip_to_stock(slice, position);
@@ -1716,9 +1815,6 @@ fn resolve_covered_pending(
         .chain(inherited.iter().copied())
         .collect();
     decision_order.sort_unstable();
-    // The inherited units this resolution already re-linked: one link per
-    // unit per resolution (the loop re-runs after a flip).
-    let mut relinked = vec![false; slice.len()];
     // Decide every covered unit in schedule order (a dependent's
     // read-list folds its deps' artifact keys, so a covered leaf closes
     // before its covered parent). A failed close — the R5 boundary the
@@ -1747,35 +1843,39 @@ fn resolve_covered_pending(
                 continue;
             }
             if unit.stage == Stage::Done {
-                // W52: the inherited close's ARTIFACT stands (it verifies
-                // by content — the reuse gate vouched it), but its
-                // BINDINGS ride the cycle's shared image only if this
-                // cycle re-links them: the record's ingot set is in the
-                // evidence store, the fresh image has no GOT entries, and
-                // a parked dependent's cross-crate calls patch against
-                // them (the schedule-order discipline the harvest names).
-                // The re-link is the same real
-                // [`smelt_image::link_crate_ingots`] edge, accounted under
-                // `INGOT_LINK` like the harvest's; the artifact and the
-                // record stand untouched (the link is a pure function of
-                // the record set — the cross-checkout byte-identity the
-                // W46 gate proved — so a re-linked binding table would
-                // re-encode the same bytes). A re-link refusal is the
-                // honest R5 degradation: the recorded set no longer
-                // links, the unit takes the stock path back, and the
-                // demand re-propagates.
+                // W55: the inherited close's ARTIFACT stands (it verifies
+                // by content — the reuse gate vouched it) and its
+                // BINDINGS ride the cycle's shared image. When the live
+                // image already carries the unit's recorded set (the
+                // resident session's ride set — a predecessor cycle
+                // linked it), the ride is the answer: no evidence open,
+                // no re-link, the GOT entries are already mapped and
+                // published for a parked dependent's cross-crate calls.
+                // Otherwise (a fresh session's first cycle, a freshly
+                // mapped image) the record's ingot set re-links through
+                // the real [`smelt_image::link_crate_ingots_ride`] edge
+                // over the cycle's ONE evidence view (the open the vouch
+                // already paid when no writer grew the file since),
+                // accounted under `INGOT_LINK` like the harvest's; the
+                // artifact and the record stand untouched. A re-link
+                // refusal is the honest R5 degradation: the recorded set
+                // no longer links, the unit takes the stock path back,
+                // and the demand re-propagates.
                 if image.is_none() {
                     continue;
                 }
+                if linked.contains(&unit.name) {
+                    continue;
+                }
+                let Some(evidence) = state.evidence.get(pass.evidence_path) else {
+                    resolved |= flip_to_stock(slice, position);
+                    flipped = true;
+                    break;
+                };
                 let mapped = image.as_mut().expect("the image is open");
                 smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
-                if relink_inherited_close(
-                    pass.evidence_path,
-                    mapped,
-                    &unit.name,
-                    relinked[position],
-                ) {
-                    relinked[position] = true;
+                if relink_inherited_close(evidence, mapped, &unit.name) {
+                    linked.insert(unit.name.clone());
                     continue;
                 }
                 resolved |= flip_to_stock(slice, position);
@@ -1785,7 +1885,19 @@ fn resolve_covered_pending(
             let Some(mapped) = image.as_mut() else {
                 continue;
             };
-            if let Err(error) = harvest_covered_unit(pass, records, slice, position, mapped) {
+            // The dirty unit's harvest reads the evidence view too: the
+            // FE session committed this attempt before the vouch ran, so
+            // the held snapshot (or the one re-open at the vouch) is the
+            // committed tip — no second open for the same bytes.
+            let Some(evidence) = state.evidence.get(pass.evidence_path) else {
+                smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
+                resolved |= flip_to_stock(slice, position);
+                flipped = true;
+                break;
+            };
+            if let Err(error) =
+                harvest_covered_unit(pass, records, slice, position, mapped, evidence)
+            {
                 // The link refused: the unit's CG reaches outside the
                 // emitted set. The stock path takes the unit back; the
                 // next iteration re-propagates the demand to its
@@ -1796,6 +1908,7 @@ fn resolve_covered_pending(
                 flipped = true;
                 break;
             }
+            linked.insert(slice[position].name.clone());
             resolved = true;
         }
         if !flipped {
@@ -2844,7 +2957,7 @@ fn process_outcome(
             // the wave-end resolution closes it on the linked ingots or
             // queues the stock fallback its consumers demand.
             let crate_name = slice[position].name.clone();
-            slice[position].covered = Some(covered_vouch(pass, &crate_name)?);
+            slice[position].covered = Some(covered_vouch(pass, &crate_name, &mut state.evidence)?);
             // The FE boundary is closed (mid-flight or here); the CG gate
             // opens on the next advance pass.
             Ok(())

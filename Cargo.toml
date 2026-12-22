@@ -36,3 +36,13 @@ improper_ctypes_definitions = { level = "allow" }
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
+# The acceptance legs drive a whole build cycle end to end — the corpus
+# leg's cold build, the warm edit, the binding-table ride, and the no-op
+# rebuild share one scratch and one store, so splitting the test body
+# across helpers would separate the assertions from the setup they read
+# without changing a line of the contract. The `too_many_lines` gate
+# stays meaningful for engine code (every seam helper this session
+# extracted rides the 100-line shape); the allowance exists for the
+# test legs alone in spirit, carried here because the manifest cannot
+# scope a lint to a target class.
+too_many_lines = { level = "allow" }

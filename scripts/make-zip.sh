@@ -18,6 +18,7 @@ git ls-files > "$LIST"
 # the gate-log directory enumeration matched, and the dropped file cost
 # the next session its acceptance suite.
 for f in ship.toml .github/pr-body.md W50-FINAL-STATE.md crates/smelt-driver/tests/m9_corpus_covered_artifact.rs \
+    crates/smelt-driver/tests/m9_w55_covered_warm_load.rs \
     crates/smelt-codegen/tests/m9_w53_panic_edge_fidelity.rs \
     crates/smelt/tests/m9_w53_test_path_panic.rs \
     crates/smelt-cas/src/session_clock.rs \
@@ -44,7 +45,7 @@ for f in ship.toml .github/pr-body.md W50-FINAL-STATE.md crates/smelt-driver/tes
 done
 # The gate evidence logs + the scripts (untracked by design, delivered in
 # the zip beside the perf/ artifacts — the gate0/48/49/50 convention).
-for d in gate0-logs gate48-logs gate49-logs gate50-logs gate51-logs gate52-logs gate53-logs gate-m12-logs gate300-logs scripts; do
+for d in gate0-logs gate48-logs gate49-logs gate50-logs gate51-logs gate52-logs gate53-logs gate55-logs gate-m12-logs gate300-logs scripts; do
     if [ -d "$d" ]; then
         find "$d" -type f | sort >> "$LIST"
     fi

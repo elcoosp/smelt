@@ -175,9 +175,20 @@ fn eval_f000(src: &str, crate_name: &str) -> u64 {
     let mut value = None;
     for raw in body.lines() {
         let line = raw.trim();
+        // f000's own body: two statements and the closing brace — the
+        // split carries every later fn's body too, and the walk must stop
+        // at f000's own end (the generator's blocks are brace-free inside).
+        if line == "}" {
+            break;
+        }
         if let Some(rest) = line.strip_prefix("let v = ") {
             let rest = rest.trim_end_matches(';').trim();
-            let (op, rest) = split_first_op(rest, crate_name);
+            // split_first_op hands back the TAIL past the op; the operands
+            // split from the FULL statement rest (the tail re-split is the
+            // latent parse bug the W52/W53 sessions never reached — the
+            // leg died at the mix binding assert first — and it fired the
+            // moment the ride went green).
+            let (op, _tail) = split_first_op(rest, crate_name);
             let (lhs, rhs) = rest
                 .split_once(op)
                 .unwrap_or_else(|| panic!("{crate_name} f000 statement splits"));
@@ -271,9 +282,8 @@ fn the_corpus_leaf_rides_the_covered_artifact_through_warm_cycles() {
         .filter(|run| run.phase == Phase::Cg && run.dispatched)
         .count();
     println!(
-        "W52 corpus cold build: {} of 50 units closed with a stock CG session (the honest \
-         R5/D-04 degradation is per-crate, never the leaf's)",
-        cold_cg
+        "W52 corpus cold build: {cold_cg} of 50 units closed with a stock CG session (the \
+         honest R5/D-04 degradation is per-crate, never the leaf's)"
     );
     let artifact = ingot_link_path(&dir, &leaf);
     let cold_unit = cold
@@ -296,23 +306,7 @@ fn the_corpus_leaf_rides_the_covered_artifact_through_warm_cycles() {
     // The vouch the close rode (§5 W46's coverage telemetry): the
     // covered-emit record and the ingot index are in the store for the
     // leaf.
-    let store = evidence(&dir);
-    let index = store
-        .get(&crate_ingot_index_key(&leaf))
-        .expect("the evidence store probes")
-        .expect("the covered leaf carries its ingot index");
-    assert!(
-        matches!(Tag::unpack(index.0), Some((Tag::IngotIndex, _))),
-        "the index record carries the ingot-index tag"
-    );
-    let emit = store
-        .get(&covered_emit_key(&leaf))
-        .expect("the evidence store probes")
-        .expect("the covered leaf carries its covered-emit vouch");
-    assert!(
-        matches!(Tag::unpack(emit.0), Some((Tag::CoveredEmit, _))),
-        "the emit record carries the covered-emit tag"
-    );
+    assert_the_covered_vouch_tags(&dir, &leaf);
 
     // The warm edited cycle: one probe function appended to the leaf (the
     // §4.3 edit shape), the build re-runs exactly the leaf, and the leaf
@@ -364,7 +358,20 @@ fn the_corpus_leaf_rides_the_covered_artifact_through_warm_cycles() {
     // dependency order, so a cross-crate call's relocation patches against
     // the dependency's already-published GOT entry): the leaf's transitive
     // dep closure links first, the leaf last.
+    // The binding-table ride, executed: the closure (the leaf's transitive
+    // deps in schedule order) links first, the leaf last — the probe and
+    // the cross-crate mix both execute through the fresh image.
     let packages = xtask::corpus::Package::dag(&spec);
+    assert_the_binding_table_ride(&dir, &spec, &leaf, &packages);
+
+    assert_noop_rebuild_is_byte_identical(&dir, &plugin, &artifact, &warm_artifact_bytes);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The leaf's transitive dep closure in schedule order (the topo order is
+/// the link order): the deps sit one layer down, their own deps one
+/// further, and the set grows until fixed-point.
+fn transitive_closure(packages: &[xtask::corpus::Package], leaf: &str) -> Vec<usize> {
     let leaf_deps: Vec<usize> = packages
         .iter()
         .find(|package| package.name == leaf)
@@ -378,10 +385,7 @@ fn the_corpus_leaf_rides_the_covered_artifact_through_warm_cycles() {
                 .expect("the leaf's dep is a corpus member")
         })
         .collect();
-    // The leaf's deps sit one layer down, their own deps one further — the
-    // closure is the deps' full transitive set, and the schedule index (the
-    // topo order) is the link order.
-    let mut closure: Vec<usize> = leaf_deps.clone();
+    let mut closure: Vec<usize> = leaf_deps;
     loop {
         let mut grown: Vec<usize> = closure
             .iter()
@@ -406,7 +410,23 @@ fn the_corpus_leaf_rides_the_covered_artifact_through_warm_cycles() {
         }
     }
     closure.sort_unstable();
-    let fresh_store = evidence(&dir);
+    closure
+}
+
+/// The binding-table ride, executed at corpus scale: the leaf's transitive
+/// dep closure links into a fresh dev image from the same evidence store
+/// the build harvested from (the closure first in schedule order, the leaf
+/// last — the run path's crate-order discipline), the fresh probe body
+/// executes through the real image, and the cross-crate `mix()` calls ride
+/// the dependencies' already-published GOT entries.
+fn assert_the_binding_table_ride(
+    dir: &Path,
+    spec: &xtask::corpus::CorpusSpec,
+    leaf: &str,
+    packages: &[xtask::corpus::Package],
+) {
+    let closure = transitive_closure(packages, leaf);
+    let fresh_store = evidence(dir);
     let mut image = dev_image_for(smelt_image::host_isa()).expect("the dev image maps");
     let mut link = None;
     for index in closure.iter().copied().chain(std::iter::once(
@@ -458,26 +478,54 @@ fn the_corpus_leaf_rides_the_covered_artifact_through_warm_cycles() {
     // generator's operands stay far from overflow, the u32 narrowing is
     // total for them.
     let expected =
-        u32::try_from(mix_value(&dir, &spec, &leaf)).expect("the generator's mix value fits u32");
+        u32::try_from(mix_value(dir, spec, leaf)).expect("the generator's mix value fits u32");
     assert_eq!(
         mix_handle.call_x86_64(),
         expected,
         "the cross-crate mix body executes through the linked artifact of record"
     );
+}
 
-    // The no-edit rebuild: every unit reuses, the artifact of record is
-    // byte-identical (INV-03 at corpus scale).
-    let noop = run_build(&request(&dir, &plugin)).expect("the no-op corpus build succeeds");
+/// The no-edit rebuild: every unit reuses, the artifact of record is
+/// byte-identical (INV-03 at corpus scale).
+fn assert_noop_rebuild_is_byte_identical(
+    dir: &Path,
+    plugin: &Path,
+    artifact: &Path,
+    warm_artifact_bytes: &[u8],
+) {
+    let noop = run_build(&request(dir, plugin)).expect("the no-op corpus build succeeds");
     assert!(
         noop.units.iter().all(|unit| !unit.rebuilt),
         "a no-edit rebuild reruns nothing"
     );
-    let noop_artifact_bytes = fs::read(&artifact).expect("the artifact reads");
+    let noop_artifact_bytes = fs::read(artifact).expect("the artifact reads");
     assert_eq!(
         warm_artifact_bytes, noop_artifact_bytes,
         "the artifact of record is byte-identical across the no-op rebuild"
     );
-    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The vouch the close rode (§5 W46's coverage telemetry): the
+/// covered-emit record and the ingot index are in the store for the leaf.
+fn assert_the_covered_vouch_tags(dir: &Path, leaf: &str) {
+    let store = evidence(dir);
+    let index = store
+        .get(&crate_ingot_index_key(leaf))
+        .expect("the evidence store probes")
+        .expect("the covered leaf carries its ingot index");
+    assert!(
+        matches!(Tag::unpack(index.0), Some((Tag::IngotIndex, _))),
+        "the index record carries the ingot-index tag"
+    );
+    let emit = store
+        .get(&covered_emit_key(leaf))
+        .expect("the evidence store probes")
+        .expect("the covered leaf carries its covered-emit vouch");
+    assert!(
+        matches!(Tag::unpack(emit.0), Some((Tag::CoveredEmit, _))),
+        "the emit record carries the covered-emit tag"
+    );
 }
 
 /// The value the generator's `mix()` returns for one crate: the sum over

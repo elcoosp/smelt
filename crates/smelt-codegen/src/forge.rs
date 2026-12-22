@@ -202,8 +202,18 @@ pub fn crate_ingots_with(
         let compile_id = body_identity(tcx, body);
         let symbol = symbol_of(tcx, def.to_def_id());
         // The compile key is the identity inputs' derivation (no SSA
-        // bytes): the vouch the retention reads through.
-        let key = smelt_cas::compile_key(&compile_id, tier, target, panic, producer);
+        // bytes): the vouch the retention reads through. W55: the INGOT
+        // RECORD key folds the body's entry symbol beside it — two crates
+        // whose bodies normalize identically share the compile key (the
+        // §2.4.2 identity is content-only) while their emitted ingots
+        // differ (each crate's own entry symbol, its own panic-edge
+        // Location rodata), and one CAS record key cannot hold two byte
+        // sets — the cross-crate twin that served a foreign body into
+        // this crate's index is the corpus covered leg's recorded red.
+        let key = smelt_cas::ingot_record_key(
+            smelt_cas::compile_key(&compile_id, tier, target, panic, producer),
+            symbol,
+        );
         if retain && let Some(bytes) = prior(key) {
             let ingot = Ingot::from_bytes(&bytes)
                 .map_err(|error| format!("the retained ingot failed to decode: {error}"))?;
@@ -683,20 +693,20 @@ impl<'tcx> Lowering<'tcx> {
     /// The stock overflow-panic message class for one checked op — the
     /// exact strings `core::panicking` prints (the differential's fidelity
     /// clause rides them).
-    fn overflow_message(op: &mir::BinOp) -> Result<&'static str, String> {
+    fn overflow_message(op: mir::BinOp) -> Result<&'static str, String> {
         match op {
             mir::BinOp::Add => Ok("attempt to add with overflow"),
             mir::BinOp::Sub => Ok("attempt to subtract with overflow"),
             mir::BinOp::Mul => Ok("attempt to multiply with overflow"),
             other => Err(format!(
-                "the checked op `{other:?}` carries no stock message class (the W53 edge lowers                  add/sub/mul)"
+                "the checked op `{other:?}` carries no stock message class (the W53 edge lowers add/sub/mul)"
             )),
         }
     }
 
     /// Append the message bytes to the body's rodata; returns the offset
     /// and the length the call carries.
-    fn push_message_rodata(&mut self, op: &mir::BinOp) -> Result<(u64, u64), String> {
+    fn push_message_rodata(&mut self, op: mir::BinOp) -> Result<(u64, u64), String> {
         let text = Self::overflow_message(op)?;
         let offset = self.out.push_rodata(text.as_bytes());
         Ok((offset, u64::try_from(text.len()).unwrap_or(0)))
@@ -704,10 +714,10 @@ impl<'tcx> Lowering<'tcx> {
 
     /// Append the Location record the stock panic prints: the file bytes
     /// (NUL-padded), then the 24-byte record — the file pointer (patched
-    /// at link time through the DataPtr relocation), the file length, the
+    /// at link time through the `DataPtr` relocation), the file length, the
     /// line, and the 1-based column of the assert's own span. The layout
     /// mirrors stock rustc's `.data.rel.ro` record byte for byte.
-    fn push_location_rodata(&mut self, span: rustc_span::Span) -> Result<u64, String> {
+    fn push_location_rodata(&mut self, span: rustc_span::Span) -> u64 {
         let loc = self.tcx.sess.source_map().lookup_char_pos(span.lo());
         let file = loc
             .file
@@ -730,7 +740,7 @@ impl<'tcx> Lowering<'tcx> {
             RelocKind::DataPtr,
             file_off,
         ));
-        Ok(record_off)
+        record_off
     }
 
     /// Emit one MIR statement (§2.4.3's input subset; the bookkeeping
@@ -1000,6 +1010,43 @@ impl<'tcx> Lowering<'tcx> {
     /// Emit one terminator (§2.4.3: `Return`, one-arm `SwitchInt`,
     /// non-diverging `Call`, bounds-check `Assert`; everything else
     /// outside the subset errors).
+    /// The W53 panic edge (the `Assert` arm's overflow branch, extracted
+    /// for the line gate): branch to the successor when the flag is clear
+    /// (bz — the core's zero-branch), then the synthesized panic block
+    /// calls the stock panic body through the GOT-indirect seam with the
+    /// stock message class + this span's Location; the trailing join is
+    /// the unreachable structural branch the sketch names. The flag word
+    /// stays the no-silent-wrapping invariant's lever: a wrapping plant
+    /// returns the wrapped word, the branch never fires, and the
+    /// differential's catch sees `Ok`.
+    fn emit_overflow_panic(
+        &mut self,
+        block: mir::BasicBlock,
+        cond: &mir::Operand<'tcx>,
+        op: mir::BinOp,
+        target: mir::BasicBlock,
+        span: rustc_span::Span,
+    ) -> Result<Step, String> {
+        let flag = self.emit_operand(cond)?;
+        let ok_target = self
+            .forge_of
+            .get(&target)
+            .copied()
+            .ok_or_else(|| "the layout missed a successor".to_owned())?;
+        self.out.push(Inst::bz(self.at, flag, ok_target));
+        let panic_id = self.panic_block_of.get(&block).copied().ok_or_else(|| {
+            "the layout reserved no panic block for the overflow assert".to_owned()
+        })?;
+        let (msg_off, msg_len) = self.push_message_rodata(op)?;
+        let loc_off = self.push_location_rodata(span);
+        let msg_ptr = self.out.push(Inst::rodata_ref(panic_id, msg_off));
+        let loc_ptr = self.out.push(Inst::rodata_ref(panic_id, loc_off));
+        self.out
+            .push(Inst::panic_call(panic_id, msg_ptr, loc_ptr, msg_len));
+        self.out.push(Inst::br(panic_id, ok_target));
+        Ok(Step::End)
+    }
+
     fn emit_terminator(
         &mut self,
         block: mir::BasicBlock,
@@ -1046,36 +1093,7 @@ impl<'tcx> Lowering<'tcx> {
                                  flag and continues on its absence)"
                             ));
                         }
-                        // The W53 panic edge: branch to the successor when
-                        // the flag is clear (bz — the core's zero-branch),
-                        // then the synthesized panic block calls the stock
-                        // panic body through the GOT-indirect seam with the
-                        // stock message class + this span's Location; the
-                        // trailing join is the unreachable structural
-                        // branch the sketch names. The flag word stays the
-                        // no-silent-wrapping invariant's lever: a wrapping
-                        // plant returns the wrapped word, the branch never
-                        // fires, and the differential's catch sees `Ok`.
-                        let flag = self.emit_operand(cond)?;
-                        let ok_target = self
-                            .forge_of
-                            .get(target)
-                            .copied()
-                            .ok_or_else(|| "the layout missed a successor".to_owned())?;
-                        self.out.push(Inst::bz(self.at, flag, ok_target));
-                        let panic_id =
-                            self.panic_block_of.get(&block).copied().ok_or_else(|| {
-                                "the layout reserved no panic block for the overflow assert"
-                                    .to_owned()
-                            })?;
-                        let (msg_off, msg_len) = self.push_message_rodata(op)?;
-                        let loc_off = self.push_location_rodata(span)?;
-                        let msg_ptr = self.out.push(Inst::rodata_ref(panic_id, msg_off));
-                        let loc_ptr = self.out.push(Inst::rodata_ref(panic_id, loc_off));
-                        self.out
-                            .push(Inst::panic_call(panic_id, msg_ptr, loc_ptr, msg_len));
-                        self.out.push(Inst::br(panic_id, ok_target));
-                        return Ok(Step::End);
+                        return self.emit_overflow_panic(block, cond, *op, *target, span);
                     }
                     return Err(format!(
                         "the assert `{msg:?}` is outside the D-04 v1 subset (only bounds \

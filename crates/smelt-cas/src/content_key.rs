@@ -222,6 +222,31 @@ pub fn compile_key(
     )
 }
 
+/// The ingot record's store key (§5 W55): the compile key folded with the
+/// ENTRY SYMBOL the emitted artifact carries.
+///
+/// The §2.4.2 compile identity is content-only ("no path, no name
+/// spelling"), and two crates whose bodies normalize identically — the
+/// generated corpus's repeated shapes, any duplicated constant body —
+/// derive ONE compile key while their emitted ingots differ: each crate
+/// mints its own entry symbol (§2.5.6's binding table keys the image by
+/// it) and carries its own panic-edge Location rodata. One CAS record key
+/// cannot hold two byte sets, so whichever crate's session committed last
+/// served the OTHER crate's body to this crate's index — the retained
+/// emit never re-derived its own bodies and the crate's ride lost its
+/// cross-crate bindings (the corpus covered leg's warm-cycle clause, the
+/// W52/W53 recorded red). Folding the symbol into the RECORD key gives
+/// every crate's set its own address; the compile identity itself stays
+/// content-only everywhere else (ICF, the identity record, the W52
+/// image-layer re-bind still compare the compile key).
+#[must_use]
+pub fn ingot_record_key(compile_key: Key, symbol: u64) -> Key {
+    Key::domain(
+        "smelt ingot record 1",
+        &[compile_key.as_bytes(), &symbol.to_le_bytes()],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CompileId, Panic, Producer, Target, Tier, compile_key};

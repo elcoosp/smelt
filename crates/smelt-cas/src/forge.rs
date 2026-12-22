@@ -68,7 +68,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytemuck::{Pod, Zeroable};
 
 use crate::content_key::CompileId;
-use crate::content_key::{Panic, Producer, Target, Tier, compile_key};
+use crate::content_key::{Panic, Producer, Target, Tier, compile_key, ingot_record_key};
 use crate::error::Error;
 use crate::format::Key;
 use crate::ingot::{Ingot, IngotBuilder, Reloc, RelocKind};
@@ -1606,20 +1606,7 @@ fn encode_x86_64_control(
     match op {
         Op::Check => {
             let (a, b) = (reg(inst.a), reg(inst.b));
-            out.push(rex(true, b >= 8, a >= 8));
-            out.push(0x39); // CMP r/m64(a), r64(b) — the guard reads a - b
-            out.push(mod_rm(b, a));
-            out.push(0x0F);
-            out.push(0x8C); // JL over the trap — continue when a < b, the
-            // AArch64 B.LT contract ("trap unless a < b"):
-            // the guard fires the UD2 on a >= b (the W51
-            // differential caught the pair: the old
-            // 0x3B/JGE encoding read b - a and continued
-            // on a >= b — the trap fired no case, and a
-            // bounds check inverted)
-            out.extend_from_slice(&2_u32.to_le_bytes());
-            out.push(0x0F);
-            out.push(0x0B); // UD2
+            encode_x86_64_check(a, b, out);
             Ok(None)
         }
         Op::Call => {
@@ -1751,9 +1738,6 @@ pub fn emit(
     panic: Panic,
     producer: Producer,
 ) -> Result<Ingot, Error> {
-    /// x86-64 arriving-argument registers, in argument order.
-    const ARG_REGS: [u8; MAX_ARGS] = [7, 6]; // rdi, rsi
-
     if !verify(body).is_empty() {
         return Err(Error::Ssa);
     }
@@ -1766,7 +1750,17 @@ pub fn emit(
     let prologue_words = usize::try_from(body.arity()).unwrap_or(0).min(MAX_ARGS);
     let block_starts = layout_starts(body, target, prologue_words);
 
-    let key = compile_key(compile_id, tier, target, panic, producer);
+    // The header's key: the §2.4.2 compile key with the entry symbol
+    // folded beside it (W55's record-key derivation) — the same fold the
+    // emit walk stores under, so the header always vouches for the key
+    // the record sits at (INV-01) even for two crates whose bodies
+    // normalize identically (the §2.4.2 identity is content-only; the
+    // emitted artifacts are not — each crate's own entry symbol and
+    // panic-edge rodata).
+    let key = ingot_record_key(
+        compile_key(compile_id, tier, target, panic, producer),
+        symbol,
+    );
     let mut relocs = Vec::new();
     match target {
         Target::AppleSilicon | Target::LinuxArm64 => {
@@ -1841,8 +1835,28 @@ fn layout_starts(body: &Body, target: Target, prologue_words: usize) -> BTreeMap
     block_starts
 }
 
-/// The x86-64 SysV prologue the forged bodies open with: the four
-/// callee-saved pushes (rbx, rbp, r12, r13 — 6 bytes) the contract and the
+/// The x86-64 arriving-argument registers, in argument order.
+const ARG_REGS: [u8; MAX_ARGS] = [7, 6]; // rdi, rsi
+
+/// The `x86-64` overflow guard the `Check` op encodes: `CMP a, b` then the
+/// conditional jump over the trap — continue when `a < b`, the `AArch64`
+/// B.LT contract ("trap unless a < b"): the guard fires the UD2 on
+/// `a >= b` (the W51 differential caught the pair: the old `0x3B`/JGE
+/// encoding read `b - a` and continued on `a >= b` — the trap fired no
+/// case, and a bounds check inverted).
+fn encode_x86_64_check(a: u8, b: u8, out: &mut Vec<u8>) {
+    out.push(rex(true, b >= 8, a >= 8));
+    out.push(0x39); // CMP r/m64(a), r64(b) — the guard reads a - b
+    out.push(mod_rm(b, a));
+    out.push(0x0F);
+    out.push(0x8C); // JL over the trap — continue when a < b
+    out.extend_from_slice(&2_u32.to_le_bytes());
+    out.push(0x0F);
+    out.push(0x0B); // UD2
+}
+
+/// The `x86-64` `SysV` prologue the forged bodies open with: the four
+/// callee-saved pushes (`rbx`, `rbp`, `r12`, `r13` — 6 bytes) the contract and the
 /// composed CFI both name.
 #[must_use]
 fn x86_64_prologue(prologue_words: usize, alloc: &Alloc) -> Vec<u8> {

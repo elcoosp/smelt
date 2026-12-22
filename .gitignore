@@ -44,3 +44,7 @@ core
 # The gate53 evidence logs (the W52 AFTER row + the W53 gate record) —
 # delivered in the zip beside the perf/ artifacts.
 /gate53-logs
+
+# The gate55 evidence logs (the W55 covered warm-load AFTER row + the W55
+# gate record) — delivered in the zip beside the perf/ artifacts.
+/gate55-logs

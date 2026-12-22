@@ -143,8 +143,7 @@ pub fn register_ingot_unwind(image: &Image, ingot: &Ingot) -> Result<(), LinkErr
     // The registration buffer must outlive every unwind through the frame:
     // leaked by design (the image's own reservation is the same lifetime).
     let words = chain.len().div_ceil(8);
-    let mut storage = Vec::with_capacity(words * 8);
-    storage.resize(words * 8, 0_u8);
+    let mut storage = vec![0_u8; words * 8];
     storage[..chain.len()].copy_from_slice(&chain);
     let leaked: &'static [u8] = Box::leak(storage.into_boxed_slice());
     // SAFETY: `leaked` is the composed chain's exact bytes, live for the
@@ -159,41 +158,58 @@ pub fn register_ingot_unwind(image: &Image, ingot: &Ingot) -> Result<(), LinkErr
 /// linkage the W53 executor seam derives; the signature is the stock
 /// `core::panicking::panic`'s — message pointer, message length, and the
 /// `Location` record the emitter's `.data.rel.ro` layout mirrors).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn stock_panic_address() -> Option<u64> {
-    #[repr(C)]
-    struct StockLocation {
-        file_ptr: *const u8,
-        file_len: u64,
-        line: u32,
-        col: u32,
+    // The lane const keeps the None return syntactically live on every
+    // lane (the linkage itself is lane-pinned, §6's honesty): a lane that
+    // carries the stock linkage answers its address, every other lane the
+    // honest miss the caller degrades on.
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return None;
     }
-    unsafe extern "Rust" {
-        #[link_name = "_RNvNtCshASGq61UpBG_4core9panicking5panic"]
-        fn stock_panic(msg_ptr: *const u8, msg_len: usize, location: *const StockLocation) -> !;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        #[repr(C)]
+        struct StockLocation {
+            file_ptr: *const u8,
+            file_len: u64,
+            line: u32,
+            col: u32,
+        }
+        unsafe extern "Rust" {
+            #[link_name = "_RNvNtCshASGq61UpBG_4core9panicking5panic"]
+            fn stock_panic(msg_ptr: *const u8, msg_len: usize, location: *const StockLocation)
+            -> !;
+        }
+        let pointer: unsafe extern "Rust" fn(*const u8, usize, *const StockLocation) -> ! =
+            stock_panic;
+        Some(pointer as *const () as usize as u64)
     }
-    let pointer: unsafe extern "Rust" fn(*const u8, usize, *const StockLocation) -> ! = stock_panic;
-    Some(pointer as *const () as usize as u64)
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn stock_panic_address() -> Option<u64> {
-    None
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        None
+    }
 }
 
 /// The D-08 host seam: the unwinder's frame registration entry point, as
 /// the executing process's own linkage carries it.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn frame_registrar() -> Option<unsafe extern "C" fn(*const u8)> {
-    unsafe extern "C" {
-        fn __register_frame(begin: *const u8);
+    // The same lane const as `stock_panic_address`: the D-08 registration
+    // entry is the executing process's own linkage, present on the Linux
+    // x86-64 lane, the honest miss elsewhere.
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return None;
     }
-    Some(__register_frame)
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn frame_registrar() -> Option<unsafe extern "C" fn(*const u8)> {
-    None
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        unsafe extern "C" {
+            fn __register_frame(begin: *const u8);
+        }
+        Some(__register_frame)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        None
+    }
 }
 
 /// The §2.5.3 patching dialect this host executes (§6's lane honesty, the
@@ -508,6 +524,43 @@ pub fn link_crate_ingots(
     image: &mut Image,
     crate_name: &str,
 ) -> Result<CrateLink, LinkError> {
+    link_indexed_ingots(store, image, crate_name, false)
+}
+
+/// Link one crate's emitted ingot set from the real store into `image`,
+/// the W55 covered warm ride's version-move form: an ingot whose symbol
+/// the image already binds under an OLDER compile identity hot-patches
+/// (§2.5.4 — the fresh emit is the live version, the same GOT entry
+/// re-publishes), so a resident image (the build session's cycle-to-cycle
+/// ride) takes the crate's current set without a Conflict. Every other
+/// refusal is the honest error [`link_crate_ingots`] reports.
+///
+/// # Errors
+///
+/// The same classes as [`link_crate_ingots`].
+pub fn link_crate_ingots_ride(
+    store: &FileStore,
+    image: &mut Image,
+    crate_name: &str,
+) -> Result<CrateLink, LinkError> {
+    link_indexed_ingots(store, image, crate_name, true)
+}
+
+/// The shared link body: fetch + vouch the index's set, reserve the panic
+/// extern, link callees first, and report the bindings. `version_moves`
+/// selects the Conflict lever (see [`link_crate_ingots_ride`]).
+///
+/// # Errors
+///
+/// [`LinkError::Missing`] when the crate has no index,
+/// [`LinkError::Integrity`] when a record does not vouch for its key, and
+/// [`LinkError::Store`] when a probe or the image link fails.
+fn link_indexed_ingots(
+    store: &FileStore,
+    image: &mut Image,
+    crate_name: &str,
+    version_moves: bool,
+) -> Result<CrateLink, LinkError> {
     let index_key = crate_ingot_index_key(crate_name);
     let Some((index_tag, index_bytes)) = store.get(&index_key)? else {
         return Err(LinkError::Missing(format!(
@@ -556,7 +609,12 @@ pub fn link_crate_ingots(
 
     let mut bindings = Vec::with_capacity(ingots.len());
     for (key, ingot) in &ingots {
-        let binding = image.link(ingot)?;
+        let symbol = ingot.header().symbol;
+        let binding = match image.link(ingot) {
+            Ok(binding) => binding,
+            Err(Error::Conflict) if version_moves => image.hot_patch(symbol, ingot)?,
+            Err(error) => return Err(error.into()),
+        };
         let cross_function = ingot
             .relocs()
             .iter()

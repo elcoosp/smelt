@@ -251,10 +251,10 @@ fn the_test_path_rides_the_panic_call_end_to_end() {
     let panic_line = report
         .lines()
         .find(|line| line.contains("panic: attempt to add with overflow"))
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            panic!("the forged overflow edge panicked with the stock class: {report}")
-        });
+        .map_or_else(
+            || panic!("the forged overflow edge panicked with the stock class: {report}"),
+            ToOwned::to_owned,
+        );
 
     // The no-silent-wrapping control: the non-overflow neighbours answer
     // with VALUES through the same bound ride — the plumbing does not

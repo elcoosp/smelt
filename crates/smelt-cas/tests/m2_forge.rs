@@ -137,13 +137,18 @@ fn the_o0_pipeline_encodes_the_body_directly() {
     // ingot — no assembler, no textual form in between.
     let forged = emit_fixture(Target::LinuxArm64);
 
-    // The ingot is keyed by the §2.4.2 compile key at the `-O0` tier.
-    let expected_key = compile_key(
-        &fixture_id(7),
-        Tier::Dev,
-        Target::LinuxArm64,
-        Panic::Unwind,
-        Producer::new(1),
+    // The ingot is keyed by the §2.4.2 compile key with the entry symbol
+    // folded beside it (W55's record-key derivation — the emit walk
+    // stores under the same fold).
+    let expected_key = smelt_cas::ingot_record_key(
+        compile_key(
+            &fixture_id(7),
+            Tier::Dev,
+            Target::LinuxArm64,
+            Panic::Unwind,
+            Producer::new(1),
+        ),
+        CALLER_SYMBOL,
     );
     assert_eq!(forged.header().key, *expected_key.as_bytes());
     assert_eq!(forged.header().symbol, CALLER_SYMBOL);
@@ -372,11 +377,18 @@ fn the_x86_64_target_encodes_the_call_through_rip_rel() {
     let at = usize::try_from(relocs[0].code_off).expect("fits usize");
     assert_eq!(&forged.code()[at..at + 5], &[0x90; 5], "five reserved nops");
 
-    // The prologue moves the arriving args (rdi, rsi) into allocated
-    // registers: `MOV r/m64, r64` = REX.W `89 /r`, base `0x48 0x89`.
+    // The W53 SysV prologue: the four callee-saved pushes first (rbx, rbp,
+    // r12, r13 — 6 bytes the composed CFI names), then the arriving args
+    // (rdi, rsi) move into allocated registers: `MOV r/m64, r64` = REX.W
+    // `89 /r`, base `0x48 0x89`.
     let code = forged.code();
-    assert_eq!(&code[0..3], &[0x48, 0x89, 0xFB], "mov rbx, rdi (arg0)");
-    assert_eq!(&code[3..6], &[0x48, 0x89, 0xF5], "mov rbp, rsi (arg1)");
+    assert_eq!(
+        &code[0..6],
+        &[0x53, 0x55, 0x41, 0x54, 0x41, 0x55],
+        "the four callee-saved pushes open the prologue"
+    );
+    assert_eq!(&code[6..9], &[0x48, 0x89, 0xFB], "mov rbx, rdi (arg0)");
+    assert_eq!(&code[9..12], &[0x48, 0x89, 0xF5], "mov rbp, rsi (arg1)");
 }
 
 #[test]

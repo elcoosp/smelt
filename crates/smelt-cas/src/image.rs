@@ -123,7 +123,6 @@ const CACHE_LINE: usize = 64;
 const FIXTURE_LEN: usize = 6;
 
 /// Bytes of the x86-64 `MOV r64,[RIP+disp32]`. §2.5.3.
-#[allow(dead_code)]
 /// The §2.5.3 patching dialect a link composes its relocations for.
 ///
 /// §2.5.3 states the `AArch64` encodings ("assert these base words in

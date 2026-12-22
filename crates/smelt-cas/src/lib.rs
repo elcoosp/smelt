@@ -129,7 +129,9 @@ pub use cold::{
     COLD_HEADER_LEN, COLD_LEVEL, COLD_MAGIC, COLD_WIRE_VERSION, ColdHeader, cold_compress,
     cold_decompress,
 };
-pub use content_key::{COMPILE_KEY_LABEL, CompileId, Panic, Producer, Target, Tier, compile_key};
+pub use content_key::{
+    COMPILE_KEY_LABEL, CompileId, Panic, Producer, Target, Tier, compile_key, ingot_record_key,
+};
 pub use crc::{CrcPath, crc32c, crc32c_hardware_enabled, crc32c_parts};
 pub use du::{Usage, usage};
 pub use engine::Store;

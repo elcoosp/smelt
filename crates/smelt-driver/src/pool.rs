@@ -784,6 +784,14 @@ pub struct BuildSession {
     /// the stores, the host bins, the `CC` shim env, the spawn cwd
     /// candidates — is absolute, whatever cwd the caller held.
     root: PathBuf,
+    /// The covered path's resident ride state (§5 W55): the dev image the
+    /// covered closes link into, held across warm cycles beside the pool
+    /// (the W45 precedent — the worker pool stays alive, and now the
+    /// bindings ride with it), plus the names the live image carries. A
+    /// warm cycle's inherited covered units whose name is in the ride set
+    /// neither re-open their evidence nor re-link their ingots: the cycle
+    /// opens/links only the dirty unit.
+    covered: crate::sched::CoveredCycle,
 }
 
 impl BuildSession {
@@ -824,6 +832,7 @@ impl BuildSession {
             records,
             pool,
             root: request.root,
+            covered: crate::sched::CoveredCycle::default(),
         })
     }
 
@@ -845,6 +854,7 @@ impl BuildSession {
             records,
             pool,
             root,
+            covered,
         } = self;
         let root: &Path = root;
         let mut stages: Vec<smelt_cas::stats::PhaseRow> = Vec::new();
@@ -956,7 +966,7 @@ impl BuildSession {
             unit_disambiguators: &unit_disambiguators,
         };
         let drive_started = Instant::now();
-        let answer = drive_units(&pass, &mut *records, &mut *arena, &mut *pool)?;
+        let answer = drive_units(&pass, &mut *records, &mut *arena, &mut *pool, covered)?;
         stage_row(&mut stages, "drive_schedule", drive_started);
         let commit_started = Instant::now();
         let generation = commit_generation(records, &cert_key, certificate, &answer.unit_records)?;
@@ -1840,8 +1850,9 @@ fn drive_units(
     records: &mut FileStore,
     arena: &mut MappedStore,
     pool: &mut Pool,
+    covered: &mut crate::sched::CoveredCycle,
 ) -> Result<BuildAnswer, DriverError> {
-    crate::sched::drive_two_phase(pass, records, arena, pool)
+    crate::sched::drive_two_phase(pass, records, arena, pool, covered)
 }
 
 /// The per-unit ingested sources (§1.4 build step 2): the file table every

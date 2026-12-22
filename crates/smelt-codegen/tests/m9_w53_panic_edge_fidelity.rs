@@ -23,7 +23,7 @@
 //! control the W51 SIGILL trap was), and the non-overflow arms stay
 //! value-identical to the host's stock semantics. The record-level legs
 //! pin the emitter's own seams: the message + Location rodata (the stock
-//! `.data.rel.ro` layout, the file pointer riding the DataPtr relocation),
+//! `.data.rel.ro` layout, the file pointer riding the `DataPtr` relocation),
 //! the FOREIGN panic symbol (the crate's index stays the three covered
 //! bodies — no panic body is emitted), and byte-identity at the panic edge
 //! (INV-03 across two derivations).
@@ -370,14 +370,13 @@ fn the_non_overflow_arms_stay_value_identical_to_stock() {
 /// The host's stock semantics on pairs that cannot overflow (the guard the
 /// differential pairs ride).
 fn stock_pair(a: i64, b: i64, checked: fn(i64, i64) -> Option<i64>) -> i64 {
-    let value = checked(a, b).expect("the differential pair must not overflow");
-    value
+    checked(a, b).expect("the differential pair must not overflow")
 }
 
 /// The record-level W53 seams, on one emitted body: the message rodata
 /// carries the stock message class, the Location record rides the stock
 /// `.data.rel.ro` layout (the file bytes + the 24-byte record — the file
-/// pointer patched at link time through the DataPtr relocation, the file
+/// pointer patched at link time through the `DataPtr` relocation, the file
 /// length, the line, the 1-based column), and the call is a
 /// `GotIndirectCall` relocation naming the FOREIGN panic symbol.
 #[test]
@@ -407,7 +406,7 @@ fn the_panic_edge_record_carries_the_stock_message_class_and_location() {
     // display the emitter records — the crate-relative source path) + the
     // 24-byte record — file length, line 2, 1-based column 5 (the `a + b`
     // span in the fixture's `add`). The file pointer slot is the zero the
-    // emitter reserves; the DataPtr relocation patches it to the REAL
+    // emitter reserves; the `DataPtr` relocation patches it to the REAL
     // mapped address at link time.
     let file_name: &[u8] = b"checked/src/lib.rs";
     let mut record = Vec::new();
@@ -424,7 +423,7 @@ fn the_panic_edge_record_carries_the_stock_message_class_and_location() {
         "the fixture file's own name rides the rodata (the Location's file)"
     );
 
-    // The seams the patches ride: the DataPtr relocation for the file
+    // The seams the patches ride: the `DataPtr` relocation for the file
     // pointer, the GotIndirectCall relocation naming the foreign stock
     // panic symbol, and no local panic body in the index.
     let mut data_ptrs = 0_usize;
@@ -509,10 +508,7 @@ fn the_no_silent_wrapping_invariant_holds_at_the_panic_edge() {
         image.link(ingot).expect("the body links");
         let binding = image.binding(symbol).expect("the binding answers");
         let slot = image
-            .code_at(
-                binding.slot_addr,
-                usize::try_from(binding.code_len).unwrap_or(1),
-            )
+            .code_at(binding.slot_addr, binding.code_len)
             .expect("the slot bytes read");
         assert!(
             slot.windows(2).any(|w| w == [0xFF, 0x15]),
