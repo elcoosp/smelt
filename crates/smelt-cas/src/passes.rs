@@ -133,10 +133,21 @@ const fn is_pure(op: Op) -> bool {
     // The W56 growth: the -O2 table recognizes the pure word arithmetic
     // the emitter covers — the bitwise/shift ops are functions of their
     // operands alone (no machine flag, no memory, no panic edge), so CSE
-    // and LICM may merge and hoist them exactly like Add/Sub/Mul.
+    // and LICM may merge and hoist them exactly like Add/Sub/Mul. The
+    // W54 trio's And/Or ride the same reconciliation growth (the merge
+    // had dropped the W54 rows beside Xor's).
     matches!(
         op,
-        Op::Const | Op::Add | Op::Sub | Op::Mul | Op::Xor | Op::Shl | Op::Shr | Op::CmpLt
+        Op::Const
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Xor
+            | Op::And
+            | Op::Or
+            | Op::Shl
+            | Op::Shr
+            | Op::CmpLt
     )
 }
 
