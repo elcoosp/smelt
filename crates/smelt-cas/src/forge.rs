@@ -207,6 +207,17 @@ pub enum Op {
     /// `dst = a | b` — the W54 D-04 v3 sub-order's pure word OR (the
     /// bitwise trio's third leg; no overflow edge, no panic path).
     Or = 22,
+    /// `dst = a / b` — the W57 D-04 v5 sub-order's signed word division
+    /// (the x86-64 IDIV fixed-register form, the `AArch64` SDIV). Impure:
+    /// the machine op itself traps on a zero divisor, and the covered MIR
+    /// bodies guard BOTH edges — the zero divisor and the `i64::MIN / -1`
+    /// overflow — through the W53 panic path before the op runs, so the
+    /// `-O2` passes may neither merge nor hoist it.
+    Div = 23,
+    /// `dst = a % b` — the signed word remainder beside [`Op::Div`] (the
+    /// RDX word after the same IDIV; the `AArch64` form rides MSUB over
+    /// the quotient). Impure with the same two guarded edges.
+    Rem = 24,
 }
 
 impl Op {
@@ -243,6 +254,8 @@ impl Op {
             20 => Some(Self::Shr),
             21 => Some(Self::And),
             22 => Some(Self::Or),
+            23 => Some(Self::Div),
+            24 => Some(Self::Rem),
             _ => None,
         }
     }
@@ -270,6 +283,8 @@ impl Op {
             | Self::AddOv
             | Self::SubOv
             | Self::MulOv
+            | Self::Div
+            | Self::Rem
             | Self::PanicCall => true,
         }
     }
@@ -300,6 +315,8 @@ impl Op {
             | Self::AddOv
             | Self::MulOv
             | Self::SubOv
+            | Self::Div
+            | Self::Rem
             | Self::PanicCall => true,
         }
     }
@@ -324,6 +341,8 @@ impl Op {
                 | Self::AddOv
                 | Self::SubOv
                 | Self::MulOv
+                | Self::Div
+                | Self::Rem
                 | Self::RodataRef
         )
     }
@@ -340,7 +359,17 @@ impl Op {
     pub const fn is_impure(self) -> bool {
         matches!(
             self,
-            Self::Load | Self::Store | Self::Call | Self::Check | Self::PanicCall
+            Self::Load
+                | Self::Store
+                | Self::Call
+                | Self::Check
+                | Self::PanicCall
+                // The W57 division: the machine op traps on the zero
+                // divisor (and the i64::MIN / -1 word), so a covered body's
+                // edges ride the W53 panic path and the passes never
+                // treat the op as a function of its operands alone.
+                | Self::Div
+                | Self::Rem
         )
     }
 }
@@ -520,6 +549,24 @@ impl Inst {
     pub const fn or(block: u32, a: u32, b: u32) -> Self {
         let mut inst = Self::add(block, a, b);
         inst.op = Op::Or.code();
+        inst
+    }
+
+    /// A [`Op::Div`] in `block` over `a`, `b` (the W57 signed word
+    /// division — both MIR edges ride the W53 panic path before it runs).
+    #[must_use]
+    pub const fn div(block: u32, a: u32, b: u32) -> Self {
+        let mut inst = Self::add(block, a, b);
+        inst.op = Op::Div.code();
+        inst
+    }
+
+    /// A [`Op::Rem`] in `block` over `a`, `b` (the W57 signed word
+    /// remainder beside [`Op::Div`]).
+    #[must_use]
+    pub const fn rem(block: u32, a: u32, b: u32) -> Self {
+        let mut inst = Self::add(block, a, b);
+        inst.op = Op::Rem.code();
         inst
     }
 
@@ -1182,7 +1229,8 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
     };
     match target {
         Target::AppleSilicon | Target::LinuxArm64 => match op {
-            // One word per fixed encoding.
+            // One word per fixed encoding — the W57 SDIV rides the same
+            // single-word weight.
             Op::Nop
             | Op::Add
             | Op::Sub
@@ -1195,7 +1243,8 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             | Op::Load
             | Op::Store
             | Op::Br
-            | Op::Bz => 4,
+            | Op::Bz
+            | Op::Div => 4,
             // CmpLt is SUBS + CSET; Ret is the move into x0 plus RET — the
             // value never sits in the return register (x0 is the
             // arriving/call-argument register), so the move is unconditional.
@@ -1203,7 +1252,7 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             // (the discarded-result form that still sets V) plus the CSET
             // VS; MulOv rides SMULH — MUL (dst), SMULH (x17), the SUBS
             // against the sign-extended low half, and the CSET — four words.
-            Op::CmpLt | Op::Ret | Op::AddOv | Op::SubOv => 8,
+            Op::CmpLt | Op::Ret | Op::AddOv | Op::SubOv | Op::Rem => 8,
             Op::MulOv => 16,
             Op::Const => {
                 // MOVZ plus a MOVK for every non-zero half above the first.
@@ -1246,8 +1295,11 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             // CmpLt and the W51 flag ops weigh 14 bytes — the move into dst
             // (3), the op (3, or the two-byte-opcode IMUL's 4), SETO (4),
             // and the MOVZX that materializes the flag byte as the 0/1
-            // word (4).
-            Op::CmpLt | Op::AddOv | Op::SubOv => 14,
+            // word (4). The W57 Div/Rem weigh the same fourteen: the
+            // dividend move into RAX (3), the divisor move into RCX (3),
+            // CQO (2), IDIV (3), and the result move out of RAX (Div) or
+            // RDX (Rem) (3) — the fixed-register IDIV form.
+            Op::CmpLt | Op::AddOv | Op::SubOv | Op::Div | Op::Rem => 14,
             Op::MulOv => 15,
             // Call: the alignment push (1), the two arg moves into the
             // SysV argument registers (3 + 3), the W55 clobber-set saves
@@ -1277,6 +1329,25 @@ fn encode_aarch64_cmp_lt(out: &mut Vec<u32>, a: u32, b: u32, dst: u32) {
             | (31 << 5)
             | dst,
     );
+}
+
+/// The W56 variable-shift word: `LSLV|LSRV Xd, Xn, Xm` — the LLVM-pinned
+/// forms (`lsl x0, x0, x1` = 0x9AC12000, `lsr x0, x0, x1` = 0x9AC12400).
+fn encode_aarch64_shift(out: &mut Vec<u32>, a: u32, b: u32, dst: u32, left: bool) {
+    out.push(if left { 0x9AC0_2000 } else { 0x9AC0_2400 } | (b << 16) | (a << 5) | dst);
+}
+
+/// The W57 division pair: the quotient's SDIV `Xd, Xa, Xb` word (Div), or
+/// — for the remainder — the quotient SDIV into the intra-procedure
+/// scratch x17 and the MSUB word computing `dst = a - b * q` (the bytes
+/// the W57 pins hold; the arm lane is not-run on the x86-64 hosts).
+fn encode_aarch64_div(out: &mut Vec<u32>, a: u32, b: u32, dst: u32, remainder: bool) {
+    if !remainder {
+        out.push(0x9AC0_0C00 | (b << 16) | (a << 5) | dst);
+        return;
+    }
+    out.push(0x9AC0_0C00 | (b << 16) | (a << 5) | 0x11);
+    out.push(0x9B00_8000 | (b << 16) | (a << 10) | (0x11 << 5) | dst);
 }
 
 /// Encode one instruction into the `AArch64` word buffer at `offset`.
@@ -1352,15 +1423,23 @@ fn encode_aarch64_inst(
             out.push(0xAA00_0000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
             Ok(None)
         }
-        // The W56 variable shifts: LSLV/LSRV Xd, Xn, Xm — the count rides
-        // the operand register itself (the words the LLVM encodings pin:
-        // `lsl x0, x0, x1` = 0x9AC12000, `lsr x0, x0, x1` = 0x9AC12400).
-        Op::Shl => {
-            out.push(0x9AC0_2000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
+        // The W56 variable shifts: LSLV/LSRV — the count rides the
+        // operand register itself (the LLVM-pinned words, helper-held).
+        Op::Shl | Op::Shr => {
+            encode_aarch64_shift(out, reg(inst.a), reg(inst.b), reg(inst.dst), op == Op::Shl);
             Ok(None)
         }
-        Op::Shr => {
-            out.push(0x9AC0_2400 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
+        // The W57 division pins: SDIV Xd, Xn, Xm (0x9AC0_0C00 — the
+        // LLVM-pinned signed-division word) for the quotient; the
+        // remainder is the MSUB fold `a - (a / b) * b`, the quotient
+        // riding the intra-procedure scratch x17 (the MulOv shape) and
+        // MSUB Xd, Xn, Xm, Xa (0x9B00_8000) computing `dst = a - b * q`.
+        // Byte-pinned only — execution on this ISA stays the standing
+        // not-run set on the x86-64 hosts.
+        // The W57 division pins — byte-pinned only, not-run on
+        // execution on the x86-64 hosts (the helper holds the words).
+        Op::Div | Op::Rem => {
+            encode_aarch64_div(out, reg(inst.a), reg(inst.b), reg(inst.dst), op == Op::Rem);
             Ok(None)
         }
         // The W51 flag ops: the discarded-result `ADDS XZR, a, b` (or
@@ -1560,8 +1639,21 @@ fn encode_x86_64_flag_word(out: &mut Vec<u8>, dst: u8) {
     out.push(mod_rm(dst, dst));
 }
 
-/// Encode the W56 variable shift (`dst = a <<|>> b`) — the fresh-dst move
-/// of `a` into dst, the count of `b` into CL (the x86-64 variable shift
+/// The shared IMUL prefix (`dst = a * b`): the fresh-dst move of `a`
+/// into dst, then the two-operand `IMUL dst, b` — the unchecked Mul's
+/// whole encoding and the `MulOv` flag op's prefix (the full product sets
+/// OF).
+fn encode_x86_64_mul(out: &mut Vec<u8>, dst: u8, a: u8, b: u8) {
+    out.push(rex(true, a >= 8, dst >= 8));
+    out.push(0x89); // MOV r/m64, r64
+    out.push(mod_rm(a, dst));
+    out.push(rex(true, dst >= 8, b >= 8));
+    out.push(0x0F);
+    out.push(0xAF); // IMUL r64, r/m64
+    out.push(mod_rm(dst, b));
+}
+
+/// Encode the W56 variable shift (`dst = a <<|>> b`) — the fresh-dst move/// of `a` into dst, the count of `b` into CL (the x86-64 variable shift
 /// reads its count only from CL — rcx is register 1, never allocatable in
 /// this mini-ABI), then the shift `D3 /4` (SHL) or `D3 /5` (SHR) applies
 /// it to dst.
@@ -1578,6 +1670,39 @@ fn encode_x86_64_shift(out: &mut Vec<u8>, dst: u8, a: u8, b: u8, left: bool) {
     out.push(rex(true, false, dst >= 8));
     out.push(0xD3);
     out.push(mod_rm(if left { 4 } else { 5 }, dst));
+}
+
+/// Encode the W57 fixed-register division (`dst = a /|%' b`) — IDIV is
+/// fixed-register on x86-64: the dividend marshals into RAX (CQO
+/// sign-extends it into RDX:RAX), the divisor into RCX (register 1,
+/// never allocatable — the shift count's scratch, so no allocatable value
+/// crosses the op), and the quotient (RAX, [`Op::Div`]) or the remainder
+/// (RDX, [`Op::Rem`]) moves into the destination. The op clobbers only
+/// rax/rcx/rdx — the registers the allocator never binds — so the r8–r11
+/// held-value contract the W55 trampoline protects stays intact, and the
+/// fresh-dst discipline holds: dst is written last, from the fixed
+/// result register.
+fn encode_x86_64_div(out: &mut Vec<u8>, dst: u8, a: u8, b: u8, remainder: bool) {
+    // mov rax, a — the dividend rides the fixed RAX (register 0).
+    out.push(rex(true, a >= 8, false));
+    out.push(0x89);
+    out.push(mod_rm(a, 0));
+    // mov rcx, b — the divisor rides RCX (register 1).
+    out.push(rex(true, b >= 8, false));
+    out.push(0x89);
+    out.push(mod_rm(b, 1));
+    // cqo — RAX sign-extends into RDX:RAX (the IDIV dividend form).
+    out.push(rex(true, false, false));
+    out.push(0x99);
+    // idiv rcx — quotient in RAX, remainder in RDX.
+    out.push(rex(true, false, false));
+    out.push(0xF7);
+    out.push(mod_rm(7, 1)); // /7 = IDIV
+    // mov dst, rax|rdx — the quotient (Div) or the remainder (Rem).
+    let result = if remainder { 2 } else { 0 };
+    out.push(rex(true, false, dst >= 8));
+    out.push(0x89);
+    out.push(mod_rm(result, dst));
 }
 
 fn encode_x86_64_inst(
@@ -1637,6 +1762,14 @@ fn encode_x86_64_inst(
             encode_x86_64_shift(out, dst, a, b, op == Op::Shl);
             Ok(None)
         }
+        // The W57 fixed-register division: one helper marshals the
+        // dividend into RAX, the divisor into RCX, CQO-extends, IDIVs,
+        // and moves the quotient (RAX) or the remainder (RDX) out.
+        Op::Div | Op::Rem => {
+            let (dst, a, b) = (reg(inst.dst), reg(inst.a), reg(inst.b));
+            encode_x86_64_div(out, dst, a, b, op == Op::Rem);
+            Ok(None)
+        }
         // The W51 flag ops: the op runs into dst (whose wrapping word the
         // checked tuple's `.0` names), then SETO folds the machine's OF
         // into dst's low byte and the MOVZX materializes the 0/1 flag word
@@ -1644,13 +1777,9 @@ fn encode_x86_64_inst(
         Op::AddOv | Op::SubOv | Op::MulOv => {
             let (dst, a, b) = (reg(inst.dst), reg(inst.a), reg(inst.b));
             if op == Op::MulOv {
-                out.push(rex(true, a >= 8, dst >= 8));
-                out.push(0x89); // MOV r/m64, r64
-                out.push(mod_rm(a, dst));
-                out.push(rex(true, dst >= 8, b >= 8));
-                out.push(0x0F);
-                out.push(0xAF); // IMUL r64, r/m64 (sets OF on the full product)
-                out.push(mod_rm(dst, b));
+                // IMUL r64, r/m64 (sets OF on the full product) — the
+                // same move+IMUL prefix the unchecked Mul rides.
+                encode_x86_64_mul(out, dst, a, b);
             } else {
                 let opcode = if op == Op::AddOv { 0x01 } else { 0x29 };
                 encode_x86_64_move_op(out, dst, a, b, opcode);
@@ -1663,13 +1792,7 @@ fn encode_x86_64_inst(
             // * b` moves `a` into `dst` before multiplying by `b` — the
             // destination register holds nothing meaningful yet.
             let (dst, a, b) = (reg(inst.dst), reg(inst.a), reg(inst.b));
-            out.push(rex(true, a >= 8, dst >= 8));
-            out.push(0x89); // MOV r/m64, r64
-            out.push(mod_rm(a, dst));
-            out.push(rex(true, dst >= 8, b >= 8));
-            out.push(0x0F);
-            out.push(0xAF); // IMUL r64, r/m64
-            out.push(mod_rm(dst, b));
+            encode_x86_64_mul(out, dst, a, b);
             Ok(None)
         }
         Op::CmpLt => {
