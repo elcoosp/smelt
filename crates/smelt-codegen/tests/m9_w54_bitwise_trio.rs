@@ -86,10 +86,13 @@ const BITWISE_LIB: &str = "pub fn band(a: u64, b: u64) -> u64 {\n    a & b\n}\n\
                            pub fn bor(a: u64, b: u64) -> u64 {\n    a | b\n}\n\n\
                            pub fn bxor(a: u64, b: u64) -> u64 {\n    a ^ b\n}\n";
 
-/// The honest-fallback control: a division body the D-04 subset still
-/// refuses — the whole crate falls back and carries NO ingot index (the
-/// §2.4.5 degradation stays honest; W54 grows the trio, nothing else).
-const FALLBACK_LIB: &str = "pub fn hdiv(a: u64, b: u64) -> u64 {\n    a / b\n}\n";
+/// The honest-fallback control: a body the D-04 subset still refuses —
+/// the whole crate falls back and carries NO ingot index (the §2.4.5
+/// degradation stays honest; W54 grew the trio, nothing else). The old
+/// division control joined the subset with W57's signed Div/Rem, so the
+/// control is the unary neg (the core encodes no negation; its
+/// negate-overflow edge's `Eq` assign rides no div chain).
+const FALLBACK_LIB: &str = "pub fn hneg(a: i64) -> i64 {\n    -a\n}\n";
 
 /// The two-crate-plus-two workspace: the fixture's liba/libb ride along
 /// (their bodies stay covered), the bitwise crate carries the trio, the
@@ -259,11 +262,11 @@ fn the_bitwise_trio_flips_refused_to_covered_and_executes_value_identically() {
         "the trio's three bodies are the crate's index"
     );
 
-    // The honest fallback for the rest: the division body still refuses,
+    // The honest fallback for the rest: the unary-neg body still refuses,
     // the whole crate falls back, and NO index lies about it.
     assert!(
         crate_ingots(&evidence, "fallbackcr").is_none(),
-        "the refused division body keeps the honest whole-crate fallback"
+        "the refused unary-neg body keeps the honest whole-crate fallback"
     );
 
     // The differential: the trio through the W16 image link path answers
