@@ -62,12 +62,14 @@ pub fn mul(a: i64, b: i64) -> i64 {
 }
 ";
 
-/// The still-refused control body: `/` is `BinOp::Div`, outside the v2
-/// subset (the core encodes no divide) — the growth is explicit, never
-/// silent (§2.4.3, R5). (`^` joined the subset with W51 — the corpus
-/// leaf's second-op bodies carry it — so the refused control must be a
+/// The still-refused control body: unary neg is `Rvalue::UnaryOp(Neg, ..)`
+/// outside the v5 subset (the core encodes no negation, and the
+/// negate-overflow edge's `Eq` assign rides no div chain — W57's fold
+/// never covers a free-standing `Eq`) — the growth is explicit, never
+/// silent (§2.4.3, R5). (`^` joined the subset with W51; the shifts with
+/// W56; the signed Div/Rem with W57 — so the refused control must be a
 /// genuinely uncovered op.)
-const DIV_LIB: &str = "pub fn div(a: u64, b: u64) -> u64 {\n    a / b\n}\n";
+const NEG_LIB: &str = "pub fn neg(a: i64) -> i64 {\n    -a\n}\n";
 
 /// The workspace target dir: the driver binary and the plugin dylib land
 /// beside each other there.
@@ -562,11 +564,11 @@ fn a_comment_edit_compiles_nothing_and_a_body_edit_changes_exactly_its_key() {
 /// subset — the crate falls back whole with a recorded reason and emits no
 /// ingots, while the workspace's forge-compatible neighbours still emit.
 #[test]
-fn a_div_body_still_falls_back_the_whole_crate() {
+fn a_neg_body_still_falls_back_the_whole_crate() {
     let driver = driver_binary();
     let plugin = plugin_dylib();
 
-    let dir = workspace_with("control", "checked", DIV_LIB);
+    let dir = workspace_with("control", "checked", NEG_LIB);
     let report = build(&dir, &driver, &plugin);
     assert!(
         report.units.iter().all(|unit| unit.rebuilt),
