@@ -52,16 +52,13 @@ pub fn shr(a: u64, b: u64) -> u64 {
 }
 ";
 
-/// The Div/Rem fixture crate: the panic-on-zero edge stays the NEXT
-/// sub-order's work (W57) — this build must fall back honestly, never
-/// invent the edge.
+/// The honest-fallback fixture crate: the still-refused unary-neg body
+/// (W57 covered the div/rem bodies this fixture once carried — the
+/// panic-on-zero and MIN/-1 edges are its acceptance — so the honest
+/// fallback clause rides a genuinely uncovered op instead).
 const DIV_REM_LIB: &str = "\
-pub fn div(a: u64, b: u64) -> u64 {
-    a / b
-}
-
-pub fn rem(a: u64, b: u64) -> u64 {
-    a % b
+pub fn neg(a: i64) -> i64 {
+    -a
 }
 ";
 
@@ -491,17 +488,20 @@ fn build_twice_emits_byte_identical_ingots_at_the_shift_edge() {
     let _ = std::fs::remove_dir_all(&second);
 }
 
-/// The honest fallback clause: Div/Rem (the panic-on-zero edge) stay
-/// refused — the divrem crate takes the per-crate stock fallback (the
+/// The honest fallback clause: a body outside the D-04 subset stays
+/// refused — the neighbor crate takes the per-crate stock fallback (the
 /// §2.4.5 record names the unit), carries NO ingot index, and the shift
-/// crate beside it stays covered (per-crate, never per-build).
+/// crate beside it stays covered (per-crate, never per-build). (The
+/// fixture was the Div/Rem crate until W57 covered it — the refused→
+/// covered flip is that sub-order's acceptance, and this clause's
+/// subject moved to the unary neg.)
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn div_and_rem_stay_refused_with_the_honest_fallback() {
+fn a_neighbor_outside_the_subset_stays_refused_with_the_honest_fallback() {
     let driver = driver_binary();
     let plugin = plugin_dylib();
     let dir = workspace_with("div-rem", CRATE, SHIFT_LIB);
-    // The divrem crate joins the same workspace: one unsupportable
+    // The neighbor crate joins the same workspace: one unsupportable
     // construct must not demote the shift crate (per-crate fallback).
     let members = std::fs::read_to_string(dir.join("Cargo.toml")).expect("the workspace reads");
     std::fs::write(
@@ -543,7 +543,7 @@ fn div_and_rem_stay_refused_with_the_honest_fallback() {
             .get(&smelt_cas::crate_ingot_index_key(DIV_CRATE))
             .expect("the evidence store probes")
             .is_none(),
-        "the Div/Rem crate takes the honest stock fallback (no ingots)"
+        "the refused neighbor crate takes the honest stock fallback (no ingots)"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
