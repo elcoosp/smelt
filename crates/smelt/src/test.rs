@@ -56,10 +56,13 @@ use std::time::Duration;
 
 use smelt_cas::{
     Attempt, CodeId, ExecViolation, FileStore, Graph, Lockfile, Manifest, Outcome, Postings,
-    Record, SelectionRecord, Store, Tag, TargetKind, TestSpec, Verdict, drive_exec,
-    harness_selection_key, result_key, select, selection_key, test_key,
+    Record, SelectionRecord, Store, Tag, TargetKind, TestSpec, Verdict, covered_emit_key,
+    drive_exec, harness_selection_key, result_key, select, selection_key, test_key,
 };
 use smelt_driver::{BuildReport, DriverError};
+use smelt_image::{
+    bind_stock_panic, dev_image_for, host_isa, link_crate_ingots, register_crate_unwind,
+};
 
 use crate::fork_server::{AttemptRequest, ForkServerPool};
 use crate::gc::LeaseGuard;
@@ -297,6 +300,14 @@ pub fn run_at_with(root: &Path, options: &TestOptions) -> Result<String, TestErr
     // verdict decides or the retry budget is spent.
     let attempts = execute(root, options, &rerun)?;
 
+    // The covered crates' image ride (W53 slice 2): the emitted ingots
+    // link into the dev image with the stock panic body bound — the same
+    // §1.4 image lifecycle the run command drives (W20: "build test image
+    // (same peregrine path as run)") — and the probe's answers ride the
+    // report. A link or binding refusal degrades to a reported line (R5),
+    // never silently.
+    let ride = covered_image_ride(root, &crates);
+
     // §1.4 step 4: the executor core decides the verdicts, audits the
     // isolation and determinism contracts, and writes the records.
     let specs: Vec<TestSpec> = rerun.iter().map(|test| test.spec.clone()).collect();
@@ -344,8 +355,130 @@ pub fn run_at_with(root: &Path, options: &TestOptions) -> Result<String, TestErr
         stored: &stored,
         options,
         generation,
+        ride: &ride,
     };
     Ok(render(&context))
+}
+
+/// The covered crates' image ride (the W53 slice-2 executor seam in the
+/// test path): every covered crate's emitted ingots — the plugin attempt's
+/// records, the W53 panic edges included — link into the dev image (the
+/// §1.4 image lifecycle the run command drives), the linked bodies' D-08
+/// CFI chains register at their REAL slot addresses, and the stock panic
+/// body binds to the reserved foreign GOT entry the covered overflow edges
+/// call through. Each covered body is then probed through the GOT with the
+/// run command's fixed two-word convention; a body that takes its overflow
+/// edge reports the STOCK message class its panic raised (caught
+/// in-process — the `catch_unwind` equivalence the W53 acceptance names).
+///
+/// The ride is observational: a refusal degrades to a reported line (R5's
+/// degradation honesty), never silently, and never into a suite verdict.
+fn covered_image_ride(root: &Path, crates: &[String]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let Ok(store) = crate::run::open_records(root) else {
+        return lines;
+    };
+    let mut covered: Vec<&String> = Vec::new();
+    for crate_name in crates {
+        let is_covered = matches!(
+            store
+                .get(&covered_emit_key(crate_name))
+                .ok()
+                .flatten()
+                .and_then(|(tag, _)| Tag::unpack(tag)),
+            Some((Tag::CoveredEmit, _))
+        );
+        if is_covered {
+            covered.push(crate_name);
+        }
+    }
+    if covered.is_empty() {
+        return lines;
+    }
+    let Ok(mut image) = dev_image_for(host_isa()) else {
+        lines.push("covered image ride: the dev image did not map on this host".to_owned());
+        return lines;
+    };
+    let mut handles: Vec<(String, u64, smelt_cas::EntryHandle)> = Vec::new();
+    for crate_name in covered {
+        match link_crate_ingots(&store, &mut image, crate_name) {
+            Ok(link) => {
+                for bound in link.bindings {
+                    match image.entry_handle(bound.binding.symbol) {
+                        Ok(handle) => {
+                            handles.push((crate_name.clone(), bound.binding.symbol, handle));
+                        }
+                        Err(error) => lines.push(format!(
+                            "  {crate_name}: symbol {} did not publish: {error}",
+                            bound.binding.symbol
+                        )),
+                    }
+                }
+                if let Err(error) = register_crate_unwind(&store, &image, crate_name) {
+                    lines.push(format!(
+                        "  {crate_name}: the D-08 chains did not register: {error}"
+                    ));
+                }
+            }
+            Err(error) => lines.push(format!(
+                "  {crate_name}: the covered ingots did not link: {error}"
+            )),
+        }
+    }
+    if let Err(error) = bind_stock_panic(&mut image) {
+        lines.push(format!(
+            "covered image ride: the stock panic body did not bind: {error}"
+        ));
+        return lines;
+    }
+    lines.push(format!(
+        "covered image ride: {} covered bodies bound, the stock panic extern bound (W53)",
+        handles.len()
+    ));
+    for (crate_name, symbol, handle) in &handles {
+        let answer = probe_body(handle);
+        lines.push(format!("  {crate_name}: symbol {symbol} -> {answer}"));
+    }
+    lines
+}
+
+/// One body's probe answer (the run command's execution convention): the
+/// returned word where the lane executes the two-word form, the caught
+/// panic's message where the body took its panic edge, and the honest
+/// not-executed report where the lane cannot run the dialect. The pair is
+/// the W53 differential's own overflow pair — an add-shaped covered body
+/// takes its panic edge under the probe (the stock message class, caught
+/// in-process), and its non-overflow neighbours answer with their values,
+/// which is the no-silent-wrapping lever's test-path control.
+fn probe_body(handle: &smelt_cas::EntryHandle) -> String {
+    let pair = (i64::MAX as u64, 1_u64);
+    let outcome = if cfg!(target_arch = "x86_64") {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle.call_x86_64_words(pair.0, pair.1)
+        }))
+        .map_err(Some)
+    } else if cfg!(target_arch = "aarch64") {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle.call_aarch64_words(pair.0, pair.1)
+        }))
+        .map_err(Some)
+    } else {
+        Err(None)
+    };
+    match outcome {
+        Ok(value) => value.to_string(),
+        Err(Some(payload)) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+            match message {
+                Some(message) => format!("panic: {message}"),
+                None => "panic (a non-string payload)".to_owned(),
+            }
+        }
+        Err(None) => "not executed on this host".to_owned(),
+    }
 }
 
 /// The baseline key: the run's own copy of a crate's last-seen selection
@@ -781,6 +914,8 @@ struct RenderContext<'a> {
     stored: &'a BTreeMap<smelt_cas::Key, Record>,
     options: &'a TestOptions,
     generation: u64,
+    /// The covered crates' image ride lines (the W53 panic seam bound).
+    ride: &'a [String],
 }
 
 /// The report the command prints: the build lifecycle's answer (the same
@@ -843,6 +978,9 @@ fn render(context: &RenderContext<'_>) -> String {
         context.options.attempt_budget,
         context.options.attempt_timeout.as_millis(),
     );
+    for line in context.ride {
+        let _ = writeln!(text, "{line}");
+    }
     let _ = writeln!(text, "generation {} committed", context.generation);
     text
 }
