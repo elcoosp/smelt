@@ -102,6 +102,11 @@ pub const PANIC_EXTERN_PATH: &str = "core::panicking::panic";
 /// `smelt_codegen::forge::symbol_of` applies to a foreign def's
 /// crate-qualified path. The executor binds the stock body's address
 /// under this symbol; the covered call relocs resolve through it.
+///
+/// # Panics
+///
+/// Panics when the fold's 32-byte key cannot be chunked into 8 bytes —
+/// an invariant break, never a runtime input.
 #[must_use]
 pub fn panic_extern_symbol() -> u64 {
     let folded = Key::domain(SYMBOL_LABEL, &[PANIC_EXTERN_PATH.as_bytes()]);
@@ -1135,17 +1140,15 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
                 }
                 words * 4
             }
-            Op::Check => 12, // SUBS + B.LT + BRK
-            Op::Call => 24,  // two arg moves + the 12-byte trampoline span + result move
-            // RodataRef: ADRP x8 + ADD x8 + the move into dst.
-            Op::RodataRef => 12,
+            Op::Check | Op::RodataRef => 12, // SUBS + B.LT + BRK / ADRP+ADD+MOV
+            Op::Call => 24, // two arg moves + the 12-byte trampoline span + result move
             // PanicCall: the message pointer move, the length MOVZ+MOVK,
             // the Location pointer move, and the 12-byte trampoline span.
             Op::PanicCall => 28,
         },
         Target::LinuxX86_64 => match op {
             Op::Nop => 1,
-            Op::Const => 10, // MOV r64, imm64
+            Op::Const | Op::Ret => 10, // MOV r64, imm64 / move rax + pops + RET
             // Add/Sub/Xor are two-operand (`dst = dst op b`), so the SSA
             // `dst = a op b` moves `a` into `dst` before the op — the same
             // shape IMUL always needed (the fresh-dst defect the W51
@@ -1157,13 +1160,10 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             // IMUL is two-operand, so `dst = a * b` moves `a` into `dst`
             // first. Ret: move into rax + RET — the value never sits in
             // rax (the call-clobbered return register).
-            Op::Mul => 7,
-            // Ret: move into rax + the four callee-saved pops (the SysV
-            // prologue's pushes) + RET.
-            Op::Ret => 10,
-            Op::Check => 11, // CMP + JL + UD2
-            Op::Br => 5,     // JMP rel32
-            Op::Bz => 9,     // TEST + JE rel32
+            Op::Mul | Op::RodataRef => 7, // IMUL's move+REX / LEA r64, [RIP+disp32]
+            Op::Check => 11,              // CMP + JL + UD2
+            Op::Br => 5,                  // JMP rel32
+            Op::Bz => 9,                  // TEST + JE rel32
             // CmpLt and the W51 flag ops weigh 14 bytes — the move into dst
             // (3), the op (3, or the two-byte-opcode IMUL's 4), SETO (4),
             // and the MOVZX that materializes the flag byte as the 0/1
@@ -1174,8 +1174,6 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             // SysV argument registers (3 + 3), the 6-byte indirect-call
             // span, the result move (3), and the alignment pop (1).
             Op::Call => 17,
-            // RodataRef: LEA r64, [RIP+disp32].
-            Op::RodataRef => 7,
             // PanicCall: the alignment push (1), the message pointer move
             // (3), the message length movabs (10), the Location pointer
             // move (3), and the 6-byte indirect-call span — the call
@@ -1293,13 +1291,7 @@ fn encode_aarch64_inst(
         }
         // The guard, the call, and the terminators share the block map and
         // the branch-range checks; they encode in one place.
-        Op::Check
-        | Op::Call
-        | Op::Br
-        | Op::Bz
-        | Op::Ret
-        | Op::RodataRef
-        | Op::PanicCall => {
+        Op::Check | Op::Call | Op::Br | Op::Bz | Op::Ret | Op::RodataRef | Op::PanicCall => {
             encode_aarch64_control(inst, alloc, offset, block_starts, out)
         }
     }
@@ -1574,13 +1566,7 @@ fn encode_x86_64_inst(
         }
         // The guard, the call, and the terminators share the branch
         // encoders and the §2.5.3 CALL span; they encode in one place.
-        Op::Check
-        | Op::Call
-        | Op::Br
-        | Op::Bz
-        | Op::Ret
-        | Op::RodataRef
-        | Op::PanicCall => {
+        Op::Check | Op::Call | Op::Br | Op::Bz | Op::Ret | Op::RodataRef | Op::PanicCall => {
             encode_x86_64_control(inst, alloc, offset, block_starts, out)
         }
     }
@@ -1686,8 +1672,10 @@ fn encode_x86_64_control(
             }
             // The SysV epilogue: restore the four callee-saved registers the
             // prologue pushed, in reverse order (r13, r12, rbp, rbx).
-            out.push(0x41); out.push(0x5D); // pop r13
-            out.push(0x41); out.push(0x5C); // pop r12
+            out.push(0x41);
+            out.push(0x5D); // pop r13
+            out.push(0x41);
+            out.push(0x5C); // pop r12
             out.push(0x5D); // pop rbp
             out.push(0x5B); // pop rbx
             out.push(0xC3); // RET
@@ -1776,20 +1764,7 @@ pub fn emit(
 
     // Pre-pass: byte lengths place every block before the encoders run.
     let prologue_words = usize::try_from(body.arity()).unwrap_or(0).min(MAX_ARGS);
-    let mut block_starts: BTreeMap<u32, u64> = BTreeMap::new();
-    // W53: the x86-64 prologue pushes the four callee-saved registers the
-    // plan's register set allocates (SysV compliance — a stock caller's
-    // live rbx/rbp/r12/r13 survive a forged call, and the unwinder's CFI
-    // names the save slots), then moves the arriving arguments.
-    let prologue_len = match target {
-        Target::AppleSilicon | Target::LinuxArm64 => prologue_words * 4,
-        Target::LinuxX86_64 => 6 + prologue_words * 3,
-    };
-    let mut offset = u64::try_from(prologue_len).unwrap_or(0);
-    for inst in body.insts() {
-        block_starts.entry(inst.block).or_insert(offset);
-        offset += u64::try_from(inst_bytes(inst, target)).unwrap_or(0);
-    }
+    let block_starts = layout_starts(body, target, prologue_words);
 
     let key = compile_key(compile_id, tier, target, panic, producer);
     let mut relocs = Vec::new();
@@ -1827,27 +1802,9 @@ pub fn emit(
             build_ingot(key, symbol, &bytes, relocs, body)
         }
         Target::LinuxX86_64 => {
-            let mut bytes = Vec::new();
-            // W53: the four callee-saved pushes (rbx, rbp, r12, r13 — 6
-            // bytes) the SysV contract and the composed CFI both name.
-            bytes.push(0x53); // push rbx
-            bytes.push(0x55); // push rbp
-            bytes.push(0x41); bytes.push(0x54); // push r12
-            bytes.push(0x41); bytes.push(0x55); // push r13
-            for arg in 0..prologue_words {
-                let arrival = ARG_REGS[arg];
-                let assigned = X86_REGS[usize::try_from(
-                    alloc
-                        .reg_of(u32::try_from(arg).unwrap_or(NO_VALUE))
-                        .expect("the fixture allocates every argument slot"),
-                )
-                .unwrap_or(0)];
-                // Arrival registers (rdi/rsi) are never in the allocatable
-                // set, so every argument moves once.
-                bytes.push(rex(true, arrival >= 8, assigned >= 8));
-                bytes.push(0x89); // MOV r/m64, r64
-                bytes.push(mod_rm(arrival, assigned));
-            }
+            // W53: the SysV prologue (the four callee-saved pushes the
+            // contract and the composed CFI both name, then the arg moves).
+            let mut bytes = x86_64_prologue(prologue_words, &alloc);
             let mut offset = u64::try_from(bytes.len()).unwrap_or(0);
             for inst in body.insts() {
                 if let Some(reloc) =
@@ -1862,10 +1819,60 @@ pub fn emit(
     }
 }
 
+/// The per-block layout starts: the prologue's length, then every
+/// instruction's byte length walks the blocks in order — the pre-pass the
+/// encoders' branch-offset arithmetic reads.
+#[must_use]
+fn layout_starts(body: &Body, target: Target, prologue_words: usize) -> BTreeMap<u32, u64> {
+    // The x86-64 prologue pushes the four callee-saved registers the plan's
+    // register set allocates (SysV compliance — a stock caller's live
+    // rbx/rbp/r12/r13 survive a forged call, and the unwinder's CFI names
+    // the save slots), then moves the arriving arguments.
+    let prologue_len = match target {
+        Target::AppleSilicon | Target::LinuxArm64 => prologue_words * 4,
+        Target::LinuxX86_64 => 6 + prologue_words * 3,
+    };
+    let mut block_starts: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut offset = u64::try_from(prologue_len).unwrap_or(0);
+    for inst in body.insts() {
+        block_starts.entry(inst.block).or_insert(offset);
+        offset += u64::try_from(inst_bytes(inst, target)).unwrap_or(0);
+    }
+    block_starts
+}
+
+/// The x86-64 SysV prologue the forged bodies open with: the four
+/// callee-saved pushes (rbx, rbp, r12, r13 — 6 bytes) the contract and the
+/// composed CFI both name.
+#[must_use]
+fn x86_64_prologue(prologue_words: usize, alloc: &Alloc) -> Vec<u8> {
+    let mut bytes = vec![
+        0x53_u8, // push rbx
+        0x55,    // push rbp
+        0x41, 0x54, // push r12
+        0x41, 0x55, // push r13
+    ];
+    for arg in 0..prologue_words {
+        let arrival = ARG_REGS[arg];
+        let assigned = X86_REGS[usize::try_from(
+            alloc
+                .reg_of(u32::try_from(arg).unwrap_or(NO_VALUE))
+                .expect("the fixture allocates every argument slot"),
+        )
+        .unwrap_or(0)];
+        // Arrival registers (rdi/rsi) are never in the allocatable set, so
+        // every argument moves once.
+        bytes.push(rex(true, arrival >= 8, assigned >= 8));
+        bytes.push(0x89); // MOV r/m64, r64
+        bytes.push(mod_rm(arrival, assigned));
+    }
+    bytes
+}
+
 /// The x86-64 CFI chain the W53 unwinding rides: one CIE whose initial
 /// rule names the forged prologue's steady-state CFA (rsp + 48 — the four
 /// callee-saved pushes plus the call sites' alignment push) and one FDE
-/// whose rules place the prologue's save slots (rbx/rbp/r12/r13, then the
+/// whose rules place the prologue's save slots (`rbx`/`rbp`/`r12`/`r13`, then the
 /// return address) after the prologue's length. The frame address is a
 /// zero placeholder the executor patches at registration time (the
 /// absptr cannot ride CAS bytes under ASLR — the D-08 composer's own
@@ -1874,7 +1881,7 @@ pub fn emit(
 fn compose_cfi_chain(code_len: u64, prologue_len: u8) -> Vec<u8> {
     let mut cie: Vec<u8> = vec![
         0, 0, 0, 0, // length placeholder
-        0, 0, 0, 0, // CIE_id: zero distinguishes a CIE
+        0, 0, 0, 0,    // CIE_id: zero distinguishes a CIE
         0x01, // version
         0x00, // augmentation: empty — absptr FDE encoding
         0x01, // code_alignment_factor
@@ -1885,7 +1892,7 @@ fn compose_cfi_chain(code_len: u64, prologue_len: u8) -> Vec<u8> {
     while cie.len() != 16 {
         cie.push(0x00); // DW_CFA_nop padding; the FDE lands 8-aligned at 16
     }
-    let content_len = (cie.len() - 4) as u32;
+    let content_len = u32::try_from(cie.len() - 4).expect("the CIE head fits u32");
     cie[0..4].copy_from_slice(&content_len.to_le_bytes());
     // The FDE's CFI: advance past the prologue, then the save-slot offsets
     // (each rule: DW_CFA_offset reg, uleb slot — slot steps of 8 down from
@@ -1903,7 +1910,7 @@ fn compose_cfi_chain(code_len: u64, prologue_len: u8) -> Vec<u8> {
     while cfi.len() % 4 != 0 {
         cfi.push(0x00);
     }
-    let fde_content_len = (4 + 8 + 8 + cfi.len()) as u32;
+    let fde_content_len = u32::try_from(4 + 8 + 8 + cfi.len()).expect("the FDE head fits u32");
     let mut chain = cie;
     chain.extend_from_slice(&fde_content_len.to_le_bytes());
     chain.extend_from_slice(&20_u32.to_le_bytes()); // the cie_ptr field's own offset
