@@ -816,6 +816,8 @@ impl<'tcx> Lowering<'tcx> {
             Rvalue::BinaryOp(BinOp::Sub, pair) => self.emit_binary(pair, Op::Sub),
             Rvalue::BinaryOp(BinOp::Mul, pair) => self.emit_binary(pair, Op::Mul),
             Rvalue::BinaryOp(BinOp::BitXor, pair) => self.emit_binary(pair, Op::Xor),
+            Rvalue::BinaryOp(BinOp::BitAnd, pair) => self.emit_binary(pair, Op::And),
+            Rvalue::BinaryOp(BinOp::BitOr, pair) => self.emit_binary(pair, Op::Or),
             Rvalue::BinaryOp(BinOp::Shl, pair) => self.emit_binary(pair, Op::Shl),
             Rvalue::BinaryOp(BinOp::Shr, pair) => self.emit_binary(pair, Op::Shr),
             Rvalue::BinaryOp(BinOp::Lt, pair) => self.emit_binary(pair, Op::CmpLt),
@@ -832,8 +834,8 @@ impl<'tcx> Lowering<'tcx> {
                      destination assign"
             )),
             Rvalue::BinaryOp(op, _) => Err(format!(
-                "the binary op `{op:?}` is outside the D-04 v2 subset: the core encodes \
-                 Add/Sub/Mul/Xor/Lt (more arithmetic grows by explicit sub-orders)"
+                "the binary op `{op:?}` is outside the D-04 v3 subset: the core encodes \
+                 Add/Sub/Mul/Xor/And/Or/Lt (more arithmetic grows by explicit sub-orders)"
             )),
             Rvalue::UnaryOp(op, _) => Err(format!(
                 "the unary op `{op:?}` is outside the D-04 v1 subset"
@@ -862,6 +864,8 @@ impl<'tcx> Lowering<'tcx> {
             Op::Sub => Inst::sub(self.at, left, right),
             Op::Mul => Inst::mul(self.at, left, right),
             Op::Xor => Inst::xor(self.at, left, right),
+            Op::And => Inst::and(self.at, left, right),
+            Op::Or => Inst::or(self.at, left, right),
             Op::Shl => Inst::shl(self.at, left, right),
             Op::Shr => Inst::shr(self.at, left, right),
             Op::CmpLt => Inst::cmp_lt(self.at, left, right),
