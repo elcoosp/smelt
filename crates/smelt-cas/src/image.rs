@@ -124,7 +124,6 @@ const FIXTURE_LEN: usize = 6;
 
 /// Bytes of the x86-64 `MOV r64,[RIP+disp32]`. §2.5.3.
 #[allow(dead_code)]
-
 /// The §2.5.3 patching dialect a link composes its relocations for.
 ///
 /// §2.5.3 states the `AArch64` encodings ("assert these base words in
@@ -1254,7 +1253,7 @@ impl Image {
                 // form and the emitter's `LEA` pointer form share the
                 // layout, disp32 at site+3), so the patch serves both
                 // shapes with the final bytes the full rewrite produced.
-                let disp = i32::try_from(addr as i64 - (site as i64 + 7))
+                let disp = i32::try_from(addr.cast_signed() - (site.cast_signed() + 7))
                     .map_err(|_| Error::Layout)?;
                 let bytes = disp.to_le_bytes();
                 self.write_bytes(binding, site + 3, 4, &bytes)
@@ -1268,27 +1267,11 @@ impl Image {
             (Isa::X86_64, RelocKind::GotIndirectCall) => {
                 let target = self.resolve(reloc.target)?;
                 let got_addr = self.got_addr(target.got_entry)?;
-                let disp =
-                    i32::try_from(got_addr as i64 - (site as i64 + 6)).map_err(|_| Error::Layout)?;
-                let mut bytes = Vec::with_capacity(6);
-                bytes.push(0xFF);
-                bytes.push(0x15); // CALL [RIP+disp32]
+                let disp = i32::try_from(got_addr.cast_signed() - (site.cast_signed() + 6))
+                    .map_err(|_| Error::Layout)?;
+                let mut bytes = vec![0xFF_u8, 0x15]; // CALL [RIP+disp32]
                 bytes.extend_from_slice(&disp.to_le_bytes());
                 self.write_bytes(binding, site, 6, &bytes)
-            }
-            (Isa::Aarch64, RelocKind::GotIndirectCall) => {
-                let target = self.resolve(reloc.target)?;
-                let got_addr = self.got_addr(target.got_entry)?;
-                self.write_words(
-                    binding,
-                    site,
-                    TRAMPOLINE_BYTES,
-                    &[
-                        aarch64::adrp(16, site, got_addr),
-                        aarch64::ldr(16, 16, u32::try_from((got_addr & 0xFFF) / 8).unwrap_or(0)),
-                        aarch64::br(16),
-                    ],
-                )
             }
             // The W53 Location record's file pointer: an 8-byte word inside
             // the ingot's RODATA patched to another rodata offset of the
@@ -1301,16 +1284,28 @@ impl Image {
                     .rod_addr
                     .checked_add(u64::try_from(code_off).map_err(|_| Error::Overflow)?)
                     .ok_or(Error::Overflow)?;
-                let addr = bound
-                    .rod_addr
-                    .checked_add(reloc.target)
-                    .ok_or(Error::Overflow)?;
                 let offset = Self::offset_of(rod_site)?;
+                // W53: the record's pointer word is DEREFERENCED by its
+                // consumer (the stock panic body reads the Location's file
+                // pointer as an address), so the word must carry the
+                // target bytes' REAL mapped address in this process — not
+                // the image's region offset, which no code can read. The
+                // RW view names the same memfd pages the RX view serves,
+                // and the binding is process-local by construction (never
+                // CAS bytes, never an artifact).
+                let target_offset = Self::offset_of(
+                    bound
+                        .rod_addr
+                        .checked_add(reloc.target)
+                        .ok_or(Error::Overflow)?,
+                )?;
+                let real = u64::try_from(self.rw_ptr_at(target_offset)? as usize)
+                    .map_err(|_| Error::Overflow)?;
                 let rw = self
                     .backing
                     .rw_slice_mut(offset, 8)
                     .map_err(|_| Error::Layout)?;
-                rw.copy_from_slice(&addr.to_le_bytes());
+                rw.copy_from_slice(&real.to_le_bytes());
                 Ok(())
             }
             // §2.5.3 gives the x86-64 dialect only the two RIP-relative
@@ -1321,8 +1316,10 @@ impl Image {
             // dialect.
             (Isa::X86_64, RelocKind::AdrpLdrGot | RelocKind::B | RelocKind::AdrpAdd)
             | (_, RelocKind::LdrLit) => Err(Error::Layout),
-            // §2.5.1 invariant 1: calls reach their target through the GOT.
-            (Isa::Aarch64, RelocKind::Bl | RelocKind::AdrpLdrGot) => {
+            // §2.5.1 invariant 1: calls reach their target through the GOT
+            // (the W53 panic edge's GotIndirectCall included — the same
+            // §2.5.3 trampoline span the direct calls compose).
+            (Isa::Aarch64, RelocKind::Bl | RelocKind::AdrpLdrGot | RelocKind::GotIndirectCall) => {
                 let target = self.resolve(reloc.target)?;
                 let got_addr = self.got_addr(target.got_entry)?;
                 self.write_words(
