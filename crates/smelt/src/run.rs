@@ -52,7 +52,10 @@ use std::time::{Duration, Instant};
 
 use smelt_cas::{Binding, EntryHandle, FileStore, Image, Isa, SweepFile, Watcher, drive_sweep};
 use smelt_driver::{BuildReport, BuildRequest, DriverError, UnitOutcome, run_build};
-use smelt_image::{LinkError, LinkedKeys, dev_image_for, link_crate_ingots, reload_crate_ingots};
+use smelt_image::{
+    LinkError, LinkedKeys, bind_stock_panic, dev_image_for, link_crate_ingots,
+    register_crate_unwind, reload_crate_ingots,
+};
 
 /// The extra rustc flag the run lifecycle compiles with — the W12/W16
 /// acceptance's own flag: the D-04 v1 subset's arithmetic is the Forge
@@ -327,12 +330,20 @@ impl RunSession {
         let mut known = LinkedKeys::new();
         for crate_name in crate_order(&report.units) {
             let link = link_crate_ingots(&store, &mut image, &crate_name)?;
+            // The W53 executor seam: the covered bodies' overflow edges
+            // call the stock panic body through the reserved foreign GOT
+            // entry, and the unwind through a forged frame rides the D-08
+            // CFI chain — the executing process binds the stock address
+            // and registers the linked bodies' chains at their REAL slot
+            // addresses (the region offsets are not process VAs).
+            register_crate_unwind(&store, &image, &crate_name)?;
             for bound in link.bindings {
                 let handle = image.entry_handle(bound.binding.symbol)?;
                 handles.push((crate_name.clone(), bound.binding.symbol, handle));
                 known.insert(bound.key, bound.binding.symbol);
             }
         }
+        bind_stock_panic(&mut image)?;
         let (watcher, watch_state) = watch_sources(root)?;
         let mut session = Self {
             root: root.to_path_buf(),
@@ -780,13 +791,22 @@ pub fn drive_build(root: &Path) -> Result<BuildReport, RunError> {
     run_build(&request).map_err(RunError::from)
 }
 
-/// The build the `smelt test` flow drives: the same covered-flags lifecycle
-/// with the STOCK-ARTIFACT DEMAND set (W46 completion) — the harness
-/// sessions that follow compile the crates from real rlibs (`rustc --test
-/// --extern dep=<rlib>`), so every covered unit's wave-end resolution keeps
-/// its measured stock re-invocation instead of exporting the ingot-link
-/// artifact of record. The plugin attempts still run (the selection records
-/// the test flow reads ride them); only the artifact of record stays stock.
+/// The build the `smelt test` flow drives: the STOCK-ARTIFACT DEMAND
+/// lifecycle (W46 completion) — the harness sessions that follow compile
+/// the crates from real rlibs (`rustc --test --extern dep=<rlib>`), so
+/// every covered unit's wave-end resolution keeps its measured stock
+/// re-invocation instead of exporting the ingot-link artifact of record.
+/// The plugin attempts still run (the selection records the test flow
+/// reads ride them); only the artifact of record stays stock.
+///
+/// The DEFAULT dev flags ride since W53's slice 2: the harness-side suite's
+/// semantics are the stock checks-ON semantics (the stock re-invocation
+/// compiles with the overflow asserts live), so the covered emits the
+/// plugin attempts leave in the evidence store must carry the SAME
+/// semantics — the W53 panic edge (the branch-to-call to the stock panic
+/// body through the GOT) rather than the W12 `-Cdebug-assertions=no`
+/// checks-off shape. The covered emit and the harness binary then agree on
+/// every overflow edge — the equivalence the W53 acceptance pins.
 ///
 /// # Errors
 ///
@@ -799,7 +819,7 @@ pub fn drive_build_stock_demand(root: &Path) -> Result<BuildReport, RunError> {
         workers: worker_count(),
         driver: Some(driver_binary()?),
         plugin: Some(plugin_dylib()?),
-        flags: vec![FORGE_FLAG.to_owned()],
+        flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
         stock_demand: true,
     };
