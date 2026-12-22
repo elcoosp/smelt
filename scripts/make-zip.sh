@@ -24,6 +24,8 @@ for f in ship.toml .github/pr-body.md W50-FINAL-STATE.md crates/smelt-driver/tes
     crates/smelt-codegen/tests/m9_w54_bitwise_trio.rs \
     crates/smelt-codegen/tests/m9_w56_shift_edge.rs \
     crates/smelt-cas/tests/m9_w56_shift_encodings.rs \
+    crates/smelt-codegen/tests/m9_w57_div_rem_edge.rs \
+    crates/smelt-cas/tests/m9_w57_div_encodings.rs \
     crates/smelt/tests/m9_w53_test_path_panic.rs \
     crates/smelt-cas/src/session_clock.rs \
     vendor/cc_vendor/cc/src/target/apple.rs \
