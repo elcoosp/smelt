@@ -28,6 +28,174 @@ use smelt_cas::{
     Store, Tag, crate_ingot_index_key,
 };
 
+/// Register every linked body of one crate's ingot set with the D-08
+/// unwinder (the crate-scale form of [`register_ingot_unwind`]): the
+/// index's records are fetched and vouched exactly like
+/// [`link_crate_ingots`] fetches them, and each body's CFI chain lands at
+/// its REAL mapped slot address, so any covered panic edge the executing
+/// process takes unwinds through its forged frame. Returns the registered
+/// body count.
+///
+/// # Errors
+///
+/// Returns the same [`LinkError`] classes [`link_crate_ingots`] and
+/// [`register_ingot_unwind`] report: a missing or unvouched index, and a
+/// body whose unwind region carries no FDE head.
+pub fn register_crate_unwind(
+    store: &FileStore,
+    image: &Image,
+    crate_name: &str,
+) -> Result<usize, LinkError> {
+    let index_key = crate_ingot_index_key(crate_name);
+    let Some((index_tag, index_bytes)) = store.get(&index_key)? else {
+        return Err(LinkError::Missing(format!(
+            "`{crate_name}` carries no ingot index in the store"
+        )));
+    };
+    if !matches!(Tag::unpack(index_tag), Some((Tag::IngotIndex, _))) {
+        return Err(LinkError::Integrity(format!(
+            "the record at the `{crate_name}` index key is not an ingot index"
+        )));
+    }
+    let index = CrateIngotIndex::decode(&index_bytes).map_err(|error| {
+        LinkError::Integrity(format!("the crate index does not decode: {error}"))
+    })?;
+    let mut registered = 0_usize;
+    for key in index.keys() {
+        let ingot = fetch_vouched(store, key, crate_name)?;
+        register_ingot_unwind(image, &ingot)?;
+        registered += 1;
+    }
+    Ok(registered)
+}
+
+/// The stock panic body's binding for the EXECUTING process (the W53
+/// executor seam's completion — the link's reserve stays pending, and the
+/// pending entry is "bound by the EXECUTING process via
+/// `Image::bind_extern`; the binding is process-local, never CAS bytes"):
+/// the reserved foreign symbol's GOT entry is published with the address
+/// the executing process's own linkage carries for `core::panicking::panic`
+/// (the pinned nightly's v0-mangled stock symbol), so a covered overflow
+/// edge that takes its panic call panics with the STOCK message class —
+/// the `#[should_panic]` / `catch_unwind` equivalence the W53 acceptance
+/// names — instead of jumping into an unfilled entry.
+///
+/// The stock linkage rides the x86-64 Linux lane (the W18 `AArch64` lanes
+/// stay feature-gated, CI-laned, and not-run on this host); a lane without
+/// the linkage reports the honest [`LinkError::Missing`].
+///
+/// # Errors
+///
+/// Returns [`LinkError::Missing`] on a lane whose stock panic linkage this
+/// crate does not carry, and the image's own error when the symbol was
+/// never reserved or the binding conflicts with a real in-image body.
+pub fn bind_stock_panic(image: &mut Image) -> Result<(), LinkError> {
+    let Some(address) = stock_panic_address() else {
+        return Err(LinkError::Missing(
+            "the stock panic body has no binding linkage on this lane (the W18 lanes \
+             stay feature-gated)"
+                .to_owned(),
+        ));
+    };
+    image
+        .bind_extern(smelt_cas::panic_extern_symbol(), address)
+        .map_err(LinkError::from)?;
+    Ok(())
+}
+
+/// Register one linked body's D-08 CFI chain with the unwinder, at the
+/// body's REAL mapped address: the FDE's `pc_begin` placeholder is patched
+/// with the slot's executing-process VA (the address the frames' return
+/// addresses carry — the image's region offsets are not process VAs), and
+/// the chain lands in a leak-held registration buffer (`__register_frame`
+/// keeps the bytes). The unwind through the forged frame — the stock
+/// panic's walk back to the caller's `catch_unwind` — rides exactly this
+/// registration.
+///
+/// # Errors
+///
+/// Returns [`LinkError::Missing`] on a lane whose frame registration this
+/// crate does not carry, [`LinkError::Integrity`] when the linked body's
+/// unwind region is shorter than the FDE head the registration patches,
+/// and the image's own error when the symbol is unbound.
+pub fn register_ingot_unwind(image: &Image, ingot: &Ingot) -> Result<(), LinkError> {
+    let Some(register) = frame_registrar() else {
+        return Err(LinkError::Missing(
+            "the D-08 frame registration has no linkage on this lane (the W18 lanes \
+             stay feature-gated)"
+                .to_owned(),
+        ));
+    };
+    let handle = image
+        .entry_handle(ingot.header().symbol)
+        .map_err(LinkError::from)?;
+    let real_slot = u64::try_from(handle.code().map_err(LinkError::from)?.as_ptr() as usize)
+        .map_err(|_| LinkError::Integrity("the slot address exceeds a u64".to_owned()))?;
+    let mut chain = ingot.unwind().to_vec();
+    // The FDE head the registration patches: length(4) + CIE pointer(4)
+    // + pc_begin(8) — the placeholder the composer reserves at [24..32].
+    if chain.len() < 32 {
+        return Err(LinkError::Integrity(
+            "the linked body's unwind region carries no FDE head to register".to_owned(),
+        ));
+    }
+    chain[24..32].copy_from_slice(&real_slot.to_le_bytes());
+    // The registration buffer must outlive every unwind through the frame:
+    // leaked by design (the image's own reservation is the same lifetime).
+    let words = chain.len().div_ceil(8);
+    let mut storage = Vec::with_capacity(words * 8);
+    storage.resize(words * 8, 0_u8);
+    storage[..chain.len()].copy_from_slice(&chain);
+    let leaked: &'static [u8] = Box::leak(storage.into_boxed_slice());
+    // SAFETY: `leaked` is the composed chain's exact bytes, live for the
+    // process's lifetime; `__register_frame` reads one FDE/CIE chain
+    // beginning at the pointer and stores the frame into the unwinder's
+    // global table.
+    unsafe { register(leaked.as_ptr()) };
+    Ok(())
+}
+
+/// The stock panic body's address in this process (the mangled-name
+/// linkage the W53 executor seam derives; the signature is the stock
+/// `core::panicking::panic`'s — message pointer, message length, and the
+/// `Location` record the emitter's `.data.rel.ro` layout mirrors).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn stock_panic_address() -> Option<u64> {
+    #[repr(C)]
+    struct StockLocation {
+        file_ptr: *const u8,
+        file_len: u64,
+        line: u32,
+        col: u32,
+    }
+    unsafe extern "Rust" {
+        #[link_name = "_RNvNtCshASGq61UpBG_4core9panicking5panic"]
+        fn stock_panic(msg_ptr: *const u8, msg_len: usize, location: *const StockLocation) -> !;
+    }
+    let pointer: unsafe extern "Rust" fn(*const u8, usize, *const StockLocation) -> ! = stock_panic;
+    Some(pointer as *const () as usize as u64)
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn stock_panic_address() -> Option<u64> {
+    None
+}
+
+/// The D-08 host seam: the unwinder's frame registration entry point, as
+/// the executing process's own linkage carries it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn frame_registrar() -> Option<unsafe extern "C" fn(*const u8)> {
+    unsafe extern "C" {
+        fn __register_frame(begin: *const u8);
+    }
+    Some(__register_frame)
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn frame_registrar() -> Option<unsafe extern "C" fn(*const u8)> {
+    None
+}
+
 /// The §2.5.3 patching dialect this host executes (§6's lane honesty, the
 /// same detection the run session performs): the image serves the machine
 /// code its lane runs.
