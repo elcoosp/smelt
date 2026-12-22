@@ -77,10 +77,10 @@ use std::collections::BTreeMap;
 
 use rustc_middle::mir;
 use rustc_middle::ty::TyCtxt;
-use smelt_cas::{Reloc, RelocKind};
 use smelt_cas::{
     Body, Ingot, Inst, Key, MAX_ARGS, Op, Tier, bce, cse, emit, inline, licm, mem2reg,
 };
+use smelt_cas::{Reloc, RelocKind};
 
 use crate::identity::{body_identity, panic_of, producer_id, target_of, tier_of};
 /// The label the cross-crate stable symbol id hashes under (§2.5.6
@@ -235,7 +235,7 @@ pub fn crate_ingots_with(
             run_pass_pipeline(&mut ssa, &callees)?;
         }
         let ingot = emit(&ssa, &compile_id, tier, symbol, target, panic, producer)
-            .map_err(|error| format!("the emit refused the body: {error}"))?;
+            .map_err(|error| format!("the emit refused the body {symbol:#x}: {error}"))?;
         ingots.push((key, ingot));
     }
     Ok((CrateIngots::new(ingots), retained_count, derived_count))
@@ -314,7 +314,11 @@ pub fn lower_body<'tcx>(
     let mut lowering = Lowering::layout(tcx, typing, body)?;
     lowering.emit_all()?;
     let mut out = lowering.out;
-    for (site, target) in lowering.data_relocs.iter().map(|reloc| (reloc.code_off, reloc.target)) {
+    for (site, target) in lowering
+        .data_relocs
+        .iter()
+        .map(|reloc| (reloc.code_off, reloc.target))
+    {
         out.push_data_reloc(u64::from(site), target);
     }
     let _ = out.push_rodata(&lowering.rodata);
@@ -512,8 +516,11 @@ impl<'tcx> Lowering<'tcx> {
         if self.panic_block_of.contains_key(&block) {
             return;
         }
-        if let mir::TerminatorKind::Assert { msg, expected: false, .. } =
-            &self.body[block].terminator.kind
+        if let mir::TerminatorKind::Assert {
+            msg,
+            expected: false,
+            ..
+        } = &self.body[block].terminator.kind
             && matches!(&**msg, mir::AssertKind::Overflow(..))
         {
             let panic_id = self.id_count;
@@ -701,12 +708,12 @@ impl<'tcx> Lowering<'tcx> {
     /// line, and the 1-based column of the assert's own span. The layout
     /// mirrors stock rustc's `.data.rel.ro` record byte for byte.
     fn push_location_rodata(&mut self, span: rustc_span::Span) -> Result<u64, String> {
-        let loc = self
-            .tcx
-            .sess
-            .source_map()
-            .lookup_char_pos(span.lo());
-        let file = loc.file.name.display(rustc_span::RemapPathScopeComponents::DOCUMENTATION).to_string();
+        let loc = self.tcx.sess.source_map().lookup_char_pos(span.lo());
+        let file = loc
+            .file
+            .name
+            .display(rustc_span::RemapPathScopeComponents::DOCUMENTATION)
+            .to_string();
         self.out.align_rodata();
         let file_off = self.out.push_rodata(file.as_bytes());
         self.out.push_rodata(&[0_u8]); // the NUL stock's .asciz carries
@@ -714,7 +721,8 @@ impl<'tcx> Lowering<'tcx> {
         let record_off = self.out.push_rodata(&0_u64.to_le_bytes());
         self.out
             .push_rodata(&u64::try_from(file.len()).unwrap_or(0).to_le_bytes());
-        self.out.push_rodata(&u32::try_from(loc.line).unwrap_or(0).to_le_bytes());
+        self.out
+            .push_rodata(&u32::try_from(loc.line).unwrap_or(0).to_le_bytes());
         self.out
             .push_rodata(&u32::try_from(loc.col.0 + 1).unwrap_or(0).to_le_bytes());
         self.data_relocs.push(Reloc::new(
@@ -1055,11 +1063,8 @@ impl<'tcx> Lowering<'tcx> {
                             .copied()
                             .ok_or_else(|| "the layout missed a successor".to_owned())?;
                         self.out.push(Inst::bz(self.at, flag, ok_target));
-                        let panic_id = self
-                            .panic_block_of
-                            .get(&block)
-                            .copied()
-                            .ok_or_else(|| {
+                        let panic_id =
+                            self.panic_block_of.get(&block).copied().ok_or_else(|| {
                                 "the layout reserved no panic block for the overflow assert"
                                     .to_owned()
                             })?;
@@ -1067,7 +1072,8 @@ impl<'tcx> Lowering<'tcx> {
                         let loc_off = self.push_location_rodata(span)?;
                         let msg_ptr = self.out.push(Inst::rodata_ref(panic_id, msg_off));
                         let loc_ptr = self.out.push(Inst::rodata_ref(panic_id, loc_off));
-                        self.out.push(Inst::panic_call(panic_id, msg_ptr, loc_ptr, msg_len));
+                        self.out
+                            .push(Inst::panic_call(panic_id, msg_ptr, loc_ptr, msg_len));
                         self.out.push(Inst::br(panic_id, ok_target));
                         return Ok(Step::End);
                     }
