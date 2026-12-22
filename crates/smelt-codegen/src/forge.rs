@@ -41,8 +41,8 @@
 //!   mini-ABI, so an overflowing body TRAPS instead of printing "attempt
 //!   to add with overflow" — the deviation §5 W51 names for
 //!   maintainer review, never a silent wrap. Every other binop records a
-//!   fallback reason: the core's op set still has no overflow-neg, shift,
-//!   or divide encodings;
+//!   fallback reason: the core's op set still has no overflow-neg
+//!   encodings;
 //! * loads/stores through a pointer whose pointee is a word ([`Op::Load`]
 //!   / [`Op::Store`]); other pointee widths, and indexed places (arrays,
 //!   slices, fields — they need address arithmetic the core does not
@@ -54,10 +54,19 @@
 //!   bounds shape on the index, the W51 overflow shape on the flag word),
 //!   direct `FnDef` calls with zero to two word arguments and no cleanup
 //!   unwind edge (the call reserves the §2.5.3 GOT-trampoline span), and a
-//!   trap for `Unreachable`. Loops (a back edge makes the loop head a
-//!   value join and Forge SSA has no φ), multi-arm switches, drop glue,
-//!   cleanup unwind edges, inline asm, and tail calls record fallback
-//!   reasons.
+//!   trap for `Unreachable`. The W53 panic edge lowers the overflow
+//!   asserts that carry an `expected = true` condition (the W56 shifts)
+//!   as the branch-to-call over the GOT-indirect stock panic body; the
+//!   W57 D-04 v5 sub-order adds the signed `Div`/`Rem` word ops and their
+//!   TWO panic edges — the zero divisor (`AssertKind::DivisionByZero`/
+//!   `RemainderByZero`, a NEW assert kind the shifts never rode) and the
+//!   `i64::MIN / -1` overflow (`Overflow(Div/Rem, ..)`, the W51 kind) —
+//!   both asserting `expected = false` on a violation word whose `Eq`
+//!   assigns fold to the covered comparison ops at the assign itself
+//!   (never a free-standing `Eq` in the covered set). Loops (a back edge
+//!   makes the loop head a value join and Forge SSA has no φ), multi-arm
+//!   switches, drop glue, cleanup unwind edges, inline asm, and tail calls
+//!   record fallback reasons.
 //!
 //! Determinism (§3.6 invariant 3): the lowering reads no spans, no names
 //! for its *structure* (only the symbol id hashes the crate-qualified
@@ -73,7 +82,7 @@
 //! [`MAX_ARGS`]: smelt_cas::forge::MAX_ARGS
 //! [`body_identity`]: crate::identity::body_identity
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rustc_middle::mir;
 use rustc_middle::ty::TyCtxt;
@@ -383,6 +392,14 @@ struct Lowering<'tcx> {
     /// The synthesized panic block id per overflow-assert block (the W53
     /// branch-to-call's second block).
     panic_block_of: BTreeMap<mir::BasicBlock, u32>,
+    /// The W57 div/rem assert's condition chain for the block being
+    /// emitted: the locals whose assigns feed the assert's `cond` operand
+    /// (rustc materializes the zero/overflow checks as `Eq` rvalues — an
+    /// assign shape the free-standing refuse arm still declines — plus
+    /// the `BitAnd` that joins them). The chain empties at every block
+    /// boundary; a `local` in the set never escapes the assert's own
+    /// condition use.
+    div_chain: BTreeSet<mir::Local>,
     /// The next unassigned Forge block id — the layout's fresh-id counter
     /// (the reserve bumps it past the synthesized panic block).
     id_count: u32,
@@ -451,6 +468,7 @@ impl<'tcx> Lowering<'tcx> {
             rodata: Vec::new(),
             data_relocs: Vec::new(),
             panic_block_of: BTreeMap::new(),
+            div_chain: BTreeSet::new(),
             id_count: 0,
         };
         // Incoming arguments are the SSA handles 0..arity.
@@ -529,9 +547,11 @@ impl<'tcx> Lowering<'tcx> {
         // The W56 shift shape asserts the IN-RANGE condition itself
         // (expected=true — the assert continues on its presence), so the
         // reservation no longer pins the W51 polarity: any Overflow
-        // assert's panic block synthesizes the W53 branch-to-call.
+        // assert's panic block synthesizes the W53 branch-to-call. The
+        // W57 div/rem zero edges ride the same reservation (their own
+        // kinds — the polarity stays the W51 `expected = false` shape).
         if let mir::TerminatorKind::Assert { msg, .. } = &self.body[block].terminator.kind
-            && matches!(&**msg, mir::AssertKind::Overflow(..))
+            && is_w53_panic_edge(msg)
         {
             let panic_id = self.id_count;
             self.id_count += 1;
@@ -566,7 +586,7 @@ impl<'tcx> Lowering<'tcx> {
                 ..
             } => Some(*target),
             mir::TerminatorKind::Assert { msg, target, .. } => {
-                if matches!(&**msg, mir::AssertKind::Overflow(..)) {
+                if is_w53_panic_edge(msg) {
                     // The W53 panic edge: the successor joins from the
                     // branch (the clean path) and the unreachable
                     // structural join — a fresh block, never a shared one.
@@ -683,16 +703,85 @@ impl<'tcx> Lowering<'tcx> {
     /// Emit one MIR block: its statements, then its terminator.
     fn emit_block(&mut self, block: mir::BasicBlock) -> Result<Step, String> {
         let data = &self.body[block];
+        // The W57 div/rem edges: a block whose terminator is one of the
+        // zero/overflow div asserts carries the violation word's `Eq`
+        // assigns as statements — folded at the assign (below), never as
+        // covered free-standing `Eq` rvalues. The chain empties at the
+        // block's end; the locals never escape the assert's own use.
+        self.div_chain = self.div_cond_chain(block);
         for statement in &data.statements {
             self.emit_statement(statement)?;
         }
+        self.div_chain.clear();
         let span = data.terminator.source_info.span;
         self.emit_terminator(block, &data.terminator.kind, span)
     }
 
+    /// The locals whose assigns feed one W57 div/rem assert's `cond`
+    /// operand, collected from the block's own assigns (rustc's shape
+    /// keeps the chain within the block: the zero check is
+    /// `Eq(rhs, 0)`; the signed overflow check is the `BitAnd` of the
+    /// two `Eq`s). An empty set for every other terminator.
+    fn div_cond_chain(&self, block: mir::BasicBlock) -> BTreeSet<mir::Local> {
+        let mut chain = BTreeSet::new();
+        let mir::TerminatorKind::Assert { cond, msg, .. } = &self.body[block].terminator.kind
+        else {
+            return chain;
+        };
+        // Both div/rem edges materialize their violation word as `Eq`
+        // assigns: the zero edge (its own kinds) AND the MIN/-1 overflow
+        // edge (`Overflow(Div/Rem, ..)` — the W51 kind, whose checked-op
+        // and shift siblings carry NO `Eq` chain: the W51 cond is the
+        // flag word, the W56 cond is the covered `Lt`).
+        let feeds_div_edge = is_div_zero_edge(msg)
+            || matches!(
+                &**msg,
+                mir::AssertKind::Overflow(mir::BinOp::Div | mir::BinOp::Rem, ..)
+            );
+        if !feeds_div_edge {
+            return chain;
+        }
+        // The chain's root is the cond operand's bare local.
+        if let mir::Operand::Copy(place) | mir::Operand::Move(place) = cond
+            && place.projection.is_empty()
+        {
+            chain.insert(place.local);
+        }
+        // Transitive closure over the block's assigns: a chain local's
+        // assign adds its bare-local operands (the `Eq`'s divisor stays
+        // outside — an argument or a constant, never folded).
+        loop {
+            let mut grew = false;
+            for statement in &self.body[block].statements {
+                if let mir::StatementKind::Assign(assign) = &statement.kind
+                    && chain.contains(&assign.0.local)
+                {
+                    let chain_operands: Vec<&'tcx mir::Operand<'tcx>> = match &assign.1 {
+                        mir::Rvalue::BinaryOp(_, pair) => vec![&pair.0, &pair.1],
+                        mir::Rvalue::Use(operand, _) => vec![operand],
+                        _ => Vec::new(),
+                    };
+                    for operand in chain_operands {
+                        if let Some(place) = bare_local_place(operand)
+                            && chain.insert(place.local)
+                        {
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                return chain;
+            }
+        }
+    }
+
     /// The stock overflow-panic message class for one checked op — the
-    /// exact strings `core::panicking` prints (the differential's fidelity
-    /// clause rides them).
+    /// exact static strings `core::panicking` prints (the differential's
+    /// fidelity clause rides them). The MIR assert's own message formats
+    /// the operands — "attempt to compute ... which would overflow" — the
+    /// RUNTIME class is the static string below, the same
+    /// MIR-vs-runtime divergence the W56 shifts documented.
     fn overflow_message(op: mir::BinOp) -> Result<&'static str, String> {
         match op {
             mir::BinOp::Add => Ok("attempt to add with overflow"),
@@ -700,6 +789,11 @@ impl<'tcx> Lowering<'tcx> {
             mir::BinOp::Mul => Ok("attempt to multiply with overflow"),
             mir::BinOp::Shl => Ok("attempt to shift left with overflow"),
             mir::BinOp::Shr => Ok("attempt to shift right with overflow"),
+            // The W57 signed division and remainder — the MIN / -1 edge's
+            // stock classes (the zero divisor's classes ride the
+            // DivisionByZero/RemainderByZero kinds separately).
+            mir::BinOp::Div => Ok("attempt to divide with overflow"),
+            mir::BinOp::Rem => Ok("attempt to calculate the remainder with overflow"),
             other => Err(format!(
                 "the checked op `{other:?}` carries no stock message class (the W53 edge lowers add/sub/mul)"
             )),
@@ -708,10 +802,9 @@ impl<'tcx> Lowering<'tcx> {
 
     /// Append the message bytes to the body's rodata; returns the offset
     /// and the length the call carries.
-    fn push_message_rodata(&mut self, op: mir::BinOp) -> Result<(u64, u64), String> {
-        let text = Self::overflow_message(op)?;
-        let offset = self.out.push_rodata(text.as_bytes());
-        Ok((offset, u64::try_from(text.len()).unwrap_or(0)))
+    fn push_message_rodata(&mut self, message: &'static str) -> (u64, u64) {
+        let offset = self.out.push_rodata(message.as_bytes());
+        (offset, u64::try_from(message.len()).unwrap_or(0))
     }
 
     /// Append the Location record the stock panic prints: the file bytes
@@ -762,6 +855,16 @@ impl<'tcx> Lowering<'tcx> {
                     // local (the v1 assign rule), and the fields read
                     // through `tuple_parts` below.
                     self.emit_checked_binary(place, *op, pair)?;
+                } else if let mir::Rvalue::BinaryOp(BinOp::Eq, pair) = rvalue
+                    && self.div_chain.contains(&place.local)
+                {
+                    // The W57 div/rem edge's violation word: the `Eq`
+                    // assign folds to the covered comparison ops at the
+                    // assign itself — a free-standing `Eq` (no div assert
+                    // reads it) still refuses below, never silently
+                    // growing the covered set.
+                    let handle = self.fold_eq(pair)?;
+                    self.define(place, handle)?;
                 } else {
                     let handle = self.emit_rvalue(rvalue)?;
                     self.define(place, handle)?;
@@ -820,6 +923,13 @@ impl<'tcx> Lowering<'tcx> {
             Rvalue::BinaryOp(BinOp::BitOr, pair) => self.emit_binary(pair, Op::Or),
             Rvalue::BinaryOp(BinOp::Shl, pair) => self.emit_binary(pair, Op::Shl),
             Rvalue::BinaryOp(BinOp::Shr, pair) => self.emit_binary(pair, Op::Shr),
+            // The W57 signed word division and remainder: the machine op
+            // rides the fresh-dst IDIV form (the x86-64 fixed-register
+            // marshaling, the `AArch64` SDIV/MSUB), and BOTH panic edges
+            // (the zero divisor, the MIN / -1 overflow) branch to the W53
+            // panic path before the op ever runs.
+            Rvalue::BinaryOp(BinOp::Div, pair) => self.emit_binary(pair, Op::Div),
+            Rvalue::BinaryOp(BinOp::Rem, pair) => self.emit_binary(pair, Op::Rem),
             Rvalue::BinaryOp(BinOp::Lt, pair) => self.emit_binary(pair, Op::CmpLt),
             // The checked ops mint their tuple handles through the
             // statement path (the only shape rustc emits them in — a
@@ -834,8 +944,9 @@ impl<'tcx> Lowering<'tcx> {
                      destination assign"
             )),
             Rvalue::BinaryOp(op, _) => Err(format!(
-                "the binary op `{op:?}` is outside the D-04 v3 subset: the core encodes \
-                 Add/Sub/Mul/Xor/And/Or/Lt (more arithmetic grows by explicit sub-orders)"
+                "the binary op `{op:?}` is outside the D-04 v5 subset: the core encodes \
+                 Add/Sub/Mul/Xor/And/Or/Shl/Shr/Lt and the signed Div/Rem with their \
+                 zero/overflow edges (more arithmetic grows by explicit sub-orders)"
             )),
             Rvalue::UnaryOp(op, _) => Err(format!(
                 "the unary op `{op:?}` is outside the D-04 v1 subset"
@@ -868,10 +979,50 @@ impl<'tcx> Lowering<'tcx> {
             Op::Or => Inst::or(self.at, left, right),
             Op::Shl => Inst::shl(self.at, left, right),
             Op::Shr => Inst::shr(self.at, left, right),
+            Op::Div => Inst::div(self.at, left, right),
+            Op::Rem => Inst::rem(self.at, left, right),
             Op::CmpLt => Inst::cmp_lt(self.at, left, right),
             _ => return Err("the op is not a Forge binary op".to_owned()),
         };
         Ok(self.out.push(inst))
+    }
+
+    /// Fold one `Eq` assign of a W57 div/rem violation chain into the
+    /// covered comparison ops — the equality word `x == c` as the pure
+    /// pair `x < c+1` AND NOT `x < c` (the signed `CmpLt` reads a
+    /// constant interval exactly: the bit pattern `c` is the interval's
+    /// only member for every constant the edges use, and the shape is
+    /// type-independent — the interval `[c, c+1)` contains just `c`'s
+    /// bit pattern in signed order). No new core op, and the fold never
+    /// extends the refuse arm's covered set: a free-standing `Eq` still
+    /// refuses.
+    fn fold_eq(&mut self, pair: &(mir::Operand<'tcx>, mir::Operand<'tcx>)) -> Result<u32, String> {
+        // Exactly one side is a scalar constant; the other rides the
+        // ordinary operand path (a bare local, a load, another const).
+        let (const_word, variable) = if let Some(word) = const_word_of(&pair.0) {
+            (word, &pair.1)
+        } else if let Some(word) = const_word_of(&pair.1) {
+            (word, &pair.0)
+        } else {
+            return Err(
+                "an `Eq` whose neither side is a scalar constant is outside the W57 div/rem \
+                 edge's condition fold (the subset grows by explicit sub-orders)"
+                    .to_owned(),
+            );
+        };
+        let variable = self.emit_operand(variable)?;
+        // lower = x < c+1 (always true for the bit pattern c+1's wrap —
+        // the wrapping add keeps the interval's upper edge exact).
+        let upper = self
+            .out
+            .push(Inst::const_(self.at, const_word.wrapping_add(1)));
+        let lower = self.out.push(Inst::cmp_lt(self.at, variable, upper));
+        // strict = x < c — inverted, so the fold reads c ≤ x.
+        let floor = self.out.push(Inst::const_(self.at, const_word));
+        let strict = self.out.push(Inst::cmp_lt(self.at, variable, floor));
+        let one = self.out.push(Inst::const_(self.at, 1));
+        let not_strict = self.out.push(Inst::xor(self.at, strict, one));
+        Ok(self.out.push(Inst::and(self.at, lower, not_strict)))
     }
 
     /// Emit one W51 checked-op assign: the MIR `AddWithOverflow` family
@@ -1034,7 +1185,7 @@ impl<'tcx> Lowering<'tcx> {
         block: mir::BasicBlock,
         cond: &mir::Operand<'tcx>,
         expected: bool,
-        op: mir::BinOp,
+        message: &'static str,
         target: mir::BasicBlock,
         span: rustc_span::Span,
     ) -> Result<Step, String> {
@@ -1063,7 +1214,7 @@ impl<'tcx> Lowering<'tcx> {
         let panic_id = self.panic_block_of.get(&block).copied().ok_or_else(|| {
             "the layout reserved no panic block for the overflow assert".to_owned()
         })?;
-        let (msg_off, msg_len) = self.push_message_rodata(op)?;
+        let (msg_off, msg_len) = self.push_message_rodata(message);
         let loc_off = self.push_location_rodata(span);
         let msg_ptr = self.out.push(Inst::rodata_ref(panic_id, msg_off));
         let loc_ptr = self.out.push(Inst::rodata_ref(panic_id, loc_off));
@@ -1118,9 +1269,26 @@ impl<'tcx> Lowering<'tcx> {
                         // assert continues when the count sits below the
                         // width), and `emit_overflow_panic` folds the
                         // panic flag from it. The W51 machine-flag shape
-                        // (expected=false) keeps its own branch.
+                        // (expected=false) keeps its own branch. The W57
+                        // MIN/-1 division edge rides here too —
+                        // `Overflow(Div/Rem, ..)` is the kind rustc
+                        // builds (there is no specialized
+                        // division-overflow assert kind on this rustc).
+                        let message = Self::overflow_message(*op)?;
                         return self
-                            .emit_overflow_panic(block, cond, *expected, *op, *target, span);
+                            .emit_overflow_panic(block, cond, *expected, message, *target, span);
+                    }
+                    if is_div_zero_edge(msg) {
+                        // The W57 zero-divisor edge — a NEW assert kind
+                        // the shifts never rode: `DivisionByZero` /
+                        // `RemainderByZero`, asserting `expected = false`
+                        // on the violation word (the chain's `Eq` folds
+                        // at its assign), the stock zero classes joining
+                        // the message table, the W53 branch-to-call and
+                        // the GOT-indirect call unchanged.
+                        let message = div_zero_message(msg)?;
+                        return self
+                            .emit_overflow_panic(block, cond, *expected, message, *target, span);
                     }
                     return Err(format!(
                         "the assert `{msg:?}` is outside the D-04 v1 subset (only bounds \
@@ -1367,4 +1535,74 @@ fn successors(kind: &mir::TerminatorKind<'_>) -> Vec<mir::BasicBlock> {
         | TerminatorKind::Drop { target, .. } => vec![*target],
         _ => Vec::new(),
     }
+}
+
+/// Whether the assert rides the W53 panic path: the overflow family (the
+/// W51 machine-flag shape, the W56 in-range shape, and — W57 — the
+/// `Overflow(Div/Rem, ..)` MIN / -1 edge) plus the W57 zero-divisor
+/// kinds, whose synthesized panic block reserves beside their block.
+fn is_w53_panic_edge(msg: &mir::AssertMessage<'_>) -> bool {
+    matches!(
+        msg,
+        mir::AssertKind::Overflow(..)
+            | mir::AssertKind::DivisionByZero(_)
+            | mir::AssertKind::RemainderByZero(_)
+    )
+}
+
+/// Whether the assert is one of the W57 zero-divisor edges — the new
+/// assert kinds the shifts never rode (the overflow edge is the W51
+/// `Overflow` kind above).
+fn is_div_zero_edge(msg: &mir::AssertMessage<'_>) -> bool {
+    matches!(
+        msg,
+        mir::AssertKind::DivisionByZero(_) | mir::AssertKind::RemainderByZero(_)
+    )
+}
+
+/// The stock zero-divisor message class for one W57 edge — the static
+/// strings `core::panicking` prints (the runtime classes; the MIR
+/// assert's own message formats the dividend, the same MIR-vs-runtime
+/// divergence the W56 shifts documented).
+fn div_zero_message(msg: &mir::AssertMessage<'_>) -> Result<&'static str, String> {
+    match msg {
+        mir::AssertKind::DivisionByZero(_) => Ok("attempt to divide by zero"),
+        mir::AssertKind::RemainderByZero(_) => {
+            Ok("attempt to calculate the remainder with a divisor of zero")
+        }
+        other => Err(format!(
+            "the assert `{other:?}` carries no zero-divisor message class (the W57 edge \
+             lowers the div/rem zero checks)"
+        )),
+    }
+}
+
+/// The bare local a `Copy`/`Move` operand names, when it names one — the
+/// div/rem violation chain's closure source.
+fn bare_local_place<'tcx>(operand: &'tcx mir::Operand<'tcx>) -> Option<&'tcx mir::Place<'tcx>> {
+    match operand {
+        mir::Operand::Copy(place) | mir::Operand::Move(place) if place.projection.is_empty() => {
+            Some(place)
+        }
+        _ => None,
+    }
+}
+
+/// The 64-bit word one scalar constant operand carries, when it carries
+/// one — the low eight bytes of the evaluated scalar's bits (the same
+/// fold [`scalar_word`] materializes, read back out of the operand for
+/// the W57 `Eq` fold's interval edges).
+fn const_word_of(operand: &mir::Operand<'_>) -> Option<u64> {
+    let mir::Operand::Constant(constant) = operand else {
+        return None;
+    };
+    let mir::Const::Val(mir::ConstValue::Scalar(mir::interpret::Scalar::Int(int)), _) =
+        constant.const_
+    else {
+        return None;
+    };
+    let bits = int.to_bits_unchecked();
+    let bytes = bits.to_le_bytes();
+    let low: [u8; 8] = bytes[..8].try_into().ok()?;
+    Some(u64::from_le_bytes(low))
 }
