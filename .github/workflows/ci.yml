@@ -47,6 +47,11 @@ jobs:
         run: |
           grep -rnE '#!?\[(allow|expect)\(|cfg_attr\([^)]*_allow\(' src/ crates/ tests/ benches/ examples/ build.rs 2>/dev/null && exit 1 || true
       - name: tests
+        # Several acceptance tests pin process-global env (CARGO_HOME) for
+        # an in-process build and document a single-threaded-per-binary
+        # contract; the harness default runs them in parallel.
+        env:
+          RUST_TEST_THREADS: 1
         run: cargo test --workspace --all-features
       - name: benches
         run: cargo test --workspace --benches --all-features

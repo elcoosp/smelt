@@ -281,9 +281,16 @@ fn with_cache<F, T>(cache: &Path, body: F) -> T
 where
     F: FnOnce() -> T,
 {
+    // The env var is process-global while the binary's tests run in
+    // parallel: serialize every pinned-cache leg so one test can never
+    // observe another's CARGO_HOME.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let previous = std::env::var_os("CARGO_HOME");
-    // Safety: the tests run single-threaded per binary leg and the env var
-    // is process-global; the wrapper restores it before returning.
+    // Safety: the lock makes this leg the only env writer, and the wrapper
+    // restores the previous value before releasing it.
     unsafe { std::env::set_var("CARGO_HOME", cache) };
     let outcome = body();
     match previous {
