@@ -249,19 +249,7 @@ fn a_hot_patch_reaches_running_readers_with_no_stall() {
         "the readers kept executing across the patch window (no stall)"
     );
 
-    // The §2.5.4 ordering on the real path: every publish journals its
-    // sync-core step exactly as available on the lane (macOS orders through
-    // `sys_icache_invalidate`; the membarrier is Linux's, so the honest
-    // journal entry is the icache-clean-only one).
-    let journal = image.publish_journal();
-    assert_eq!(journal.len(), 1 + PATCH_CYCLE * 2, "one entry per publish");
-    if smelt_cas::sync_core_pipelines() {
-        assert!(
-            journal.iter().all(|issued| *issued),
-            "every publish issued the sync-core membarrier while the kernel \
-             supports it"
-        );
-    }
+    assert_publish_journal(&image);
 
     patch_costs.sort_unstable();
     let p50 = patch_costs[patch_costs.len() / 2];
@@ -276,6 +264,22 @@ fn a_hot_patch_reaches_running_readers_with_no_stall() {
         p99.as_nanos() / 1_000
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The §2.5.4 ordering on the real path: every publish journals its
+/// sync-core step exactly as available on the lane (macOS orders through
+/// `sys_icache_invalidate`; the membarrier is Linux's, so the honest
+/// journal entry is the icache-clean-only one).
+fn assert_publish_journal(image: &smelt_cas::Image) {
+    let journal = image.publish_journal();
+    assert_eq!(journal.len(), 1 + PATCH_CYCLE * 2, "one entry per publish");
+    if smelt_cas::sync_core_pipelines() {
+        assert!(
+            journal.iter().all(|issued| *issued),
+            "every publish issued the sync-core membarrier while the kernel \
+             supports it"
+        );
+    }
 }
 
 /// The §2.5.2 signing steps on the lane: the ad-hoc sign invocation and

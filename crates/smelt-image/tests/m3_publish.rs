@@ -29,27 +29,37 @@ extern crate rustc_metadata;
 extern crate rustc_span;
 extern crate rustc_target;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::path::Path;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::{Arc, Mutex};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::time::Instant;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use smelt_cas::{
-    FileStore, Ingot, IngotBuilder, Key, Reloc, RelocKind, Store, Tag, Violation, aarch64,
-    planted_publish_reorder, planted_relayout_stale_publish, planted_sync_core_skip,
-    sync_core_pipelines,
+    FileStore, Ingot, IngotBuilder, Key, Reloc, RelocKind, Store, Tag, aarch64, sync_core_pipelines,
 };
+use smelt_cas::{
+    Violation, planted_publish_reorder, planted_relayout_stale_publish, planted_sync_core_skip,
+};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use smelt_image::{dev_image, link_crate_ingots};
 
 /// The reader workload per thread: long enough that a patch lands mid-run,
 /// short enough that the acceptance stays quick.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const READER_ITERATIONS: usize = 20_000;
 
 /// The patch cycle the patcher runs while the readers execute.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const PATCH_CYCLE: usize = 50;
 
 /// A real executable x86-64 body: `mov eax, imm32; ret` answering
 /// `answer`, so a reader's observation identifies the exact version.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn version_ingot(symbol: u64, generation: u8) -> Ingot {
     let answer = 17_u32 + u32::from(generation) * 17;
     let key = Key::domain(
@@ -72,6 +82,7 @@ fn version_ingot(symbol: u64, generation: u8) -> Ingot {
 /// increasing key order, and the two versions share one symbol, so they
 /// load as two links into two fresh images (a re-link is a conflict by
 /// §2.5.6).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn version_store(dir: &Path, name: &str, versions: &[Ingot]) -> FileStore {
     let mut store = FileStore::create(&dir.join("publish.cas")).expect("the store creates");
     let mut keys = Vec::with_capacity(versions.len());

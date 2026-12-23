@@ -37,10 +37,14 @@ extern crate rustc_metadata;
 extern crate rustc_span;
 extern crate rustc_target;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::path::{Path, PathBuf};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::time::Duration;
 
-use smelt::run::{ReloadStep, RunSession, audit_reload, planted_skip_publish, reload_schedule};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use smelt::run::{ReloadStep, RunSession};
+use smelt::run::{audit_reload, planted_skip_publish, reload_schedule};
 
 /// The §1.4 hot-reload cycle, end to end on the real seams: real inotify,
 /// real worker pool, real plugin emit, real dual-map image, real GOT
@@ -311,6 +315,7 @@ fn history_lost_run_session_sweeps_the_delta_the_events_could_not_deliver() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn scratch(name: &str) -> PathBuf {
     let mut dir = std::env::temp_dir();
     dir.push(format!("smelt-run-w20-{name}-{}", std::process::id()));
@@ -319,6 +324,7 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("the copy root creates");
     for entry in std::fs::read_dir(from).expect("the fixture lists") {

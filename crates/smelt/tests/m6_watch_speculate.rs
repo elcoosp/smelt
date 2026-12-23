@@ -34,19 +34,29 @@ extern crate rustc_metadata;
 extern crate rustc_span;
 extern crate rustc_target;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::fs;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::path::{Path, PathBuf};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::time::Duration;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use smelt::watch::{ServeOutcome, WatchSession};
-use smelt_cas::{Store, Tag, speculation_key};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use smelt_cas::Store;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use smelt_cas::{Tag, speculation_key};
 
 /// The watcher's poll timeout: the save must surface within it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const POLL: Duration = Duration::from_secs(5);
 
 /// The idle worker's join timeout: one FE session compiles well inside it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SETTLE: Duration = Duration::from_secs(120);
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn scratch(name: &str) -> PathBuf {
     let mut dir = std::env::temp_dir();
     dir.push(format!("smelt-m6-watch-{name}-{}", std::process::id()));
@@ -55,11 +65,13 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn copy_fixture_into(dir: &Path) {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/two_crate");
     copy_tree(&fixture, dir);
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn copy_tree(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
@@ -75,6 +87,7 @@ fn copy_tree(from: &Path, to: &Path) {
 
 /// The records store the watch lifecycle publishes into — the same store
 /// the build's generations live in (`smelt::watch::records_store_path`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn open_store(root: &Path) -> Box<dyn Store> {
     Box::new(
         smelt_cas::FileStore::open(&smelt::watch::records_store_path(root))
@@ -85,6 +98,7 @@ fn open_store(root: &Path) -> Box<dyn Store> {
 /// The watcher seam is the real kernel backend (§2.1: inotify on this
 /// lane; the W29 kqueue leg on macOS); the §1.4 lifecycle runs wherever
 /// the watcher watches. The DST-only assertions run everywhere.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn watcher_is_real() -> bool {
     cfg!(target_os = "linux") || cfg!(target_os = "macos")
 }

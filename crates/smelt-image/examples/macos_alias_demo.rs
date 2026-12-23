@@ -26,7 +26,7 @@ fn run_macos() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use smelt_cas::{FileStore, Ingot, IngotBuilder, Key, SignVerdict, SigningPlan, Store, Tag};
+    use smelt_cas::{FileStore, Ingot, IngotBuilder, Key, SignVerdict, Store, Tag};
     use smelt_image::{dev_image, link_crate_ingots};
 
     /// A real executable `AArch64` leaf: `mov w0, imm16; ret` answering the
@@ -118,12 +118,8 @@ fn run_macos() {
         "the patched body answers through the GOT"
     );
 
-    // The §2.5.2 signing steps over a written dev image: ad-hoc sign with
-    // the dev entitlements, then `codesign -dv` verification.
-    let image_path = dir.join("smelt-image-dev");
-    std::fs::write(&image_path, b"smelt dev image bytes").expect("the dev image writes");
-    let plan = SigningPlan::for_image(&image_path);
-    let verdict = smelt_cas::run_signing(&plan).expect("the signing steps run");
+    // The §2.5.2 signing steps over a written dev image.
+    let verdict = sign_dev_image(&dir);
 
     std::thread::sleep(Duration::from_millis(1)); // let the reader's last read land
     println!(
@@ -143,6 +139,16 @@ fn run_macos() {
         "the dev image signs and verifies"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The §2.5.2 signing steps over a written dev image: ad-hoc sign with the
+/// dev entitlements, then `codesign -dv` verification.
+#[cfg(target_os = "macos")]
+fn sign_dev_image(dir: &std::path::Path) -> smelt_cas::SignVerdict {
+    let image_path = dir.join("smelt-image-dev");
+    std::fs::write(&image_path, b"smelt dev image bytes").expect("the dev image writes");
+    let plan = smelt_cas::SigningPlan::for_image(&image_path);
+    smelt_cas::run_signing(&plan).expect("the signing steps run")
 }
 
 /// The honest lane report on hosts without Mach: the real edge runs on the

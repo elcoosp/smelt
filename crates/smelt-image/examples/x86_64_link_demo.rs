@@ -67,6 +67,7 @@ fn demo_ingot(symbol: u64) -> Ingot {
 }
 
 /// The executed answer a body of `symbol` returns once linked.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn expected_answer(symbol: u64) -> u64 {
     if symbol % 3 == 1 && symbol > 1 {
         symbol - 1
@@ -119,16 +120,16 @@ fn main() {
         return;
     };
     let started = Instant::now();
-    let link = link_crate_ingots(&store, &mut image, "demo-x86").expect("the demo crate links");
+    link_crate_ingots(&store, &mut image, "demo-x86").expect("the demo crate links");
     let elapsed = started.elapsed();
 
     // Every body executes through its GOT entry, each shape answering its
     // own value through the patched encoding.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     for bound in &link.bindings {
         let handle = image
             .entry_handle(bound.binding.symbol)
             .expect("the demo symbol published");
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         assert_eq!(
             u64::from(handle.call_x86_64()),
             expected_answer(bound.binding.symbol),

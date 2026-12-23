@@ -31,13 +31,20 @@ extern crate rustc_metadata;
 extern crate rustc_span;
 extern crate rustc_target;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::path::{Path, PathBuf};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::process::Command;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::{Mutex, OnceLock};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::time::Instant;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use smelt_cas::{FileStore, Ingot, IngotBuilder, Key, Store};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use smelt_driver::{BuildRequest, run_build};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use smelt_image::{CrateLink, dev_image, link_crate_ingots};
 
 /// The real-compile pipeline's lock: the CORPUS-2 acceptance and the
@@ -45,6 +52,7 @@ use smelt_image::{CrateLink, dev_image, link_crate_ingots};
 /// and the development sandbox's memory budget fits one pipeline at a
 /// time. The §5 W16 evidence is unchanged — the lock only serializes the
 /// acceptance's runtime, not its steps.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn compile_lane() -> &'static Mutex<()> {
     static LANE: OnceLock<Mutex<()>> = OnceLock::new();
     LANE.get_or_init(|| Mutex::new(()))
@@ -52,6 +60,7 @@ fn compile_lane() -> &'static Mutex<()> {
 
 /// The x86-64 execution lane the plan's Linux fixtures run on (§6): the
 /// fixtures execute only where their machine code executes.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 macro_rules! on_x86_64_linux {
     ($($body:tt)*) => {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -63,6 +72,7 @@ macro_rules! on_x86_64_linux {
 
 /// The workspace target dir: the driver binary and the plugin dylib land
 /// beside each other there.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn target_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -73,6 +83,7 @@ fn target_dir() -> PathBuf {
 
 /// The `smelt-driver` binary, built on demand: the tests drive the real
 /// coordinator edge (INV-07), which spawns real worker processes.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn driver_binary() -> PathBuf {
     let target = target_dir();
     let driver = target.join("smelt-driver");
@@ -90,6 +101,7 @@ fn driver_binary() -> PathBuf {
 
 /// The plugin dylib, built on demand: the W12 emit writes the ingots the
 /// acceptance loads, so the plugin session must exist first.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn plugin_dylib() -> PathBuf {
     let target = target_dir();
     let dylib = target.join(format!(
@@ -109,6 +121,7 @@ fn plugin_dylib() -> PathBuf {
     dylib
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn scratch(name: &str) -> PathBuf {
     let mut dir = std::env::temp_dir();
     dir.push(format!("smelt-image-w16-{name}-{}", std::process::id()));
@@ -117,6 +130,7 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).expect("the copy root creates");
     for entry in std::fs::read_dir(from).expect("the fixture lists") {
@@ -133,6 +147,7 @@ fn copy_tree(from: &Path, to: &Path) {
 /// The CORPUS-2 compile through the real coordinator edge: workers, the
 /// plugin session, the W12 emit. Returns the evidence store the plugin
 /// wrote (`SMELT_FALLBACKS`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn corpus_two_evidence(dir: &Path) -> FileStore {
     let _lane = compile_lane().lock().expect("the compile lane opens");
     let driver = driver_binary();
@@ -165,6 +180,7 @@ fn corpus_two_evidence(dir: &Path) -> FileStore {
 /// real executable x86-64 code — `mov eax, imm32; ret` returning the
 /// symbol id, so a GOT-executed binding answers the ingot it was linked
 /// from.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn leaf_ingot(symbol: u64) -> Ingot {
     let key = Key::domain("smelt image w16 leaf", &[&symbol.to_le_bytes()]);
     let mut code = Vec::with_capacity(6);
@@ -184,6 +200,7 @@ fn leaf_ingot(symbol: u64) -> Ingot {
 
 /// Write `ingots` into a real `FileStore` the way the W12 emit does: one
 /// `Tag::Ingot` record per compile key plus the crate's `Tag::IngotIndex`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn write_crate_store(dir: &Path, name: &str, ingots: &[Ingot]) -> FileStore {
     let mut store = FileStore::create(&dir.join("ingots.cas")).expect("the store creates");
     let mut keys = Vec::with_capacity(ingots.len());
@@ -339,6 +356,7 @@ fn corpus_two_liba_entry_runs_through_the_got_trampolines() {
 /// relocation stripped — the compile identity (the key the record vouches
 /// for) is untouched, the code bytes are untouched; the bug is the link
 /// step's, so the reserved nop span survives unpatched.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn stripped_of_relocs(ingot: &Ingot, key: Key) -> Ingot {
     let mut stripped = IngotBuilder::new(key);
     stripped.symbol(ingot.header().symbol);

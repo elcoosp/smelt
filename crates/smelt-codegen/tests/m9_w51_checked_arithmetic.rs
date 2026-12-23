@@ -379,6 +379,7 @@ fn execute_value_identically(ingots: &[(Key, Ingot)]) {
 /// differential pairs ride — checked wrapping helpers are nightly-stable
 /// only for the wrapping forms, and the fixture's own semantics ARE
 /// checked).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn add_stock(a: i64, b: i64) -> i64 {
     assert!(
         a.checked_add(b).is_some(),
@@ -387,6 +388,7 @@ fn add_stock(a: i64, b: i64) -> i64 {
     a + b
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn sub_stock(a: i64, b: i64) -> i64 {
     assert!(
         a.checked_sub(b).is_some(),
@@ -395,6 +397,7 @@ fn sub_stock(a: i64, b: i64) -> i64 {
     a - b
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn mul_stock(a: i64, b: i64) -> i64 {
     assert!(
         a.checked_mul(b).is_some(),

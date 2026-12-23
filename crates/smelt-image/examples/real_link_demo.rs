@@ -70,18 +70,21 @@ fn main() {
     let link = link_crate_ingots(&store, &mut image, "demo").expect("the demo crate links");
     let elapsed = started.elapsed();
 
-    // Every body executes through its GOT entry.
+    // Every body executes through its GOT entry where the x86-64 words
+    // execute.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     for bound in &link.bindings {
         let handle = image
             .entry_handle(bound.binding.symbol)
             .expect("the demo symbol published");
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         assert_eq!(
             handle.call_x86_64(),
             u32::try_from(bound.binding.symbol).expect("demo symbols fit u32"),
             "the demo body executes its own code"
         );
     }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = &link;
 
     let per_fn_ns = elapsed.as_nanos() / u128::from(FN_COUNT);
     println!(

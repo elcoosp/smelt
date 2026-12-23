@@ -406,7 +406,7 @@ struct Bound {
     /// Whether `slot_addr` is already an address in the executing process
     /// (a foreign symbol bound by [`Image::bind_extern`]) rather than an
     /// image-relative slot the publish must relocate by the mapping base.
-    extern_bound: bool,
+    foreign: bool,
 }
 
 /// The public view of a successful [`Image::link`] or [`Image::hot_patch`].
@@ -731,7 +731,7 @@ impl Image {
                 stackmap_addr: 0,
                 code_len: 0,
                 pending: true,
-                extern_bound: true,
+                foreign: true,
             },
         );
         Ok(Binding {
@@ -807,7 +807,7 @@ impl Image {
         // The GOT holds the loaded address at execution time; the public view
         // stays image-relative (a foreign binding already names an address in
         // the executing process and is answered as-is).
-        Ok(if bound.extern_bound {
+        Ok(if bound.foreign {
             loaded
         } else {
             loaded.saturating_sub(self.loaded_base())
@@ -1135,7 +1135,7 @@ impl Image {
                 stackmap_addr: placed.stackmap_addr,
                 code_len: placed.code_len,
                 pending: false,
-                extern_bound: false,
+                foreign: false,
             },
         );
         Binding {
@@ -1473,11 +1473,11 @@ impl Image {
         // stock panic body) and is stored as-is. On the RAM oracle the base
         // is zero, so the published value stays the image-relative slot the
         // determinism tests read.
-        let extern_bound = self
+        let foreign = self
             .bound
             .get(&binding.symbol)
-            .is_some_and(|bound| bound.extern_bound);
-        let value = if extern_bound {
+            .is_some_and(|bound| bound.foreign);
+        let value = if foreign {
             binding.slot_addr
         } else {
             self.loaded_base()

@@ -368,7 +368,11 @@ fn the_multi_file_macro_noops_warm_and_reuses_across_checkouts() {
         // Mach-O embeds a per-link LC_UUID and the absolute output path as
         // the install name, so cross-checkout byte identity does not hold
         // on macOS; both checkouts still produced a loadable dylib.
-        assert!(!other_dylib.is_empty());
+        assert_ne!(
+            other_dylib,
+            Vec::<u8>::new(),
+            "both checkouts still produced a loadable dylib"
+        );
     } else {
         assert_eq!(
             cold, other_dylib,

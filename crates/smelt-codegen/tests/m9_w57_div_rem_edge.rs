@@ -62,6 +62,7 @@ pub fn rem(a: i64, b: i64) -> i64 {
 /// bodies the honest-fallback clauses once carried — this body's `Eq`
 /// assign rides no div chain and the core encodes no negation, so the
 /// crate falls back honestly).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const NEG_LIB: &str = "\
 pub fn neg(a: i64) -> i64 {
     -a
@@ -70,6 +71,7 @@ pub fn neg(a: i64) -> i64 {
 
 /// The crate names the fixtures plant.
 const CRATE: &str = "divremw57";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const NEG_CRATE: &str = "refusedneighbor";
 
 /// The workspace target dir: the driver binary and the plugin dylib land
@@ -179,6 +181,7 @@ fn build(root: &Path, driver: &Path, plugin: &Path) -> smelt_driver::BuildReport
 }
 
 /// The same build request at the release tier — the -O2 fixture leg.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn build_release(root: &Path, driver: &Path, plugin: &Path) -> smelt_driver::BuildReport {
     smelt_driver::run_build(&smelt_driver::BuildRequest {
         root: root.to_path_buf(),

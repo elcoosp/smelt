@@ -158,7 +158,7 @@ fn real_alias_patch_cost() -> String {
 
     let mut image = dev_image().expect("the §2.5.2 macOS alias image opens");
     let started = Instant::now();
-    let link = link_crate_ingots(&store, &mut image, "bench-w18").expect("the bench set links");
+    link_crate_ingots(&store, &mut image, "bench-w18").expect("the bench set links");
     let linked = started.elapsed();
 
     let handle = Arc::new(image.entry_handle(64).expect("the entry published"));

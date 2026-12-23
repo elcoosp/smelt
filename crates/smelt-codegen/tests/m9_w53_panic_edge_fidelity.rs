@@ -373,6 +373,7 @@ fn the_non_overflow_arms_stay_value_identical_to_stock() {
 
 /// The host's stock semantics on pairs that cannot overflow (the guard the
 /// differential pairs ride).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn stock_pair(a: i64, b: i64, checked: fn(i64, i64) -> Option<i64>) -> i64 {
     checked(a, b).expect("the differential pair must not overflow")
 }

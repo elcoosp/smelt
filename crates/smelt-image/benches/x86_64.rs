@@ -26,6 +26,7 @@ const N: u64 = 10_000;
 /// The executed answer a body of `symbol` returns once linked: a leaf and
 /// a rodata body answer their own id; a caller answers its callee's
 /// (symbol − 1, always a leaf in this set).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn expected_answer(symbol: u64) -> u64 {
     if symbol % 3 == 1 && symbol > 1 {
         symbol - 1

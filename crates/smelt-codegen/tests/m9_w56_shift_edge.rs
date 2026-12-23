@@ -56,6 +56,7 @@ pub fn shr(a: u64, b: u64) -> u64 {
 /// (W57 covered the div/rem bodies this fixture once carried — the
 /// panic-on-zero and MIN/-1 edges are its acceptance — so the honest
 /// fallback clause rides a genuinely uncovered op instead).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const DIV_REM_LIB: &str = "\
 pub fn neg(a: i64) -> i64 {
     -a
@@ -64,6 +65,7 @@ pub fn neg(a: i64) -> i64 {
 
 /// The crate names the fixtures plant.
 const CRATE: &str = "shifty";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const DIV_CRATE: &str = "divrem";
 
 /// The workspace target dir: the driver binary and the plugin dylib land
@@ -175,6 +177,7 @@ fn build(root: &Path, driver: &Path, plugin: &Path) -> smelt_driver::BuildReport
 
 /// The same build request at the release tier — the -O2 fixture leg (the
 /// `is_pure` growth must let the shift bodies through the release path).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn build_release(root: &Path, driver: &Path, plugin: &Path) -> smelt_driver::BuildReport {
     smelt_driver::run_build(&smelt_driver::BuildRequest {
         root: root.to_path_buf(),

@@ -96,7 +96,11 @@ fn scratch(name: &str) -> PathBuf {
     dir.push(format!("smelt-driver-w52-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("the scratch dir creates");
-    dir
+    // Cargo reports the unit artifacts under the resolved path, and macOS's
+    // temp dir is `/var/...`, a symlink into `/private/var/...`: canonicalize
+    // the scratch once so every expectation and every reported path name the
+    // same file (the comparison is exact, not weakened).
+    fs::canonicalize(&dir).expect("the scratch dir canonicalizes")
 }
 
 /// The panic-safe scratch cleanup (the W47-gates precedent): a built

@@ -28,7 +28,9 @@
 //! `m3_image.rs`; this file covers the runtime half: link, patch, publish,
 //! hot-patch, and the soundness oracle.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::Arc;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::thread;
 
 use smelt_cas::{

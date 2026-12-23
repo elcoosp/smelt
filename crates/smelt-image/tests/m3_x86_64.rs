@@ -30,11 +30,13 @@ extern crate rustc_metadata;
 extern crate rustc_span;
 extern crate rustc_target;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::path::{Path, PathBuf};
 
-use smelt_cas::{
-    Error, FileStore, Image, ImagePlan, Ingot, IngotBuilder, Isa, Key, Reloc, RelocKind, Store, Tag,
-};
+use smelt_cas::{Error, Image, ImagePlan, Ingot, IngotBuilder, Isa, Key, Reloc, RelocKind};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use smelt_cas::{FileStore, Store, Tag};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use smelt_image::{dev_image_for, link_crate_ingots};
 
 /// The x86-64 execution lane the plan's Linux fixtures run on (§6): the
@@ -48,6 +50,7 @@ macro_rules! on_x86_64_linux {
     };
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn scratch(name: &str) -> PathBuf {
     let mut dir = std::env::temp_dir();
     dir.push(format!("smelt-image-w19-{name}-{}", std::process::id()));
@@ -124,6 +127,7 @@ fn rodata_ingot(symbol: u64) -> Ingot {
 
 /// Write `ingots` into a real `FileStore` the way the W12 emit does: one
 /// `Tag::Ingot` record per compile key plus the crate's `Tag::IngotIndex`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn write_crate_store(dir: &Path, name: &str, ingots: &[Ingot]) -> FileStore {
     let mut store = FileStore::create(&dir.join("ingots.cas")).expect("the store creates");
     let mut keys = Vec::with_capacity(ingots.len());
