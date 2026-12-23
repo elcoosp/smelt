@@ -79,7 +79,7 @@ fn trampoline(site: u64, got_addr: u64) -> [u8; 12] {
     bytes[4..8].copy_from_slice(
         &aarch64::ldr(16, 16, u32::try_from((got_addr & 0xFFF) / 8).unwrap_or(0)).to_le_bytes(),
     );
-    bytes[8..12].copy_from_slice(&aarch64::blr(16).to_le_bytes());
+    bytes[8..12].copy_from_slice(&aarch64::br(16).to_le_bytes());
     bytes
 }
 
