@@ -319,8 +319,14 @@ impl MappedBacking {
 /// populate for this mapping still gets a valid window — the `MADV_WILLNEED`
 /// advice covers the readahead.
 fn map_window(file: &fs::File, len: usize) -> Result<(*mut u8, usize), Error> {
-    for populate in [true, false] {
-        let flags = libc::MAP_SHARED | if populate { libc::MAP_POPULATE } else { 0 };
+    // `MAP_POPULATE` is Linux's prefault hint; elsewhere a single plain
+    // attempt is enough, the `MADV_WILLNEED` advice covers the readahead.
+    #[cfg(target_os = "linux")]
+    let attempts: [libc::c_int; 2] = [libc::MAP_POPULATE, 0];
+    #[cfg(not(target_os = "linux"))]
+    let attempts: [libc::c_int; 1] = [0];
+    for extra in attempts {
+        let flags = libc::MAP_SHARED | extra;
         // SAFETY: mmap maps `len` bytes of the file's fd at offset 0 with
         // MAP_SHARED; MAP_FAILED is checked and the fd outlives the mapping.
         let addr = unsafe {
@@ -360,6 +366,9 @@ fn advise(addr: *mut u8, len: usize) -> Result<(), Error> {
             return Err(Error::Io(std::io::Error::last_os_error().to_string()));
         }
     }
+    // MADV_HUGEPAGE is Linux-only; no other supported kernel has the
+    // advice, and refusing advice is not an error anyway.
+    #[cfg(target_os = "linux")]
     // SAFETY: madvise covers the whole mapped window; HUGEPAGE refusal is
     // tolerated as advice the kernel does not apply to this mapping.
     unsafe {

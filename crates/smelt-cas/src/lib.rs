@@ -94,7 +94,7 @@ mod ingot;
 mod jobserver;
 mod lease;
 mod macos;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod mapped;
 mod memory;
 mod metadata;
@@ -193,7 +193,7 @@ pub use macos::{
     VM_PROT_WRITE, audit_alias, drive_launch, planted_copy_alias, planted_skipped_codesign,
     round_page,
 };
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub use mapped::MappedStore;
 pub use memory::MemoryStore;
 pub use metadata::{

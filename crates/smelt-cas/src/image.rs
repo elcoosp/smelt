@@ -119,9 +119,9 @@ const MOV_RIP_BYTES: usize = 7;
 /// Bytes of the `AArch64` `B` direct branch. §2.5.3.
 const BRANCH_BYTES: usize = 4;
 
-/// Cache-line granule for the AArch64 icache clean. §2.5.4: "icache over
+/// Cache-line granule for the `AArch64` icache clean. §2.5.4: "icache over
 /// ≤64 B".
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
 const CACHE_LINE: usize = 64;
 
 /// Length of the soundness-oracle fixture: `mov eax, imm32; ret`.

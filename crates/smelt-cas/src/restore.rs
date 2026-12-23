@@ -155,10 +155,14 @@ fn clone_file_platform(src: &Path, dest: &Path, len: usize) -> Option<()> {
 #[cfg(all(unix, target_os = "macos"))]
 fn clone_file_platform(src: &Path, dest: &Path, _len: usize) -> Option<()> {
     use std::ffi::CString;
+    // `<sys/clonefile.h>`'s flag bit: never follow a symlink at the source.
+    // libc does not expose it for apple targets, so the header's own value
+    // is named here.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
     let src_c = CString::new(src.as_os_str().as_encoded_bytes()).ok()?;
     let dst_c = CString::new(dest.as_os_str().as_encoded_bytes()).ok()?;
     // SAFETY: clonefile clones an existing file to a non-existing path.
-    let rc = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), libc::CLONE_NOFOLLOW) };
+    let rc = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) };
     (rc == 0).then_some(())
 }
 

@@ -496,7 +496,7 @@ pub(crate) fn dual_alias(total: usize) -> Result<(*mut u8, *mut u8), Error> {
 
     let mut rx: u64 = 0;
     kern("mach_vm_allocate", unsafe {
-        mach_vm_allocate(mach_task_self_, &mut rx, size, plan.flags)
+        mach_vm_allocate(mach_task_self_, &raw mut rx, size, plan.flags)
     })?;
 
     // Remap the alias while both views are still RW: the shared memory
@@ -508,15 +508,15 @@ pub(crate) fn dual_alias(total: usize) -> Result<(*mut u8, *mut u8), Error> {
     kern("mach_vm_remap", unsafe {
         mach_vm_remap(
             mach_task_self_,
-            &mut alias,
+            &raw mut alias,
             size,
             0,
             plan.flags,
             mach_task_self_,
             rx,
             u32::from(plan.copy),
-            &mut cur,
-            &mut max,
+            &raw mut cur,
+            &raw mut max,
             plan.inheritance,
         )
     })?;
@@ -588,11 +588,11 @@ pub fn run_signing(plan: &SigningPlan) -> Result<SignVerdict, Error> {
 /// Run one `codesign` invocation and classify it.
 #[cfg(target_os = "macos")]
 fn run_codesign(argv: &[String]) -> Result<SignVerdict, Error> {
-    let (program, args) = argv
+    let (program, flags) = argv
         .split_first()
         .ok_or_else(|| Error::Io("the codesign argv is empty".to_string()))?;
     let output = std::process::Command::new(program)
-        .args(args)
+        .args(flags)
         .output()
         .map_err(|error| Error::Io(format!("codesign spawn failed: {error}")))?;
     Ok(SignVerdict::classify(

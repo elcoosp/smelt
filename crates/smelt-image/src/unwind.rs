@@ -168,7 +168,10 @@ pub fn register_frame_chain(chain: &'static [u8]) -> Result<(), UnwindError> {
     // SAFETY: the chain is 8-aligned, composed by `eh_frame_chain` (one
     // well-formed CIE + FDE + terminator), and the `&'static` lifetime is
     // the outlives contract the unwinder's retained pointer needs.
-    unsafe { __register_frame(chain.as_ptr()) };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        __register_frame(chain.as_ptr())
+    };
     Ok(())
 }
 
@@ -181,18 +184,27 @@ pub fn find_fde(pc: u64) -> Option<u64> {
     if !d08_registration_available() {
         return None;
     }
-    let mut bases = EhBases {
-        tbase: std::ptr::null(),
-        dbase: std::ptr::null(),
-        func: std::ptr::null(),
-    };
-    // SAFETY: `pc` names an address the unwinder probes read-only (it may
-    // be unknown — the answer is null), and `bases` is a valid out-param.
-    let fde = unsafe { _Unwind_Find_FDE(pc as *const u8, &raw mut bases) };
-    if fde.is_null() {
+    #[cfg(target_os = "linux")]
+    {
+        let mut bases = EhBases {
+            tbase: std::ptr::null(),
+            dbase: std::ptr::null(),
+            func: std::ptr::null(),
+        };
+        // SAFETY: `pc` names an address the unwinder probes read-only (it
+        // may be unknown — the answer is null), and `bases` is a valid
+        // out-param.
+        let fde = unsafe { _Unwind_Find_FDE(pc as *const u8, &raw mut bases) };
+        if fde.is_null() {
+            None
+        } else {
+            Some(bases.func.addr() as u64)
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pc;
         None
-    } else {
-        Some(bases.func.addr() as u64)
     }
 }
 

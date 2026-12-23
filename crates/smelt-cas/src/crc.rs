@@ -118,7 +118,9 @@ fn detect() -> CrcPath {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        if std::is_aarch64_feature_detected!("crc") {
+        // The aarch64 macro is re-exported only under `std::arch` (unlike
+        // the x86 one, which std also keeps at the crate root for history).
+        if std::arch::is_aarch64_feature_detected!("crc") {
             CrcPath::Hardware
         } else {
             CrcPath::Software

@@ -72,16 +72,16 @@ fn apply_qos() {
     }
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: `pthread_set_qos_class_self_np` sets this thread's `QoS`;
-        // the out-parameter receives the prior class, and no invariants
-        // are involved.
+        // SAFETY: `pthread_set_qos_class_self_np` sets this thread's `QoS`
+        // class; it touches only this thread's scheduling parameters and
+        // no invariants are involved. The class enum lives under
+        // `libc::qos_class_t` (libc exposes no flat constant for it).
         unsafe {
-            let mut prior: u32 = 0;
-            let status = libc::pthread_set_qos_class_self_np(libc::QOS_CLASS_UTILITY, 0);
-            let _ = &mut prior;
+            let status =
+                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
             if status != 0 {
                 eprintln!(
-                    "smelt-driver worker: pthread_set_qos_class_self_np refused; running at                      default priority"
+                    "smelt-driver worker: pthread_set_qos_class_self_np refused; running at default priority"
                 );
             }
         }

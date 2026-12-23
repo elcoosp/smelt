@@ -88,7 +88,8 @@ fn host_carries_hardware_crc32c() -> bool {
 
 #[cfg(target_arch = "aarch64")]
 fn host_carries_hardware_crc32c() -> bool {
-    std::is_aarch64_feature_detected!("crc")
+    // The aarch64 macro is re-exported only under `std::arch`.
+    std::arch::is_aarch64_feature_detected!("crc")
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

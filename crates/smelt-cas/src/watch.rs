@@ -661,7 +661,7 @@ mod macos {
                 return Err(Error::Io(io::Error::last_os_error().to_string()));
             }
             Ok(Self::Macos {
-                kq: kq,
+                kq,
                 watched: std::collections::HashMap::new(),
             })
         }
