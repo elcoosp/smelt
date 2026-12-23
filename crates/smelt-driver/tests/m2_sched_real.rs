@@ -15,13 +15,16 @@
 //! The real split rides the §2.4.5 lifecycle the engine already runs: a
 //! unit's FE node is the `-Zcodegen-backend` attempt (front-end through the
 //! plugin, `.rmeta` committed into the shared arena at the plan's §2.3.4
-//! address), and its CG node is the stock re-invocation that produces the
-//! rlib artifact of record. FE of a dependent gates on the dependency's
-//! committed metadata only — never on its CG — so a dependency's stock
-//! re-invocation overlaps the dependent's front-end attempt, which is the
-//! trace assertion below. The plan's measurement protocol (§4.3) puts
-//! launch budgets on REF-class runners (INV-12); a development-class run
-//! records its numbers with the full tuple and gates nothing on them.
+//! address), and its CG node is whatever settles the artifact of record —
+//! the stock re-invocation for a refused attempt, the wave-end covered
+//! close (the coordinator's own ingot link, `dispatched: false` in the
+//! trace) for a fully covered one. FE of a dependent gates on the
+//! dependency's committed metadata only — never on its CG — so a
+//! dependency's CG half (whichever form it takes) overlaps the dependent's
+//! front-end attempt, which is the trace assertion below. The plan's
+//! measurement protocol (§4.3) puts launch budgets on REF-class runners
+//! (INV-12); a development-class run records its numbers with the full
+//! tuple and gates nothing on them.
 
 #![feature(rustc_private)]
 extern crate rustc_data_structures;
@@ -101,18 +104,20 @@ impl Drop for ScratchGuard {
     }
 }
 
-/// The harness pool shape. `Pool::new` splits workers − workers/2 slots
-/// P-class, so this shape carries TWO FE slots — the §2.3.6 overlap
-/// witness needs two FE slots (the R1 rider: the plan-era two-worker
-/// shape carried one, where the witness was a machine-speed race and the
-/// assert could never fire). W38 owns the small-host pool-shape
-/// measurement; this harness pins the witnessable shape.
+/// The harness pool shape. `Pool::new` is all-P since the W38 shaping
+/// (every slot FE-capable; the §2.3.6 edge rules live in the scheduler,
+/// not the slot count), so four workers carry four dispatchable slots and
+/// the FE token budget (`fe_cap`, the machine's core count — two on this
+/// host) is what bounds concurrent front-ends. The overlap witness needs
+/// that budget to hold ≥1 token free while a slot runs — the structural
+/// shape the R1 rider pinned; a single-worker pool would serialize the
+/// cascade and make the assert a machine-speed race.
 const WORKERS: usize = 4;
 
 /// The request the witness rides: the REAL two-phase flow — the loaded
 /// plugin dylib on the wire (`-Zcodegen-backend`), the flow the plan's
-/// §2.3.6 edge rule lives in. The shape history, root-caused at this
-/// restoration:
+/// §2.3.6 edge rule lives in. The shape history, root-caused across the
+/// restorations:
 ///
 /// - The harness was authored (`e282a93`, the W14 pin) on the then-real
 ///   two-node flow with `plugin: None`, and the R1 re-pin (`2a36998`,
@@ -132,12 +137,30 @@ const WORKERS: usize = 4;
 ///   red instead — same zero, the other side of the serialized coin).
 /// - The W38 ruling kept the plan's early-FE edge where it can exist:
 ///   the PLUGIN flow ("the plugin build's early start is unharmed") —
-///   the attempt resolves dependencies through the §2.3.4 CAS bridge,
-///   commits its `.rmeta` mid-flight (the §2.3.6 phase boundary), and
-///   only its CG re-invocation gates on the dependencies' rlibs. The
-///   dependent's FE therefore dispatches while the dependency's stock
-///   re-invocation is still committing — the exact `A.CG ∥ B.FE`
-///   overlap the witness asserts, structurally, on any ≥2-core host.
+///   the attempt resolves dependencies through the §2.3.4 CAS bridge and
+///   commits its `.rmeta` mid-flight (the §2.3.6 phase boundary; the
+///   poll-boundary commits the trace journals, 6–12 ms class on this
+///   host), so the dependent's FE dispatches while the dependency's CG
+///   half is still ahead of it.
+/// - The W55-close engine grew the D-04 subset over the corpus
+///   generator's whole op set (`*`, `+`, `^` — W51/W54/W56/W57), so
+///   every CORPUS-50 attempt EMITS (2499–2500 ingots per crate on the
+///   recorded run) and reports the §2.4.5 frame; the vouch closes each
+///   unit covered-done at the wave end — the stock re-invocation this
+///   file's early wording named does not run for these bodies. The
+///   covered close IS the unit's CG node there, and the trace hid it:
+///   the flow carried no CG rows at all, the audit's overlap loop had no
+///   dependency commit to compare against, and the witness read
+///   `overlaps: []` on a flow whose edge rule held — the engine-side
+///   ground the restoration's PARTIAL row named. The close now stamps
+///   the unit's CG row (`harvest_covered_unit`, `dispatched: false`, the
+///   link's real span — the row vocabulary `resolve_reuse` established),
+///   and the overlap the rule creates is in the trace: the dependent's
+///   FE dispatched at the dependency's mid-flight metadata commit, before
+///   the dependency's CG half settled at the wave end — the exact
+///   `A.CG ∥ B.FE` overlap the witness asserts, structurally, on any
+///   ≥2-core host, over covered closes and dispatched stock
+///   re-invocations alike.
 ///
 /// The witness rides the loaded dylib from here on: `plugin: None` in
 /// this harness would witness an edge the engine deliberately does not
@@ -145,13 +168,14 @@ const WORKERS: usize = 4;
 fn request(dir: &Path, plugin: &Path) -> BuildRequest {
     BuildRequest {
         root: dir.to_path_buf(),
-        // The witnessable harness shape. The pool splits workers −
-        // workers/2 P-class FE slots (`Pool::new`), so four workers carry
-        // TWO FE slots, and the loaded plugin keeps the flow two-phase:
-        // a dependency's stock re-invocation (its CG node) overlaps its
-        // dependent's FE attempt (the plugin attempt on the wire) — the
-        // trace assertion below FIREs on any ≥2-core host instead of
-        // racing machine speed.
+        // The witnessable harness shape. `Pool::new` is all-P (the W38
+        // shaping), so four workers carry four dispatchable slots and the
+        // FE token budget caps concurrent front-ends at the machine's core
+        // count; the loaded plugin keeps the flow two-phase: a dependency's
+        // CG half (the covered close's wave-end settle on this corpus) is
+        // still ahead of its dependent when the dependent's FE dispatches
+        // at the mid-flight metadata commit — the trace assertion below
+        // FIREs on any ≥2-core host instead of racing machine speed.
         workers: WORKERS,
         driver: Some(PathBuf::from(env!("CARGO_BIN_EXE_smelt-driver"))),
         plugin: Some(plugin.to_path_buf()),
@@ -239,18 +263,21 @@ fn the_two_phase_cascade_overlaps_a_cg_with_b_fe() {
         audit.violations
     );
 
-    // The trace assertion: some dependency's CG (its stock re-invocation)
-    // overlapped its dependent's FE (the plugin attempt) — the overlap
-    // the §2.3.6 edge rule exists to create. With TWO FE slots (the R1
-    // rider: workers 4, two P slots) the overlap is structural: the
-    // dependent's FE queues on the second P slot while the dependency's
-    // CG — which starts at that dependency's FE session end — commits, so
-    // the assert FIREs on any ≥2-core host. The one honesty guard that
-    // remains is the host itself: a single-execution container that never
-    // runs the pool's slots concurrently yields a fully serialized trace,
-    // and §0 environment honesty records that shape instead of pretending
-    // (§0 + INV-12). The anti-regression teeth stay in the edge-rule
-    // audit above and in the planted wrong-edge control
+    // The trace assertion: some dependency's CG (the covered close, or a
+    // refused unit's dispatched stock re-invocation) overlapped its
+    // dependent's FE (the plugin attempt) — the overlap the §2.3.6 edge
+    // rule exists to create. With the plugin flow the overlap is
+    // structural, not a machine-speed race: the dependent's FE dispatches
+    // at the dependency's mid-flight metadata commit (the poll-boundary
+    // commit the trace journals), while the dependency's CG half — the
+    // covered close's wave-end settle on this corpus (every attempt
+    // covers) — commits after every dispatched FE of the wave has
+    // started. The one honesty guard that remains is the host itself: a
+    // single-execution container that never runs the pool's slots
+    // concurrently yields a fully serialized trace, and §0 environment
+    // honesty records that shape instead of pretending (§0 + INV-12).
+    // The anti-regression teeth stay in the edge-rule audit above and in
+    // the planted wrong-edge control
     // (`gating_b_fe_on_a_cg_is_the_regression_the_detector_catches`).
     if trace_fully_serialized(&report.trace) {
         println!(
