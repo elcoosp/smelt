@@ -28,7 +28,7 @@ jobs:
         include:
           - os: ubuntu-latest
             name: linux-nightly
-          - os: macos-14
+          - os: macos-15
             name: macos-arm64-nightly
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}

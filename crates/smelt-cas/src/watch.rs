@@ -1103,6 +1103,8 @@ pub fn planted_sweep_miss() -> SweepReport {
 #[cfg(test)]
 mod tests {
     use super::{Certificate, Key, WatchBackend, Watcher};
+    #[cfg(target_os = "linux")]
+    use std::path::Path;
     use std::time::Duration;
 
     fn rl(seed: u8) -> Key {
