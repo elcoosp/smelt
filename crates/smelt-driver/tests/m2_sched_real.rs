@@ -105,24 +105,56 @@ impl Drop for ScratchGuard {
 /// P-class, so this shape carries TWO FE slots — the §2.3.6 overlap
 /// witness needs two FE slots (the R1 rider: the plan-era two-worker
 /// shape carried one, where the witness was a machine-speed race and the
-/// assert could never fire; the structural root cause is `plugin: None`
-/// putting every joint FE+CG session on the single P slot). W38 owns the
-/// small-host pool-shape measurement; this harness pins the witnessable
-/// shape.
+/// assert could never fire). W38 owns the small-host pool-shape
+/// measurement; this harness pins the witnessable shape.
 const WORKERS: usize = 4;
 
-fn request(dir: &Path) -> BuildRequest {
+/// The request the witness rides: the REAL two-phase flow — the loaded
+/// plugin dylib on the wire (`-Zcodegen-backend`), the flow the plan's
+/// §2.3.6 edge rule lives in. The shape history, root-caused at this
+/// restoration:
+///
+/// - The harness was authored (`e282a93`, the W14 pin) on the then-real
+///   two-node flow with `plugin: None`, and the R1 re-pin (`2a36998`,
+///   workers 4) fired it on this 2-core host — at that commit the joint
+///   gate still did not wait for dependency codegen (the R1 ruling).
+/// - The W38 desync fix deliberately re-tightened the NO-PLUGIN flow:
+///   its FE session is the unit's WHOLE compile (one joint session, no
+///   CG node — the SVH desync proof), the joint FE gate waits for the
+///   dependencies' rlibs, and the joint CG run the harvest records
+///   copies the FE window (commit = the harvest instant). In that flow
+///   `fe_start < dep.cg_commit` is false BY CONSTRUCTION on every edge —
+///   `overlaps: []` always, the assert unassertable, the witness pinning
+///   nothing. The three prior sessions' "not-run by sandbox class"
+///   dispositions recorded this shape (their traces fully serialized,
+///   the §0 guard skipping before the assert could fire; this
+///   restoration's solo runs at full speed captured the assert FIRING
+///   red instead — same zero, the other side of the serialized coin).
+/// - The W38 ruling kept the plan's early-FE edge where it can exist:
+///   the PLUGIN flow ("the plugin build's early start is unharmed") —
+///   the attempt resolves dependencies through the §2.3.4 CAS bridge,
+///   commits its `.rmeta` mid-flight (the §2.3.6 phase boundary), and
+///   only its CG re-invocation gates on the dependencies' rlibs. The
+///   dependent's FE therefore dispatches while the dependency's stock
+///   re-invocation is still committing — the exact `A.CG ∥ B.FE`
+///   overlap the witness asserts, structurally, on any ≥2-core host.
+///
+/// The witness rides the loaded dylib from here on: `plugin: None` in
+/// this harness would witness an edge the engine deliberately does not
+/// carry in that flow.
+fn request(dir: &Path, plugin: &Path) -> BuildRequest {
     BuildRequest {
         root: dir.to_path_buf(),
         // The witnessable harness shape. The pool splits workers −
         // workers/2 P-class FE slots (`Pool::new`), so four workers carry
-        // TWO FE slots: a dependency's stock re-invocation (its CG node,
-        // joint-mode on a P slot) overlaps its dependent's FE attempt
-        // structurally — the trace assertion below FIREs on any
-        // ≥2-core host instead of racing machine speed.
+        // TWO FE slots, and the loaded plugin keeps the flow two-phase:
+        // a dependency's stock re-invocation (its CG node) overlaps its
+        // dependent's FE attempt (the plugin attempt on the wire) — the
+        // trace assertion below FIREs on any ≥2-core host instead of
+        // racing machine speed.
         workers: WORKERS,
         driver: Some(PathBuf::from(env!("CARGO_BIN_EXE_smelt-driver"))),
-        plugin: None,
+        plugin: Some(plugin.to_path_buf()),
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
         stock_demand: false,
@@ -179,10 +211,11 @@ fn the_two_phase_cascade_overlaps_a_cg_with_b_fe() {
     let dir = scratch("corpus50");
     let _guard = ScratchGuard(dir.clone());
     generate_corpus_50(&dir);
-    let _ = plugin_dylib();
+    let plugin = plugin_dylib();
 
     let started = Instant::now();
-    let report = smelt_driver::run_build(&request(&dir)).expect("the first build succeeds");
+    let report =
+        smelt_driver::run_build(&request(&dir, &plugin)).expect("the first build succeeds");
     let first_build = started.elapsed();
     print_inv12("first (cold, overlapping) build", first_build);
 
@@ -243,7 +276,7 @@ fn the_two_phase_cascade_overlaps_a_cg_with_b_fe() {
     // The warm no-op path: the second build explains everything from the
     // stored reads and spawns no worker (§1.4 build step 1).
     let started = Instant::now();
-    let warm = smelt_driver::run_build(&request(&dir)).expect("the warm build succeeds");
+    let warm = smelt_driver::run_build(&request(&dir, &plugin)).expect("the warm build succeeds");
     let warm_build = started.elapsed();
     print_inv12("warm no-op cascade", warm_build);
     assert!(warm.already_built, "the warm build is a no-op");
