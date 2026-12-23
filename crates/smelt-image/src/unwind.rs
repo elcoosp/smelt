@@ -170,7 +170,7 @@ pub fn register_frame_chain(chain: &'static [u8]) -> Result<(), UnwindError> {
     // the outlives contract the unwinder's retained pointer needs.
     #[cfg(target_os = "linux")]
     unsafe {
-        __register_frame(chain.as_ptr())
+        __register_frame(chain.as_ptr());
     };
     Ok(())
 }
