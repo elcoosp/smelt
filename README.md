@@ -29,7 +29,21 @@ cd smelt
 cargo run -p smelt -- --help
 ```
 
-`--help` prints the seven-command surface. The first real win is the filesystem accounting walk:
+```text
+smelt — SMELT-CORE CLI (docs/ARCHITECTURE.md §1.1)
+commands: build run test watch why du gc
+  --json (du, why, build)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)
+  du [dir]     walk a directory tree; report logical vs on-disk bytes and dedup savings (real, M1)
+  build        build the crate graph through the driver pool (real, M2 slice 1; W37: bin targets compile through the stock path, the plugin is attempted by default, --no-plugin escapes)
+  build --release  the release lifecycle: build, export the §2.5.6 release image (real, M4 — §5 W22)
+  why [crate]  explain a rerun from recorded reads (real, M2 slice 1)
+  run          the §1.4 run lifecycle: build, execute — a bin workspace spawns the real binary cold (observed stdout + exit status); an image workspace links the ingots and hot-reloads per save (real, M3 — §5 W20; W37 adds the bin cold path)
+  gc           collect the records store from live leases and the answer of record (real, M4 — §5 W24)
+  test         select and run tests from CodeId postings through the fork-server (real, M5 — §5 W27)
+  watch        the §1.4 watch lifecycle: speculate-on-save on an idle worker, warm hand-off, cancel (real, M6 — §5 W30)
+```
+
+The first real win is the filesystem accounting walk:
 
 ```bash
 cargo run -p smelt -- du .
