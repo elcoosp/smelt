@@ -248,7 +248,7 @@ fn a_relocated_call_site_is_repatched_against_its_new_address() {
     let expected: Vec<u8> = [
         aarch64::adrp(16, site, got_addr),
         aarch64::ldr(16, 16, u32::try_from((got_addr & 0xFFF) / 8).unwrap_or(0)),
-        aarch64::br(16),
+        aarch64::blr(16),
     ]
     .iter()
     .flat_map(|word| word.to_le_bytes())

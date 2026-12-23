@@ -584,6 +584,13 @@ pub mod aarch64 {
     pub fn br(rn: u32) -> u32 {
         0xD61F_0000 | (rn << 5)
     }
+
+    /// `BLR Xn` (branch with link): `0xD63F_0000|(rn<<5)`. The GOT call
+    /// trampoline uses it so the callee's `RET` returns past the call.
+    #[must_use]
+    pub fn blr(rn: u32) -> u32 {
+        0xD63F_0000 | (rn << 5)
+    }
 }
 
 /// x86-64 RIP-relative relocation encoders. §2.5.3.
@@ -793,6 +800,11 @@ mod tests {
     #[test]
     fn br_packs_register() {
         assert_eq!(aarch64::br(16), 0xD61F_0000 | (16 << 5));
+    }
+
+    #[test]
+    fn blr_packs_register() {
+        assert_eq!(aarch64::blr(16), 0xD63F_0000 | (16 << 5));
     }
 
     #[test]

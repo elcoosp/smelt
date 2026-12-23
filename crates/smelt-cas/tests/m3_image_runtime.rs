@@ -212,7 +212,7 @@ fn aarch64_call_and_got_relocs_patch_the_plan_trampolines() {
         aarch64::ldr(16, 16, u32::try_from(got_addr & 0xFFF).unwrap_or(0) / 8),
         "ldr x16, [x16, #(got&0xFFF)/8]"
     );
-    assert_eq!(word(8), aarch64::br(16), "br x16");
+    assert_eq!(word(8), aarch64::blr(16), "blr x16");
 
     // The rodata reference: adrp + add to the rodata address.
     let rod_addr = image.rodata_addr_of(&binding, 0).unwrap();

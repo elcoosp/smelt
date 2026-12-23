@@ -403,6 +403,10 @@ struct Bound {
     /// entry sits unfilled until the executor publishes the address), and
     /// only the `GotIndirectCall` relocation resolves through it.
     pending: bool,
+    /// Whether `slot_addr` is already an address in the executing process
+    /// (a foreign symbol bound by [`Image::bind_extern`]) rather than an
+    /// image-relative slot the publish must relocate by the mapping base.
+    extern_bound: bool,
 }
 
 /// The public view of a successful [`Image::link`] or [`Image::hot_patch`].
@@ -727,6 +731,7 @@ impl Image {
                 stackmap_addr: 0,
                 code_len: 0,
                 pending: true,
+                extern_bound: true,
             },
         );
         Ok(Binding {
@@ -798,7 +803,15 @@ impl Image {
         // SAFETY: the pointer is bounds-checked and 8-aligned, and the atomic
         // covers exactly one GOT entry.
         let entry = unsafe { AtomicU64::from_ptr(self.backing.got_ptr(got_off)?) };
-        Ok(entry.load(Ordering::Acquire))
+        let loaded = entry.load(Ordering::Acquire);
+        // The GOT holds the loaded address at execution time; the public view
+        // stays image-relative (a foreign binding already names an address in
+        // the executing process and is answered as-is).
+        Ok(if bound.extern_bound {
+            loaded
+        } else {
+            loaded.saturating_sub(self.loaded_base())
+        })
     }
 
     /// A handle to execute a bound symbol through its GOT entry, for callers
@@ -824,6 +837,7 @@ impl Image {
         Ok(EntryHandle {
             rx_base,
             got,
+            base: self.loaded_base(),
             len,
             code_len: bound.code_len,
         })
@@ -1121,6 +1135,7 @@ impl Image {
                 stackmap_addr: placed.stackmap_addr,
                 code_len: placed.code_len,
                 pending: false,
+                extern_bound: false,
             },
         );
         Binding {
@@ -1325,7 +1340,7 @@ impl Image {
                     &[
                         aarch64::adrp(16, site, got_addr),
                         aarch64::ldr(16, 16, u32::try_from((got_addr & 0xFFF) / 8).unwrap_or(0)),
-                        aarch64::br(16),
+                        aarch64::blr(16),
                     ],
                 )
             }
@@ -1451,7 +1466,37 @@ impl Image {
                     .expect("the entry was allocated for this binding"),
             )
         };
-        entry.store(binding.slot_addr, Ordering::Release);
+        // The GOT is the only pointer the JIT code dereferences: a consumer
+        // in the image branches through it without knowing the mapping base,
+        // so an in-image binding publishes as the LOADED address. A foreign
+        // binding already names an address in the executing process (the
+        // stock panic body) and is stored as-is. On the RAM oracle the base
+        // is zero, so the published value stays the image-relative slot the
+        // determinism tests read.
+        let extern_bound = self
+            .bound
+            .get(&binding.symbol)
+            .is_some_and(|bound| bound.extern_bound);
+        let value = if extern_bound {
+            binding.slot_addr
+        } else {
+            self.loaded_base()
+                .checked_add(binding.slot_addr)
+                .expect("the slot lies inside the mapping")
+        };
+        entry.store(value, Ordering::Release);
+    }
+
+    /// The address the image's zero-based layout starts at in this process:
+    /// zero for the RAM oracle, the RX mapping's address for a real backing.
+    fn loaded_base(&self) -> u64 {
+        match &self.backing {
+            Backing::Ram { .. } => 0,
+            #[cfg(target_os = "linux")]
+            Backing::DualMap { rx, .. } => u64::try_from(*rx as usize).unwrap_or(0),
+            #[cfg(target_os = "macos")]
+            Backing::MacosAlias { rx, .. } => u64::try_from(*rx as usize).unwrap_or(0),
+        }
     }
 
     /// Absolute address of a GOT entry.
@@ -1553,6 +1598,9 @@ impl Image {
 pub struct EntryHandle {
     rx_base: *const u8,
     got: *mut u64,
+    /// The mapping's address for the image's zero-based layout: the GOT
+    /// carries loaded addresses on a real mapping, offsets on the RAM oracle.
+    base: u64,
     len: usize,
     code_len: usize,
 }
@@ -1571,6 +1619,21 @@ impl EntryHandle {
         unsafe { AtomicU64::from_ptr(self.got).load(Ordering::Acquire) }
     }
 
+    /// The published entry as an offset into this image's mapping: the GOT
+    /// holds the loaded address on a real backing and the offset itself on
+    /// the RAM oracle, so the mapping base is subtracted here.
+    fn entry_offset(&self) -> Result<usize, Error> {
+        let offset = self
+            .load_entry()
+            .checked_sub(self.base)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or(Error::Overflow)?;
+        if offset >= self.len {
+            return Err(Error::Truncated);
+        }
+        Ok(offset)
+    }
+
     /// Execute the published version as `extern "C" fn() -> u32` (x86-64).
     ///
     /// # Panics
@@ -1579,8 +1642,9 @@ impl EntryHandle {
     /// bug, since every published address is a slot this image allocated.
     #[must_use]
     pub fn call_x86_64(&self) -> u32 {
-        let addr = usize::try_from(self.load_entry()).expect("entry fits usize");
-        assert!(addr < self.len, "the published entry left the mapping");
+        let addr = self
+            .entry_offset()
+            .expect("the published entry lies in the mapping");
         // SAFETY: the address is inside the mapping and holds a complete
         // function (the release store publishes only fully written slots).
         let code =
@@ -1606,8 +1670,9 @@ impl EntryHandle {
     /// bug, since every published address is a slot this image allocated.
     #[must_use]
     pub fn call_aarch64(&self) -> u32 {
-        let addr = usize::try_from(self.load_entry()).expect("entry fits usize");
-        assert!(addr < self.len, "the published entry left the mapping");
+        let addr = self
+            .entry_offset()
+            .expect("the published entry lies in the mapping");
         // SAFETY: the address is inside the mapping and holds a complete
         // function (the release store publishes only fully written slots).
         let code =
@@ -1634,8 +1699,9 @@ impl EntryHandle {
     /// bug, since every published address is a slot this image allocated.
     #[must_use]
     pub fn call_x86_64_words(&self, a: u64, b: u64) -> u64 {
-        let addr = usize::try_from(self.load_entry()).expect("entry fits usize");
-        assert!(addr < self.len, "the published entry left the mapping");
+        let addr = self
+            .entry_offset()
+            .expect("the published entry lies in the mapping");
         // SAFETY: the address is inside the mapping and holds a complete
         // function (the release store publishes only fully written slots).
         let code =
@@ -1663,8 +1729,9 @@ impl EntryHandle {
     /// bug, since every published address is a slot this image allocated.
     #[must_use]
     pub fn call_aarch64_words(&self, a: u64, b: u64) -> u64 {
-        let addr = usize::try_from(self.load_entry()).expect("entry fits usize");
-        assert!(addr < self.len, "the published entry left the mapping");
+        let addr = self
+            .entry_offset()
+            .expect("the published entry lies in the mapping");
         // SAFETY: the address is inside the mapping and holds a complete
         // function (the release store publishes only fully written slots).
         let code =
@@ -1687,7 +1754,7 @@ impl EntryHandle {
     /// Returns [`Error::Truncated`] when the published entry leaves the
     /// mapping.
     pub fn code(&self) -> Result<&[u8], Error> {
-        let addr = usize::try_from(self.load_entry()).map_err(|_| Error::Overflow)?;
+        let addr = self.entry_offset()?;
         if addr
             .checked_add(self.code_len)
             .is_none_or(|end| end > self.len)
