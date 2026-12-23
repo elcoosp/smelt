@@ -10,6 +10,11 @@ description = "SMELT-CORE's peregrine image runtime crate (§2.5, W16): the Linu
 [dependencies]
 smelt-cas = { path = "../smelt-cas" }
 
+# The executing process's stock panic symbol resolves through dyld on macOS
+# (dlsym/RTLD_DEFAULT); no other lane uses libc from this crate.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 smelt-driver = { path = "../smelt-driver" }
 

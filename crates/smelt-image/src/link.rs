@@ -119,39 +119,183 @@ pub fn bind_stock_panic(image: &mut Image) -> Result<(), LinkError> {
 /// unwind region is shorter than the FDE head the registration patches,
 /// and the image's own error when the symbol is unbound.
 pub fn register_ingot_unwind(image: &Image, ingot: &Ingot) -> Result<(), LinkError> {
-    let Some(register) = frame_registrar() else {
-        return Err(LinkError::Missing(
-            "the D-08 frame registration has no linkage on this lane (the W18 lanes \
-             stay feature-gated)"
-                .to_owned(),
-        ));
-    };
     let handle = image
         .entry_handle(ingot.header().symbol)
         .map_err(LinkError::from)?;
     let real_slot = u64::try_from(handle.code().map_err(LinkError::from)?.as_ptr() as usize)
         .map_err(|_| LinkError::Integrity("the slot address exceeds a u64".to_owned()))?;
-    let mut chain = ingot.unwind().to_vec();
-    // The FDE head the registration patches: length(4) + CIE pointer(4)
-    // + pc_begin(8) — the placeholder the composer reserves at [24..32].
-    if chain.len() < 32 {
-        return Err(LinkError::Integrity(
+    let chain = ingot.unwind();
+    // The FDE's pc_begin field and the CIE's pointer encoding: the head is
+    // parsed, never assumed, so both the absptr x86-64 chain and the
+    // pcrel|sdata8 AArch64 chain patch at their own shape.
+    let (pc_field, encoding) = fde_pc_field(chain).ok_or_else(|| {
+        LinkError::Integrity(
             "the linked body's unwind region carries no FDE head to register".to_owned(),
-        ));
-    }
-    chain[24..32].copy_from_slice(&real_slot.to_le_bytes());
+        )
+    })?;
     // The registration buffer must outlive every unwind through the frame:
     // leaked by design (the image's own reservation is the same lifetime).
     let words = chain.len().div_ceil(8);
     let mut storage = vec![0_u8; words * 8];
-    storage[..chain.len()].copy_from_slice(&chain);
+    storage[..chain.len()].copy_from_slice(chain);
+    let field_addr =
+        u64::try_from(storage.as_ptr() as usize)
+            .map_err(|_| LinkError::Integrity("the chain address exceeds a u64".to_owned()))?
+            .checked_add(u64::try_from(pc_field).map_err(|_| {
+                LinkError::Integrity("the FDE pc field offset overflows".to_owned())
+            })?)
+            .ok_or_else(|| LinkError::Integrity("the FDE pc field address overflows".to_owned()))?;
+    let field = storage
+        .get_mut(pc_field..)
+        .ok_or_else(|| LinkError::Integrity("the FDE pc field leaves the chain".to_owned()))?;
+    match (encoding & 0x70, encoding & 0x0F) {
+        // DW_EH_PE_pcrel | DW_EH_PE_sdata8 (the AArch64 chain's wide form:
+        // the registered buffer is not guaranteed within sdata4 of the
+        // JIT code, and libunwind reads the 8-byte encoding).
+        (0x10, 0x0C) => {
+            let disp = real_slot.wrapping_sub(field_addr).cast_signed();
+            let target = field
+                .get_mut(..8)
+                .ok_or_else(|| LinkError::Integrity("the FDE pc field is short".to_owned()))?;
+            target.copy_from_slice(&disp.to_le_bytes());
+        }
+        // DW_EH_PE_absptr (the x86-64 chain's encoding).
+        (0x00, 0x00) => {
+            let target = field
+                .get_mut(..8)
+                .ok_or_else(|| LinkError::Integrity("the FDE pc field is short".to_owned()))?;
+            target.copy_from_slice(&real_slot.to_le_bytes());
+        }
+        _ => {
+            return Err(LinkError::Integrity(
+                "the FDE's pointer encoding has no registration patch".to_owned(),
+            ));
+        }
+    }
     let leaked: &'static [u8] = Box::leak(storage.into_boxed_slice());
-    // SAFETY: `leaked` is the composed chain's exact bytes, live for the
-    // process's lifetime; `__register_frame` reads one FDE/CIE chain
-    // beginning at the pointer and stores the frame into the unwinder's
-    // global table.
-    unsafe { register(leaked.as_ptr()) };
-    Ok(())
+    register_chain(leaked)
+}
+
+/// Register one leaked FDE chain with the executing process's unwinder.
+/// macOS's `__register_frame` takes a pointer to a single FDE (the SDK's
+/// contract: "The FDE must use pc-rel addressing"), so the chain's FDE is
+/// located; libgcc's Linux entry takes the `.eh_frame` section start and
+/// walks to the terminator.
+fn register_chain(chain: &'static [u8]) -> Result<(), LinkError> {
+    #[cfg(target_os = "macos")]
+    {
+        let (pc_field, _) = fde_pc_field(chain).ok_or_else(|| {
+            LinkError::Integrity("the chain carries no FDE to register".to_owned())
+        })?;
+        let fde = pc_field
+            .checked_sub(8)
+            .ok_or_else(|| LinkError::Integrity("the FDE head underflows".to_owned()))?;
+        // SAFETY: the FDE begins inside `chain`, which is leaked for the
+        // process's lifetime; `__register_frame` retains the pointer and
+        // reads the FDE/CIE records it names.
+        unsafe { __register_frame(chain.as_ptr().add(fde)) };
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `chain` is leaked for the process's lifetime; the Linux
+        // entry retains the section pointer and walks to the terminator.
+        unsafe { __register_frame(chain.as_ptr()) };
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = chain;
+        Err(LinkError::Missing(
+            "the D-08 frame registration has no linkage on this lane".to_owned(),
+        ))
+    }
+}
+
+/// The offset of the FDE's `pc_begin` field inside a composed chain and the
+/// CIE's pointer encoding. The walk reads the CIE length, checks the zero id
+/// and version 1, skips the augmentation string's data (only the `zR` shape
+/// this crate composes and the empty augmentation), then lands on the FDE
+/// head: length(4) + CIE pointer(4) + `pc_begin`.
+fn fde_pc_field(chain: &[u8]) -> Option<(usize, u8)> {
+    let cie_len = usize::try_from(read_u32(chain, 0)?).ok()?;
+    let cie_end = 4_usize.checked_add(cie_len)?;
+    if read_u32(chain, 4)? != 0 || *chain.get(8)? != 1 {
+        return None;
+    }
+    let mut at = 9_usize;
+    let aug_start = at;
+    while *chain.get(at)? != 0 {
+        at = at.checked_add(1)?;
+    }
+    let augmentation = chain.get(aug_start..at)?;
+    at = at.checked_add(1)?;
+    skip_uleb(chain, &mut at)?; // code_alignment_factor
+    skip_sleb(chain, &mut at)?; // data_alignment_factor
+    at = at.checked_add(1)?; // return_address_register (version 1)
+    let mut encoding = 0_u8;
+    if augmentation.first() == Some(&b'z') {
+        let aug_len = usize::try_from(uleb(chain, &mut at)?).ok()?;
+        let aug_end = at.checked_add(aug_len)?;
+        for &letter in augmentation.get(1..)? {
+            match letter {
+                b'R' => {
+                    encoding = *chain.get(at)?;
+                    at = at.checked_add(1)?;
+                }
+                b'L' => at = at.checked_add(1)?,
+                b'S' => {}
+                _ => return None,
+            }
+        }
+        if at != aug_end {
+            return None;
+        }
+    }
+    if read_u32(chain, cie_end)? == 0 {
+        return None;
+    }
+    Some((cie_end.checked_add(8)?, encoding))
+}
+
+/// The little-endian u32 at `at`, or `None` when the slice ends first.
+fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let end = at.checked_add(4)?;
+    bytes.get(at..end)?.try_into().ok().map(u32::from_le_bytes)
+}
+
+/// Read one ULEB128 at `at`, advancing it.
+fn uleb(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let mut result = 0_u64;
+    let mut shift = 0_u32;
+    loop {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        result |= u64::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Some(result);
+        }
+        shift = shift.checked_add(7)?;
+        if shift >= 64 {
+            return None;
+        }
+    }
+}
+
+/// Skip one ULEB128 at `at`.
+fn skip_uleb(bytes: &[u8], at: &mut usize) -> Option<()> {
+    uleb(bytes, at).map(|_| ())
+}
+
+/// Skip one SLEB128 at `at`.
+fn skip_sleb(bytes: &[u8], at: &mut usize) -> Option<()> {
+    loop {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        if byte & 0x80 == 0 {
+            return Some(());
+        }
+    }
 }
 
 /// The stock panic body's address in this process (the mangled-name
@@ -159,12 +303,23 @@ pub fn register_ingot_unwind(image: &Image, ingot: &Ingot) -> Result<(), LinkErr
 /// `core::panicking::panic`'s — message pointer, message length, and the
 /// `Location` record the emitter's `.data.rel.ro` layout mirrors).
 fn stock_panic_address() -> Option<u64> {
-    // The lane const keeps the None return syntactically live on every
-    // lane (the linkage itself is lane-pinned, §6's honesty): a lane that
-    // carries the stock linkage answers its address, every other lane the
-    // honest miss the caller degrades on.
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return None;
+    #[cfg(target_os = "macos")]
+    {
+        // The v0 mangled name is a property of the linked std build (its
+        // crate disambiguator hashes the whole graph), not of this crate:
+        // the build script finds the symbol in the target's own libstd
+        // dylib and the executing process resolves it through dyld.
+        let name = option_env!("SMELT_STOCK_PANIC_SYMBOL")?;
+        let name = std::ffi::CString::new(name).ok()?;
+        // SAFETY: RTLD_DEFAULT asks dyld for the already-loaded image that
+        // exports the name; the C string is NUL-terminated and outlives
+        // the call.
+        let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        if address.is_null() {
+            None
+        } else {
+            Some(address as usize as u64)
+        }
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
@@ -184,32 +339,22 @@ fn stock_panic_address() -> Option<u64> {
             stock_panic;
         Some(pointer as *const () as usize as u64)
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))))]
     {
         None
     }
 }
 
-/// The D-08 host seam: the unwinder's frame registration entry point, as
-/// the executing process's own linkage carries it.
-fn frame_registrar() -> Option<unsafe extern "C" fn(*const u8)> {
-    // The same lane const as `stock_panic_address`: the D-08 registration
-    // entry is the executing process's own linkage, present on the Linux
-    // x86-64 lane, the honest miss elsewhere.
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return None;
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        unsafe extern "C" {
-            fn __register_frame(begin: *const u8);
-        }
-        Some(__register_frame)
-    }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    {
-        None
-    }
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    /// libgcc's `.eh_frame` registration: the section start.
+    fn __register_frame(begin: *const u8);
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    /// libunwind's single-FDE registration (the SDK's contract).
+    fn __register_frame(fde: *const u8);
 }
 
 /// The §2.5.3 patching dialect this host executes (§6's lane honesty, the

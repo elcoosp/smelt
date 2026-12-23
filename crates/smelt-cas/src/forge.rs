@@ -1265,10 +1265,11 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
                 words * 4
             }
             Op::Check | Op::RodataRef => 12, // SUBS + B.LT + BRK / ADRP+ADD+MOV
-            Op::Call => 56, // four save pairs + two arg moves + the 12-byte trampoline span + four restore pairs + result move
-            // PanicCall: the message pointer move, the length MOVZ+MOVK,
-            // the Location pointer move, and the 12-byte trampoline span.
-            Op::PanicCall => 28,
+            Op::Call => 64, // five save pairs (x29/x30 + x2–x9) + two arg moves + the 12-byte trampoline span + five restore pairs + result move
+            // PanicCall: the x29/x30 save pair, the message pointer move,
+            // the length MOVZ+MOVK, the Location pointer move, and the
+            // 12-byte trampoline span.
+            Op::PanicCall => 32,
         },
         Target::LinuxX86_64 => match op {
             Op::Nop => 1,
@@ -1535,17 +1536,24 @@ fn encode_aarch64_control(
             // The allocatable set is x2–x9, all caller-saved under AAPCS64:
             // a forged callee is free to clobber them, so a caller value
             // held across the call must be preserved here (the AArch64
-            // twin of the W55 x86-64 r8–r11 fix). Four `stp` pairs push
-            // 64 bytes (sp stays 16-aligned), the call runs, four `ldp`
-            // pairs pop them, and only then does the result move (dst may
-            // be one of the restored registers, and the call redefines it).
+            // twin of the W55 x86-64 r8–r11 fix). x30 is caller-saved too,
+            // and a forged body has no frame of its own to spill it: the
+            // trampoline is that frame, so the link register rides the same
+            // save set. Without it a NON-LEAF forged body (the chained
+            // mix) loses its return address at its first call and its
+            // final `ret x30` re-enters the last trampoline. Five `stp`
+            // pairs push 80 bytes (sp stays 16-aligned), the call runs,
+            // five `ldp` pairs pop them in reverse, and only then does the
+            // result move (dst may be one of the restored registers, and
+            // the call redefines it).
+            out.push(0xA9BF_7BFD); // stp x29, x30, [sp, #-16]!
             out.push(0xA9BF_0FE2); // stp x2, x3, [sp, #-16]!
             out.push(0xA9BF_17E4); // stp x4, x5, [sp, #-16]!
             out.push(0xA9BF_1FE6); // stp x6, x7, [sp, #-16]!
             out.push(0xA9BF_27E8); // stp x8, x9, [sp, #-16]!
             out.push(0xAA00_0000 | (reg(inst.a) << 16) | (31 << 5));
             out.push(0xAA00_0000 | (reg(inst.b) << 16) | (31 << 5) | 1);
-            let span = u32::try_from(offset).map_err(|_| Error::Overflow)? + 24;
+            let span = u32::try_from(offset).map_err(|_| Error::Overflow)? + 28;
             out.push(0xD503_201F);
             out.push(0xD503_201F);
             out.push(0xD503_201F);
@@ -1553,6 +1561,7 @@ fn encode_aarch64_control(
             out.push(0xA8C1_1FE6); // ldp x6, x7, [sp], #16
             out.push(0xA8C1_17E4); // ldp x4, x5, [sp], #16
             out.push(0xA8C1_0FE2); // ldp x2, x3, [sp], #16
+            out.push(0xA8C1_7BFD); // ldp x29, x30, [sp], #16
             out.push(0xAA00_0000 | (31 << 5) | reg(inst.dst));
             Ok(Some(Reloc::new(span, RelocKind::AdrpLdrGot, inst.imm)))
         }
@@ -1601,18 +1610,23 @@ fn encode_aarch64_control(
             Ok(Some(Reloc::new(site, RelocKind::RodataPtr, inst.imm)))
         }
         Op::PanicCall => {
-            // The W53 diverging call to the stock panic body: the message
-            // pointer into x0, the message length into x1 (MOVZ+MOVK, one
-            // fixed two-word form for the plan's message lengths), the
-            // Location pointer into x2, then the §2.5.3 trampoline span the
-            // GotIndirectCall relocation resolves through the foreign
-            // symbol's GOT entry. No result move — the call never returns.
+            // The W53 diverging call to the stock panic body: x29/x30 first,
+            // the message pointer into x0, the message length into x1
+            // (MOVZ+MOVK, one fixed two-word form for the plan's message
+            // lengths), the Location pointer into x2, then the §2.5.3
+            // trampoline span the GotIndirectCall relocation resolves
+            // through the foreign symbol's GOT entry. No result move and no
+            // restore pair — the call never returns. The pushed pair is the
+            // frame the registered CFI reads at the call's return address:
+            // the `blr` overwrites x30, so the caller's link register must
+            // sit in a stack slot for the unwind through this body.
+            out.push(0xA9BF_7BFD); // stp x29, x30, [sp, #-16]!
             out.push(0xAA00_0000 | (reg(inst.a) << 16) | (31 << 5)); // mov x0, msg
             let len = u32::try_from(inst.imm).unwrap_or(u32::MAX);
             out.push(0xD280_0000 | ((len & 0xFFFF) << 5) | 1); // movz x1, len
             out.push(0xF2A0_0000 | ((len >> 16) << 5) | 1); // movk x1, len>>16
             out.push(0xAA00_0000 | (reg(inst.b) << 16) | (31 << 5) | 2); // mov x2, loc
-            let span = u32::try_from(offset).map_err(|_| Error::Overflow)? + 16;
+            let span = u32::try_from(offset).map_err(|_| Error::Overflow)? + 20;
             out.push(0xD503_201F);
             out.push(0xD503_201F);
             out.push(0xD503_201F);
@@ -2113,7 +2127,7 @@ pub fn emit(
             for word in &words {
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
-            build_ingot(key, symbol, &bytes, relocs, body)
+            build_ingot(key, symbol, &bytes, relocs, body, target)
         }
         Target::LinuxX86_64 => {
             // W53: the SysV prologue (the four callee-saved pushes the
@@ -2128,7 +2142,7 @@ pub fn emit(
                 }
                 offset += u64::try_from(inst_bytes(inst, target)).unwrap_or(0);
             }
-            build_ingot(key, symbol, &bytes, relocs, body)
+            build_ingot(key, symbol, &bytes, relocs, body, target)
         }
     }
 }
@@ -2203,16 +2217,176 @@ fn x86_64_prologue(prologue_words: usize, alloc: &Alloc) -> Vec<u8> {
     bytes
 }
 
+/// The CFI chain the W53 unwinding rides, in the target's own dialect: the
+/// x86-64 prologue-frame chain (below), or the `AArch64` chain whose CIE is
+/// clang's `zR` shape (`pcrel|sdata8`) and whose FDE describes the trampoline
+/// frames at the exact return addresses a panic can unwind from.
+///
+/// The frame address is a zero placeholder the executor patches at
+/// registration time (it cannot ride CAS bytes under ASLR — the D-08
+/// composer's own contract).
+#[must_use]
+fn compose_cfi_chain(body: &Body, code_len: u64, target: Target) -> Vec<u8> {
+    match target {
+        Target::LinuxX86_64 => {
+            let prologue_bytes = 6 + 3 * usize::try_from(body.arity()).unwrap_or(0);
+            let prologue_len = u8::try_from(prologue_bytes).unwrap_or(u8::MAX);
+            compose_cfi_chain_x86_64(code_len, prologue_len)
+        }
+        Target::AppleSilicon | Target::LinuxArm64 => compose_cfi_chain_aarch64(body, code_len),
+    }
+}
+
+/// The `AArch64` CFI chain: a version-1 CIE with the `zR` augmentation and
+/// `DW_EH_PE_pcrel | DW_EH_PE_sdata4` FDE encoding (the dialect
+/// `__register_frame` documents on macOS: "The FDE must use pc-rel
+/// addressing"), the initial rule `CFA = sp + 0` (the forged body opens no
+/// frame), and one FDE whose rules track the two trampoline shapes at the
+/// pcs an unwind can name:
+///
+/// - a [`Op::Call`](crate::forge::Op::Call) pushes 80 bytes before its
+///   `blr`; the return address (the trampoline's first restore) sees
+///   `CFA = sp + 80` with x30 at `CFA - 8` and x29 at `CFA - 16`, and the
+///   state returns to the entry frame once the restores complete;
+/// - a [`Op::PanicCall`](crate::forge::Op::PanicCall) pushes 16 bytes and
+///   never returns; its return address sees `CFA = sp + 16` with the same
+///   two rules, and the next block restores the entry state.
+#[must_use]
+fn compose_cfi_chain_aarch64(body: &Body, code_len: u64) -> Vec<u8> {
+    // One CFI event at a byte offset: enter a pushed trampoline frame
+    // (the pushed byte count), or return to the entry frame.
+    enum Event {
+        Pushed(u32),
+        Restored,
+    }
+    let prologue_words = usize::try_from(body.arity()).unwrap_or(0).min(MAX_ARGS);
+    let block_starts = layout_starts(body, Target::LinuxArm64, prologue_words);
+    let mut events: Vec<(u64, Event)> = Vec::new();
+    let mut offset = u64::try_from(prologue_words).unwrap_or(0) * 4;
+    for inst in body.insts() {
+        match inst.op_enum() {
+            Some(Op::Call) => {
+                // The rules take effect at the call and describe its return
+                // address (span + the 12-byte trampoline); the restore rules
+                // take effect once the five pairs have popped.
+                events.push((offset, Event::Pushed(80)));
+                events.push((offset + 60, Event::Restored));
+            }
+            Some(Op::PanicCall) => {
+                events.push((offset, Event::Pushed(16)));
+                if let Some((_, &start)) = block_starts.range(inst.block.saturating_add(1)..).next()
+                {
+                    // One byte before the next block: the advance lands
+                    // strictly before its pc, so the restore row applies
+                    // there (a row at exactly the pc is never parsed).
+                    events.push((start.saturating_sub(1), Event::Restored));
+                }
+            }
+            _ => {}
+        }
+        offset += u64::try_from(inst_bytes(inst, Target::LinuxArm64)).unwrap_or(0);
+    }
+    events.sort_by_key(|(at, _)| *at);
+
+    let cie = aarch64_cie();
+
+    let mut cfi: Vec<u8> = Vec::new();
+    let mut cursor = 0_u64;
+    let advance = |out: &mut Vec<u8>, from: u64, to: u64| {
+        let delta = to.saturating_sub(from);
+        if delta == 0 {
+            return;
+        }
+        if delta < 0x40 {
+            out.push(0x40 | u8::try_from(delta).unwrap_or(0x3F));
+        } else if delta <= 0xFF {
+            out.push(0x02); // DW_CFA_advance_loc1
+            out.push(u8::try_from(delta).unwrap_or(0xFF));
+        } else if delta <= 0xFFFF {
+            out.push(0x03); // DW_CFA_advance_loc2
+            out.extend_from_slice(&u16::try_from(delta).unwrap_or(u16::MAX).to_le_bytes());
+        } else {
+            out.push(0x04); // DW_CFA_advance_loc4
+            out.extend_from_slice(&u32::try_from(delta).unwrap_or(u32::MAX).to_le_bytes());
+        }
+    };
+    for (at, event) in events {
+        advance(&mut cfi, cursor, at);
+        cursor = at;
+        match event {
+            Event::Pushed(bytes) => {
+                // DW_CFA_def_cfa_offset, then the x30/x29 save slots.
+                cfi.push(0x0E);
+                cfi.push(u8::try_from(bytes).unwrap_or(0xFF));
+                cfi.push(0x80 | 0x1E); // DW_CFA_offset x30
+                cfi.push(1); // CFA - 8
+                cfi.push(0x80 | 0x1D); // DW_CFA_offset x29
+                cfi.push(2); // CFA - 16
+            }
+            Event::Restored => {
+                cfi.push(0x0E); // DW_CFA_def_cfa_offset
+                cfi.push(0);
+                cfi.push(0x08); // DW_CFA_same_value x30
+                cfi.push(30);
+                cfi.push(0x08); // DW_CFA_same_value x29
+                cfi.push(29);
+            }
+        }
+    }
+    while cfi.len() % 4 != 0 {
+        cfi.push(0x00);
+    }
+
+    let fde_start = cie.len();
+    let fde_content = u32::try_from(4 + 8 + 8 + 1 + cfi.len()).expect("the FDE head fits u32");
+    let mut chain = cie;
+    chain.extend_from_slice(&fde_content.to_le_bytes());
+    // cie_ptr is the distance from its own field to the CIE start.
+    chain.extend_from_slice(
+        &u32::try_from(fde_start + 4)
+            .expect("the CIE offset fits u32")
+            .to_le_bytes(),
+    );
+    chain.extend_from_slice(&0_i64.to_le_bytes()); // pc_begin: pcrel placeholder
+    chain.extend_from_slice(&code_len.to_le_bytes());
+    chain.push(0); // FDE augmentation data length
+    chain.extend_from_slice(&cfi);
+    chain.extend_from_slice(&0_u32.to_le_bytes()); // the section terminator
+    chain
+}
+
+/// The `AArch64` CIE: length, zero id, version 1, the `zR` augmentation,
+/// code alignment 1, data alignment minus eight, return address x30, one
+/// augmentation byte naming the FDE encoding (`pcrel|sdata8`), then the
+/// initial rule `CFA = sp + 0`.
+#[must_use]
+fn aarch64_cie() -> Vec<u8> {
+    let mut cie: Vec<u8> = vec![
+        0, 0, 0, 0, // length placeholder
+        0, 0, 0, 0,    // CIE id: zero distinguishes a CIE
+        0x01, // version
+        b'z', b'R', 0,    // augmentation: zR
+        0x01, // code_alignment_factor
+        0x78, // data_alignment_factor (sleb128 -8)
+        0x1E, // return_address_register: x30
+        0x01, // augmentation data length
+        0x1C, // DW_EH_PE_pcrel | DW_EH_PE_sdata8
+        0x0C, 0x1F, 0x00, // DW_CFA_def_cfa sp(31), 0
+    ];
+    while cie.len() % 4 != 0 {
+        cie.push(0x00); // DW_CFA_nop padding
+    }
+    let content = u32::try_from(cie.len() - 4).expect("the CIE head fits u32");
+    cie[0..4].copy_from_slice(&content.to_le_bytes());
+    cie
+}
 /// The x86-64 CFI chain the W53 unwinding rides: one CIE whose initial
 /// rule names the forged prologue's steady-state CFA (rsp + 48 — the four
 /// callee-saved pushes plus the call sites' alignment push) and one FDE
 /// whose rules place the prologue's save slots (`rbx`/`rbp`/`r12`/`r13`, then the
-/// return address) after the prologue's length. The frame address is a
-/// zero placeholder the executor patches at registration time (the
-/// absptr cannot ride CAS bytes under ASLR — the D-08 composer's own
-/// contract).
+/// return address) after the prologue's length.
 #[must_use]
-fn compose_cfi_chain(code_len: u64, prologue_len: u8) -> Vec<u8> {
+fn compose_cfi_chain_x86_64(code_len: u64, prologue_len: u8) -> Vec<u8> {
     let mut cie: Vec<u8> = vec![
         0, 0, 0, 0, // length placeholder
         0, 0, 0, 0,    // CIE_id: zero distinguishes a CIE
@@ -2266,6 +2440,7 @@ fn build_ingot(
     code: &[u8],
     mut relocs: Vec<Reloc>,
     body: &Body,
+    target: Target,
 ) -> Result<Ingot, Error> {
     relocs.extend_from_slice(body.data_relocs());
     relocs.sort_by_key(|reloc| reloc.code_off);
@@ -2273,15 +2448,13 @@ fn build_ingot(
     builder.symbol(symbol);
     builder.code(code);
     builder.rodata(body.rodata());
-    // The unwind region: the x86-64 lane composes the forged prologue's
-    // CFI (the unwinding the W53 panic edge rides); the AArch64 lane's
-    // unwinding stays the macOS compact-unwind lane's (the standing
-    // not-run).
-    let prologue_bytes = 6 + 3 * usize::try_from(body.arity()).unwrap_or(0);
-    let prologue_len = u8::try_from(prologue_bytes).unwrap_or(u8::MAX);
+    // The unwind region: the target's own CFI chain (the x86-64 prologue
+    // frame, or the AArch64 trampoline-frame rules the macOS `zR` dialect
+    // registers).
     builder.unwind(&compose_cfi_chain(
+        body,
         u64::try_from(code.len()).unwrap_or(0),
-        prologue_len,
+        target,
     ));
     for reloc in &relocs {
         builder.reloc(*reloc);

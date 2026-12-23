@@ -475,6 +475,7 @@ dependencies = [
 name = "smelt-image"
 version = "1.0.0"
 dependencies = [
+ "libc",
  "smelt-cas",
  "smelt-driver",
 ]
