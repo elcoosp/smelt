@@ -198,6 +198,10 @@ fn register_chain(chain: &'static [u8]) -> Result<(), LinkError> {
     }
     #[cfg(target_os = "linux")]
     {
+        // Validate the head before libgcc walks it: a malformed chain is
+        // refused here, never handed to the unwinder.
+        fde_pc_field(chain)
+            .ok_or_else(|| LinkError::Integrity("the chain carries no FDE".to_owned()))?;
         // SAFETY: `chain` is leaked for the process's lifetime; the Linux
         // entry retains the section pointer and walks to the terminator.
         unsafe { __register_frame(chain.as_ptr()) };
@@ -337,7 +341,10 @@ fn stock_panic_address() -> Option<u64> {
         }
         let pointer: unsafe extern "Rust" fn(*const u8, usize, *const StockLocation) -> ! =
             stock_panic;
-        Some(pointer as *const () as usize as u64)
+        let address = pointer as *const () as usize as u64;
+        // A null linkage is the honest miss; the branch keeps the row
+        // fallible on this lane too.
+        (address != 0).then_some(address)
     }
     #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))))]
     {
