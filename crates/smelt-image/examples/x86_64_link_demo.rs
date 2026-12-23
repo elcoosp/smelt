@@ -120,7 +120,7 @@ fn main() {
         return;
     };
     let started = Instant::now();
-    link_crate_ingots(&store, &mut image, "demo-x86").expect("the demo crate links");
+    let link = link_crate_ingots(&store, &mut image, "demo-x86").expect("the demo crate links");
     let elapsed = started.elapsed();
 
     // Every body executes through its GOT entry, each shape answering its
@@ -143,7 +143,7 @@ fn main() {
          the §5 W19 x86-64 dialect in {} ms ({per_fn_ns} ns/fn) against the \
          §4.1 derivation ~120 ns/fn; every body executed through the GOT \
          (CALL rel32 callers and MOV RIP-relative rodata bodies included)",
-        FN_COUNT,
+        link.bindings.len(),
         elapsed.as_millis(),
     );
 
