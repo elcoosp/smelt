@@ -549,7 +549,11 @@ pub mod aarch64 {
         // Two's-complement page offset, mirroring the plan's signed shift.
         let imm = (target & !0xFFF).wrapping_sub(pc & !0xFFF) >> 12;
         let lo = u32::try_from(imm & 3).unwrap_or(0);
-        let hi = u32::try_from((imm >> 2) & 0x7FFF).unwrap_or(0);
+        // The immediate is 21 bits: immlo is 2, immhi is 19 (bits 23:5).
+        // Masking with 0x7FFF dropped the top four bits, so a target more
+        // than 64 MiB (16 384 pages) from the pc encoded the wrong page —
+        // the W55 chained-add crash read the GOT through page 0.
+        let hi = u32::try_from((imm >> 2) & 0x7FFFF).unwrap_or(0);
         (1 << 31) | (lo << 29) | (0b10000 << 24) | (hi << 5) | rd
     }
 

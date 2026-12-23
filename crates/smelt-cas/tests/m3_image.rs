@@ -97,6 +97,11 @@ fn aarch64_encoders_match_the_plan_base_words() {
     // (0x40000000&!0xfff))>>12 = 1; lo=1, hi=0 ⇒ 0x90000000 | (1<<29) = 0x20000000
     // | base ⇒ 0xB0000000.
     assert_eq!(aarch64::adrp(0, 0x4000_0000, 0x4000_1000), 0xB000_0000);
+    // The 21-bit immediate, not 15 bits: a target far from the pc (the dev
+    // plan's GOT at 0x6000_0000 from a slot near zero) keeps its high
+    // immhi bits. A 0x7FFF mask encoded page 0 here and the W55 chained
+    // add crashed on the GOT read.
+    assert_eq!(aarch64::adrp(16, 0x2A0, 0x6000_0010), 0x9030_0010);
 
     // ADD imm: 0x9100_0000|(imm12<<10)|(rn<<5)|rd — rd=0,rn=1,imm12=0x42.
     assert_eq!(
