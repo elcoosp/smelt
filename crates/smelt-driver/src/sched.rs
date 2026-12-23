@@ -242,11 +242,15 @@ pub struct PollLatencyRow {
 
 /// The poll row over a trace's FE-boundary commits: the nearest-rank
 /// p50/p99 across the poll-boundary commits, the sample count, and the
-/// harvest-boundary count. `None` when no metadata committed mid-flight —
-/// an honest absence (the build resolved every front-end at its outcome
-/// harvest, so the cadence never gated a dependent).
+/// harvest-boundary count. `None` when no metadata commit was observed at
+/// all; a row with zero samples is the honest harvest-only answer (every
+/// front-end resolved at its outcome harvest, so the cadence never gated a
+/// dependent) and still carries the harvest count.
 #[must_use]
 pub fn poll_latency_row(trace: &SchedTrace) -> Option<PollLatencyRow> {
+    if trace.poll_commits.is_empty() {
+        return None;
+    }
     let mut poll_us: Vec<u64> = trace
         .poll_commits
         .iter()
@@ -259,7 +263,9 @@ pub fn poll_latency_row(trace: &SchedTrace) -> Option<PollLatencyRow> {
         .filter(|commit| commit.boundary == PollBoundary::Harvest)
         .count();
     poll_us.sort_unstable();
-    let p50 = *poll_us.get(poll_us.len() / 2)?;
+    // Zero samples (a harvest-only trace) reports zero percentiles: there
+    // is no poll-induced latency to summarize.
+    let p50 = poll_us.get(poll_us.len() / 2).copied().unwrap_or(0);
     let p99 = poll_us.last().copied().unwrap_or(p50);
     Some(PollLatencyRow {
         p50_us: p50,
