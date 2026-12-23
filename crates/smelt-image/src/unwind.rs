@@ -92,7 +92,11 @@ unsafe extern "C" {
     fn _Unwind_Find_FDE(pc: *const u8, bases: *mut EhBases) -> *const u8;
 }
 
-/// Whether this host carries the D-08 Linux registration seam.
+/// Whether this host carries the D-08 registration seam. The SDK's
+/// `unwind.h` declares `__register_frame` / `_Unwind_Find_FDE` on macOS,
+/// but a probe shows the macOS unwinder does not resolve a chain registered
+/// for a JIT mapping (it answers null), so the seam stays Linux-only; macOS
+/// publishes through the composed `__unwind_info` section instead.
 #[must_use]
 pub fn d08_registration_available() -> bool {
     cfg!(target_os = "linux")

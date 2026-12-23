@@ -1325,7 +1325,7 @@ impl Image {
                     &[
                         aarch64::adrp(16, site, got_addr),
                         aarch64::ldr(16, 16, u32::try_from((got_addr & 0xFFF) / 8).unwrap_or(0)),
-                        aarch64::br(16),
+                        aarch64::blr(16),
                     ],
                 )
             }

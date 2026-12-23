@@ -1265,7 +1265,7 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
                 words * 4
             }
             Op::Check | Op::RodataRef => 12, // SUBS + B.LT + BRK / ADRP+ADD+MOV
-            Op::Call => 24, // two arg moves + the 12-byte trampoline span + result move
+            Op::Call => 56, // four save pairs + two arg moves + the 12-byte trampoline span + four restore pairs + result move
             // PanicCall: the message pointer move, the length MOVZ+MOVK,
             // the Location pointer move, and the 12-byte trampoline span.
             Op::PanicCall => 28,
@@ -1531,12 +1531,28 @@ fn encode_aarch64_control(
         Op::Call => {
             // Mini-ABI: args move into x0/x1, the §2.5.3 trampoline span is
             // reserved as three nops, the result moves out of x0.
+            //
+            // The allocatable set is x2–x9, all caller-saved under AAPCS64:
+            // a forged callee is free to clobber them, so a caller value
+            // held across the call must be preserved here (the AArch64
+            // twin of the W55 x86-64 r8–r11 fix). Four `stp` pairs push
+            // 64 bytes (sp stays 16-aligned), the call runs, four `ldp`
+            // pairs pop them, and only then does the result move (dst may
+            // be one of the restored registers, and the call redefines it).
+            out.push(0xA9BF_0FE2); // stp x2, x3, [sp, #-16]!
+            out.push(0xA9BF_17E4); // stp x4, x5, [sp, #-16]!
+            out.push(0xA9BF_1FE6); // stp x6, x7, [sp, #-16]!
+            out.push(0xA9BF_27E8); // stp x8, x9, [sp, #-16]!
             out.push(0xAA00_0000 | (reg(inst.a) << 16) | (31 << 5));
             out.push(0xAA00_0000 | (reg(inst.b) << 16) | (31 << 5) | 1);
-            let span = u32::try_from(offset).map_err(|_| Error::Overflow)? + 8;
+            let span = u32::try_from(offset).map_err(|_| Error::Overflow)? + 24;
             out.push(0xD503_201F);
             out.push(0xD503_201F);
             out.push(0xD503_201F);
+            out.push(0xA8C1_27E8); // ldp x8, x9, [sp], #16
+            out.push(0xA8C1_1FE6); // ldp x6, x7, [sp], #16
+            out.push(0xA8C1_17E4); // ldp x4, x5, [sp], #16
+            out.push(0xA8C1_0FE2); // ldp x2, x3, [sp], #16
             out.push(0xAA00_0000 | (31 << 5) | reg(inst.dst));
             Ok(Some(Reloc::new(span, RelocKind::AdrpLdrGot, inst.imm)))
         }
