@@ -35,7 +35,12 @@
 //!   reads their rlibs from disk — and re-commits the pair at the CG
 //!   harvest, so the reuse vouches and the FE gates read the generation
 //!   the files carry. A bin keeps `--emit=link` (its metadata emit is an
-//!   empty file nothing gates on).
+//!   empty file nothing gates on). On the covered path (§5 W46: the
+//!   attempt's whole emit covered, the linked ingots the artifact of
+//!   record) the unit runs no stock re-invocation: its CG node is the
+//!   wave-end covered close, the coordinator's own ingot link, recorded in
+//!   the trace as a non-dispatched CG run ([`harvest_covered_unit`]) — the
+//!   lifecycle's CG half exists in the trace whatever path settled it.
 //! * **`QoS` (§2.3.6).** Slots split P/E: FE dispatches only onto P-class
 //!   slots; CG prefers E-class slots, whose worker processes lower their
 //!   own priority (`nice` + `SCHED_BATCH` on Linux,
@@ -52,8 +57,12 @@
 //!
 //! One worker process runs one compile at a time (§2.3.1), so a node's
 //! window is what the coordinator observes of that process: FE = dispatch
-//! → committed metadata, CG = dispatch → harvested rlib. With the plugin
-//! absent (`plugin = None`, no dylib beside the driver) a unit's FE and CG
+//! → committed metadata, CG = dispatch → harvested rlib. The two answers a
+//! unit can resolve without a worker carry non-dispatched rows in the same
+//! vocabulary: a reuse resolution stamps zero-length FE and CG rows
+//! ([`resolve_reuse`]), and a covered close stamps the CG row carrying the
+//! link's real span ([`harvest_covered_unit`]). With the plugin absent
+//! (`plugin = None`, no dylib beside the driver) a unit's FE and CG
 //! collapse into one stock session — the trace marks those CG runs
 //! `joint`, and the FE gate also waits for dependencies' CG, because a
 //! stock session reads dep rlibs from disk.
@@ -62,7 +71,8 @@
 //! [`SchedTrace::audit`] re-checks the plan's edges against the observed
 //! reality — FE after its dependencies' metadata, CG after its own FE, FE
 //! on P, FE tokens under the cap — and reports every `A.CG ∥ B.FE`
-//! overlap it finds. `BuildReport` carries it, so `tests/m2_sched_real.rs`
+//! overlap it finds, over dispatched stock re-invocations and covered
+//! closes alike. `BuildReport` carries it, so `tests/m2_sched_real.rs`
 //! pins the W14 acceptance: on CORPUS-50, `A.CG` overlaps `B.FE`.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -124,8 +134,9 @@ pub struct SchedRun {
     /// Microseconds to the node's commit: metadata into the arena for FE,
     /// the harvested rlib for CG.
     pub commit_us: u64,
-    /// Whether a worker process ran the node (`false` = reuse-resolved or
-    /// warm-served from a speculation record).
+    /// Whether a worker process ran the node (`false` = reuse-resolved,
+    /// warm-served from a speculation record, or the covered close — the
+    /// wave-end resolution's settle the coordinator runs itself).
     pub dispatched: bool,
     /// Whether FE and CG shared one worker session (the no-plugin mode, or
     /// a future Forge that compiles the whole unit in its attempt).
@@ -340,8 +351,10 @@ pub struct SchedAudit {
     pub violations: Vec<SchedViolation>,
     /// The `A.CG ∥ B.FE` overlaps the edge rule created: `(dependency,
     /// dependent)` slice positions where the dependent's FE started before
-    /// the dependency's CG committed. The W14 acceptance asserts this is
-    /// non-empty on CORPUS-50.
+    /// the dependency's CG committed — over dispatched stock re-invocations
+    /// and covered closes alike (the covered close's CG row carries the
+    /// wave-end settle a dispatched dependent's FE started before). The W14
+    /// acceptance asserts this is non-empty on CORPUS-50.
     pub overlaps: Vec<(usize, usize)>,
 }
 
@@ -1522,6 +1535,15 @@ fn covered_vouch(
 /// edge the run session consumes), export the binding table as the
 /// unit's artifact of record beside the rlib's would-be path, and close
 /// the unit on that record. No stock CG node ever dispatches for it.
+/// The covered close (§5 W46): one parked covered unit's artifact-of-record
+/// settle and the unit's CG run row for the trace. On this path the CG half
+/// of the §2.3.6 lifecycle is the resolution itself — the coordinator's own
+/// link, no worker, no dispatch — and the row's window is the link's real
+/// span (`dispatched = false`, the row vocabulary `resolve_reuse`'s CG
+/// answer established). The audit reads it as the dependency's CG commit in
+/// the `A.CG ∥ B.FE` overlap loop: without it a fully covered closure
+/// carried no CG rows at all and the W14 witness found no overlap to
+/// assert on.
 fn harvest_covered_unit(
     pass: &BuildPass<'_>,
     records: &mut FileStore,
@@ -1529,9 +1551,11 @@ fn harvest_covered_unit(
     position: usize,
     image: &mut Image,
     evidence: &FileStore,
+    base: &Instant,
 ) -> Result<(), DriverError> {
     let started = std::time::Instant::now();
-    let (package, name, unit_key, kind, profile) = {
+    let opened_us = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let (package, name, unit_key, kind, profile, graph_index) = {
         let unit = &slice[position];
         (
             unit.package.clone(),
@@ -1539,6 +1563,7 @@ fn harvest_covered_unit(
             unit.unit_key,
             unit.kind,
             unit.profile,
+            unit.graph_index,
         )
     };
     // The REAL image link over the plugin's evidence store: the index the
@@ -1610,6 +1635,35 @@ fn harvest_covered_unit(
     // ingot link — a stock consumer's cg_open must NOT open on it (the
     // demand propagation flips this unit to the stock path instead).
     unit.stage = Stage::Done;
+    // The covered close IS the unit's CG node on this path (§2.3.6): the
+    // CG half of the lifecycle is the artifact-of-record settle above —
+    // the image link, the CAS record, the stage flip — work the
+    // coordinator runs itself, no worker, no dispatch. The trace records
+    // it as the unit's non-dispatched CG run, the row vocabulary
+    // `resolve_reuse` established for the reuse resolution's CG answer,
+    // here carrying the link's real span. Without the row the covered
+    // flow's CG phase was invisible to the trace's audit: a fully covered
+    // closure carried no CG rows at all, the `A.CG ∥ B.FE` overlap loop
+    // found no dependency commit to compare against, and the W14 witness
+    // read `overlaps: []` on CORPUS-50 while the edge rule held (the
+    // dependent's FE dispatched at the mid-flight metadata commit, before
+    // this settle — the overlap the row now shows). The edge-rule checks
+    // are untouched: they read dispatched rows, and this one is not.
+    let settle_us = u64::try_from(base.elapsed().as_micros()).unwrap_or(u64::MAX);
+    unit.cg_run = Some(SchedRun {
+        unit: position,
+        graph_index,
+        package: unit.package.clone(),
+        name: unit.name.clone(),
+        phase: Phase::Cg,
+        class: Class::E,
+        start_us: opened_us,
+        commit_us: settle_us,
+        dispatched: false,
+        joint: false,
+        speculated: false,
+        session_wall_us: None,
+    });
     smelt_cas::stats::add_us(
         smelt_cas::stats::INGOT_LINK,
         smelt_cas::stats::elapsed_us(started.elapsed()),
@@ -1742,6 +1796,34 @@ fn map_ride_image(image: &mut Option<Image>, linked: &mut HashSet<String>, need_
     }
 }
 
+/// The stock flip (the decision loop's one-unit step): the stale
+/// ingot-link artifact (an inherited close's) is removed and the CG
+/// re-invocation becomes this generation's record. Guarded: a flipped
+/// unit never flips twice (the decision loop reads `covered ==
+/// Some(true)`). W46 completion: the flip does NOT queue the CG here —
+/// the unit rides the same gate every CG dispatch rides
+/// (`advance_unit`'s `FeCommitted` arm, `cg_open`), so a flipped unit's
+/// stock re-invocation waits for its dependencies' rlibs exactly like any
+/// stock unit. The immediate `ready_cg` push this replaces compiled a
+/// flipped unit against a producer's rlib that had not landed yet — the
+/// m8 bin shape (the app lib's re-invocation raced corelib's and rustc
+/// refused `corelib required to be available in rlib format`) and the m6
+/// audit's own `Race { unit, dep }` violation. The next gate pass queues
+/// the re-invocation when its own gate opens; the stall handler re-runs
+/// the resolution until the wave is decided.
+fn flip_covered_to_stock(pass: &BuildPass<'_>, slice: &mut [SliceUnit], position: usize) -> bool {
+    if slice[position].covered != Some(true) || slice[position].cg_queued {
+        return false;
+    }
+    if slice[position].stage == Stage::Done {
+        let ingot_link = slice[position].ingot_link_path(pass.out_dir);
+        let _ = fs::remove_file(&ingot_link);
+        slice[position].stage = Stage::FeCommitted;
+    }
+    slice[position].covered = Some(false);
+    true
+}
+
 fn resolve_covered_pending(
     pass: &BuildPass<'_>,
     records: &mut FileStore,
@@ -1773,18 +1855,8 @@ fn resolve_covered_pending(
     // The next gate pass queues the re-invocation when its own gate opens;
     // the stall handler re-runs this resolution until the wave is decided.
     let mut resolved = false;
-    let flip_to_stock = |slice: &mut [SliceUnit], position: usize| -> bool {
-        if slice[position].covered != Some(true) || slice[position].cg_queued {
-            return false;
-        }
-        if slice[position].stage == Stage::Done {
-            let ingot_link = slice[position].ingot_link_path(pass.out_dir);
-            let _ = fs::remove_file(&ingot_link);
-            slice[position].stage = Stage::FeCommitted;
-        }
-        slice[position].covered = Some(false);
-        true
-    };
+    let flip_to_stock =
+        |slice: &mut [SliceUnit], position: usize| flip_covered_to_stock(pass, slice, position);
     let need_image = parked
         .iter()
         .chain(inherited.iter())
@@ -1895,9 +1967,15 @@ fn resolve_covered_pending(
                 flipped = true;
                 break;
             };
-            if let Err(error) =
-                harvest_covered_unit(pass, records, slice, position, mapped, evidence)
-            {
+            if let Err(error) = harvest_covered_unit(
+                pass,
+                records,
+                slice,
+                position,
+                mapped,
+                evidence,
+                &state.base,
+            ) {
                 // The link refused: the unit's CG reaches outside the
                 // emitted set. The stock path takes the unit back; the
                 // next iteration re-propagates the demand to its
