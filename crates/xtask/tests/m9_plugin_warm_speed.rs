@@ -125,7 +125,9 @@ fn scratch(name: &str) -> PathBuf {
     dir.push(format!("smelt-xtask-w45-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("the scratch dir creates");
-    dir
+    // A child process resolves its cwd physically (macOS's /var →
+    // /private/var), so probe the same spelling it journals under.
+    fs::canonicalize(&dir).expect("the scratch dir resolves")
 }
 
 /// The workspace root: the driver binary and the plugin dylib land there.

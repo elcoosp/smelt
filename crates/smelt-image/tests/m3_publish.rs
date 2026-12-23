@@ -348,14 +348,19 @@ fn the_planted_publishing_bugs_are_caught() {
         "the store-before-icache reorder must surface WrongBytes (INV-09)"
     );
 
-    let unsynced = planted_sync_core_skip();
-    assert!(
-        unsynced
-            .violations
-            .iter()
-            .any(|violation| matches!(violation, Violation::SkippedSyncCore)),
-        "the skipped sync-core step must surface SkippedSyncCore"
-    );
+    // The skipped sync-core step is only a violation where the kernel
+    // carries the call: on macOS the step is not available and an honest
+    // publish journals its absence.
+    if smelt_cas::sync_core_pipelines() {
+        let unsynced = planted_sync_core_skip();
+        assert!(
+            unsynced
+                .violations
+                .iter()
+                .any(|violation| matches!(violation, Violation::SkippedSyncCore)),
+            "the skipped sync-core step must surface SkippedSyncCore"
+        );
+    }
 
     let stale = planted_relayout_stale_publish();
     assert!(

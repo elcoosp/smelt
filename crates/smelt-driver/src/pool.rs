@@ -342,7 +342,15 @@ impl Pool {
         // The rustc private crates are dynamic libraries in the sysroot;
         // the worker process finds them through the loader path.
         if let Some(libdir) = sysroot_libdir() {
-            spawn.env("LD_LIBRARY_PATH", loader_path(&libdir));
+            // The rustc private crates are dynamic libraries in the
+            // sysroot; the loader variable is per platform.
+            #[cfg(target_os = "macos")]
+            spawn.env(
+                "DYLD_LIBRARY_PATH",
+                loader_path("DYLD_LIBRARY_PATH", &libdir),
+            );
+            #[cfg(not(target_os = "macos"))]
+            spawn.env("LD_LIBRARY_PATH", loader_path("LD_LIBRARY_PATH", &libdir));
         }
         let mut child = spawn
             .spawn()
@@ -477,6 +485,10 @@ impl Certificate {
 /// certificate is the no-op path).
 #[must_use]
 pub fn generation_certificate_key(root: &Path) -> Key {
+    // Key by the resolved checkout path: two spellings of one directory
+    // (macOS's `/var` → `/private/var` symlink, a relative path) must reach
+    // the same certificate, or a build and its reader disagree.
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     Key::domain("smelt generation 1", &[root.as_os_str().as_encoded_bytes()])
 }
 
@@ -3153,28 +3165,24 @@ fn load_record(
 /// workspace layout puts `libsmelt_codegen.so` where the other targets
 /// land, so a build that produced the backend attempts it (§2.4.1).
 pub(crate) fn plugin_beside(driver: &Path) -> Option<PathBuf> {
-    let beside = driver
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join(format!("{}smelt_codegen.so", std::env::consts::DLL_PREFIX));
+    let beside = driver.parent().unwrap_or(Path::new(".")).join(format!(
+        "{}smelt_codegen{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
     beside.is_file().then_some(beside)
 }
 
-/// Locate the `smelt-driver` binary: beside this process, then (the
-/// examples' layout — a demo binary lives in `target/debug/examples/`)
-/// the target directory one level up, then on `PATH`.
+/// Locate the `smelt-driver` binary: walking up from this process (a demo
+/// lives in `target/debug/examples`, an integration test under
+/// `target/debug/deps`, and this workspace's cargo lays tests out under
+/// `target/<profile>/build/<pkg>/<hash>/out`), then on `PATH`.
 pub(crate) fn driver_binary() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let beside = dir.join("smelt-driver");
-        if beside.is_file() {
-            return beside;
-        }
-        if let Some(target) = dir.parent() {
-            let target_dir = target.join("smelt-driver");
-            if target_dir.is_file() {
-                return target_dir;
+    if let Ok(exe) = std::env::current_exe() {
+        for dir in exe.ancestors().skip(1).take(8) {
+            let candidate = dir.join("smelt-driver");
+            if candidate.is_file() {
+                return candidate;
             }
         }
     }
@@ -3205,8 +3213,8 @@ fn sysroot_libdir() -> Option<PathBuf> {
 }
 
 /// `LD_LIBRARY_PATH` value that keeps any existing loader path in front.
-fn loader_path(libdir: &Path) -> String {
-    match std::env::var_os("LD_LIBRARY_PATH") {
+fn loader_path(variable: &str, libdir: &Path) -> String {
+    match std::env::var_os(variable) {
         Some(existing) => format!("{}:{}", libdir.display(), existing.to_string_lossy()),
         None => libdir.display().to_string(),
     }

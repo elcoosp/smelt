@@ -85,7 +85,11 @@ fn build_targets() {
 /// The plugin dylib this package built: `crate-type = ["lib", "dylib"]`
 /// produces the dylib beside the rlib.
 fn plugin_dylib() -> PathBuf {
-    target_dir().join(format!("{}smelt_codegen.so", std::env::consts::DLL_PREFIX))
+    target_dir().join(format!(
+        "{}smelt_codegen{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ))
 }
 
 fn scratch(name: &str) -> PathBuf {

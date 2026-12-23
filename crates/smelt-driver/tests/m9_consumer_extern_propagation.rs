@@ -214,7 +214,10 @@ fn dropping_the_consumer_side_propagation_fires_the_compile_fail_detector() {
         matches!(dep, Outcome::Ok(_)),
         "the dep rlib compiles: {dep:?}"
     );
-    let dylib_path = dir.join("libmacro_one-1.0.0.so");
+    let dylib_path = dir.join(format!(
+        "libmacro_one-1.0.0{}",
+        std::env::consts::DLL_SUFFIX
+    ));
     let macro_outcome = drive_job(&arena_path, &driver, &macro_job(&dylib_path));
     assert!(
         matches!(macro_outcome, Outcome::Ok(_)),

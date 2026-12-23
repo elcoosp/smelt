@@ -169,6 +169,10 @@ fn du_counts_a_hardlinked_clone_once() {
     assert_eq!(shared, logical - on_disk);
 }
 
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "APFS st_blocks reports the whole logical range and counts clone extents in every file; the sparse/shared decomposition needs an extent interface (FIEMAP)"
+)]
 #[test]
 fn du_splits_savings_into_sparse_and_shared_extents() {
     // Plan §1.4 `smelt du`: "for each artifact query the filesystem's
@@ -201,6 +205,10 @@ fn du_splits_savings_into_sparse_and_shared_extents() {
     assert_eq!(shared, logical - on_disk);
 }
 
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "APFS st_blocks counts shared clone extents in every file; FIEMAP is the extent interface this probe needs"
+)]
 #[test]
 fn du_counts_a_reflinked_clone_once_when_supported() {
     // Plan §2.2.4 restores via FICLONERANGE/clonefile; §1.4 `smelt du` must

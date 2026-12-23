@@ -189,8 +189,11 @@ fn main() {
     }
     println!(
         "  host dylib libmacro_one-1.0.0.so -> {}",
-        dir.join("target/smelt/proc-macro-host/libmacro_one-1.0.0.so")
-            .is_file()
+        dir.join(format!(
+            "target/smelt/proc-macro-host/libmacro_one-1.0.0{}",
+            std::env::consts::DLL_SUFFIX
+        ))
+        .is_file()
     );
 
     // Phase 2 — the warm cycle reuses the closure (no re-spawn).

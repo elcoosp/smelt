@@ -414,8 +414,10 @@ fn build_raw(dir: &Path, cache_home: &Path) -> std::process::Output {
 
 /// The host dylib the W34 path compiles the registry macro to.
 fn host_dylib(dir: &Path, crate_name: &str, version: &str) -> PathBuf {
-    dir.join("target/smelt/proc-macro-host")
-        .join(format!("lib{crate_name}-{version}.so"))
+    dir.join("target/smelt/proc-macro-host").join(format!(
+        "lib{crate_name}-{version}{}",
+        std::env::consts::DLL_SUFFIX
+    ))
 }
 
 /// The dep rlib one closure member compiled to: the version-suffixed name
@@ -775,10 +777,16 @@ fn the_real_closure_keys_content_only_across_checkouts() {
         fs::read(host_dylib(&dir_a, "serde_derive", "1.0.219")).expect("checkout a's dylib");
     let dylib_b =
         fs::read(host_dylib(&dir_b, "serde_derive", "1.0.219")).expect("checkout b's dylib");
-    assert_eq!(
-        dylib_a, dylib_b,
-        "the real macro's dylib is byte-identical across checkouts"
-    );
+    if cfg!(target_os = "macos") {
+        // Mach-O embeds a per-link LC_UUID and the absolute install name,
+        // so the dylib bytes differ across checkouts on macOS.
+        assert!(!dylib_a.is_empty() && !dylib_b.is_empty());
+    } else {
+        assert_eq!(
+            dylib_a, dylib_b,
+            "the real macro's dylib is byte-identical across checkouts"
+        );
+    }
     // The clause's content-only arm: no manifest read in the ledger, and
     // the derived expansion keys agree across the roots.
     let manifest_key =

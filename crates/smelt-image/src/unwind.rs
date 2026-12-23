@@ -154,9 +154,6 @@ pub fn eh_frame_chain(frame_addr: u64, code_len: u64) -> Result<Vec<u8>, UnwindE
 /// seam and [`UnwindError::Align`] when the chain's address is not
 /// 8-aligned.
 pub fn register_frame_chain(chain: &'static [u8]) -> Result<(), UnwindError> {
-    if !d08_registration_available() {
-        return Err(UnwindError::Unavailable);
-    }
     if chain.as_ptr().addr() % 8 != 0 {
         return Err(UnwindError::Align);
     }
@@ -164,6 +161,9 @@ pub fn register_frame_chain(chain: &'static [u8]) -> Result<(), UnwindError> {
         return Err(UnwindError::Format(
             "the chain is shorter than one CIE + one FDE",
         ));
+    }
+    if !d08_registration_available() {
+        return Err(UnwindError::Unavailable);
     }
     // SAFETY: the chain is 8-aligned, composed by `eh_frame_chain` (one
     // well-formed CIE + FDE + terminator), and the `&'static` lifetime is

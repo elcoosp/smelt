@@ -55,7 +55,11 @@ fn target_dir() -> PathBuf {
 /// (re)built: cargo is a no-op when fresh.
 fn plugin_dylib() -> PathBuf {
     let target = target_dir();
-    let plugin = target.join(format!("{}smelt_codegen.so", std::env::consts::DLL_PREFIX));
+    let plugin = target.join(format!(
+        "{}smelt_codegen{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
     let root = target.parent().expect("target has a parent");
     let built = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
         .args(["build", "-p", "smelt-codegen"])

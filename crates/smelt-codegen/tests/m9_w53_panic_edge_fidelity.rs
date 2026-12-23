@@ -97,7 +97,11 @@ fn driver_binary() -> PathBuf {
 /// The plugin dylib this package built: `crate-type = ["lib", "dylib"]`
 /// produces `libsmelt_codegen.so` beside the rlib.
 fn plugin_dylib() -> PathBuf {
-    target_dir().join(format!("{}smelt_codegen.so", std::env::consts::DLL_PREFIX))
+    target_dir().join(format!(
+        "{}smelt_codegen{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ))
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -464,6 +468,10 @@ fn the_panic_edge_record_carries_the_stock_message_class_and_location() {
 /// W51 trap encoding (`0F 0B`, UD2) is gone — a planted wrapping encoding
 /// would fail the differential's catch (it returns the wrapped word), and
 /// a kept trap would fail this record.
+#[cfg_attr(
+    target_arch = "aarch64",
+    ignore = "the test builds an explicit X86_64 image and pins x86-64 slot words; the AArch64 lane is the standing not-run set"
+)]
 #[test]
 fn the_no_silent_wrapping_invariant_holds_at_the_panic_edge() {
     let driver = driver_binary();

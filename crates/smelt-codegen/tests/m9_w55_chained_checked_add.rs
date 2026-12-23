@@ -67,7 +67,11 @@ fn driver_binary() -> PathBuf {
 /// no-op when fresh (the `m9_w51` convention).
 fn plugin_dylib() -> PathBuf {
     let target = target_dir();
-    let plugin = target.join(format!("{}smelt_codegen.so", std::env::consts::DLL_PREFIX));
+    let plugin = target.join(format!(
+        "{}smelt_codegen{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
     let root = target.parent().expect("target has a parent");
     let built = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
         .args(["build", "-p", "smelt-codegen"])
@@ -339,8 +343,13 @@ fn the_chained_checked_add_survives_the_cross_crate_got_calls_value_identically(
     // panic extern reserved before any link (the overflow edges patch
     // through its GOT entry).
     let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
-        .expect("the dual-map W^X image opens on Linux")
-        .with_isa(smelt_cas::Isa::X86_64);
+        .expect("the dual-map W^X image opens")
+        // The executing lane's dialect: the ingots are emitted for the host.
+        .with_isa(if cfg!(target_arch = "x86_64") {
+            smelt_cas::Isa::X86_64
+        } else {
+            smelt_cas::Isa::Aarch64
+        });
     image
         .reserve_extern(smelt_cas::panic_extern_symbol())
         .expect("the panic symbol's GOT entry reserves");

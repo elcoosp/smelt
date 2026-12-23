@@ -285,10 +285,10 @@ fn the_ref_kit_detects_the_runner_class_and_names_the_mac_command() {
         "a non-reference Mac is still a dev-class runner for the launch gate"
     );
 
-    // The kit's end-to-end proof on this sandbox: the battery runs (the
-    // benches leg skipped — its real `cargo bench` edge is the maintainer
-    // battery's), the bundle lands, and its INV-12 header records
-    // DEV-SANDBOX with the one Mac command — never a REF-MAC claim.
+    // The kit's end-to-end proof: the battery runs (the benches leg
+    // skipped — its real `cargo bench` edge is the maintainer battery's),
+    // the bundle lands, and its INV-12 header records the class this host
+    // detects with the one Mac command — never a claim above it.
     let dir = scratch("kit");
     let opts = RefKitOpts {
         root: workspace_root(),
@@ -302,7 +302,7 @@ fn the_ref_kit_detects_the_runner_class_and_names_the_mac_command() {
     let report = run_ref_kit(&opts).expect("the kit runs end to end on this runner");
     assert_eq!(
         report.runner_class,
-        RunnerClass::DevSandbox.label(),
+        runner_class_of(std::env::consts::OS, std::env::consts::ARCH).label(),
         "the kit claims the class it detected, nothing more"
     );
     assert_eq!(
@@ -338,8 +338,9 @@ fn the_ref_kit_detects_the_runner_class_and_names_the_mac_command() {
     );
     let bundle =
         fs::read_to_string(dir.join("perf").join("ref-kit.json")).expect("the bundle writes");
+    let class = runner_class_of(std::env::consts::OS, std::env::consts::ARCH).label();
     assert!(
-        bundle.contains("\"runner_class\": \"DEV-SANDBOX\""),
+        bundle.contains(&format!("\"runner_class\": \"{class}\"")),
         "the bundle records the detected class: {bundle}"
     );
     assert!(

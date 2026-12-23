@@ -663,18 +663,20 @@ pub fn checkout_key(root: &Path) -> Result<Key, DriverError> {
 }
 
 /// The host dylib path the worker compiles the proc-macro crate to. The file
-/// name follows rustc's `lib<name>.so` convention (the `-`→`_`-normalized
-/// crate name), so a consumer's `--extern macrocrate=<path>` resolves —
-/// rustc rejects a `--extern` whose target lacks the `lib*` prefix. The
-/// resolved version rides the name (W42): a closure carrying two versions
-/// of one proc-macro package compiles two dylibs, and their paths must
-/// never alias.
+/// name follows rustc's `lib<name>.<dylib suffix>` convention (the
+/// `-`→`_`-normalized crate name), so a consumer's
+/// `--extern macrocrate=<path>` resolves: rustc rejects a `--extern` whose
+/// target lacks the `lib*` prefix, and classifies the file by its platform
+/// suffix. The resolved version rides the name (W42): a closure carrying two
+/// versions of one proc-macro package compiles two dylibs, and their paths
+/// must never alias.
 #[must_use]
 fn host_dylib_path(smelt_dir: &Path, crate_name: &str, version: &str) -> PathBuf {
     smelt_dir.join("proc-macro-host").join(format!(
-        "lib{}-{}.so",
+        "lib{}-{}{}",
         crate_name.replace('-', "_"),
-        version.replace('-', "_")
+        version.replace('-', "_"),
+        std::env::consts::DLL_SUFFIX
     ))
 }
 

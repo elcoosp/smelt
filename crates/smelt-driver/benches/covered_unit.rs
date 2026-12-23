@@ -131,7 +131,11 @@ fn plugin_dylib() -> PathBuf {
         .and_then(Path::parent)
         .expect("the workspace root sits above the crate")
         .join("target/debug");
-    let plugin = target.join(format!("{}smelt_codegen.so", std::env::consts::DLL_PREFIX));
+    let plugin = target.join(format!(
+        "{}smelt_codegen{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
     let root = target.parent().expect("target has a parent");
     let built =
         std::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))

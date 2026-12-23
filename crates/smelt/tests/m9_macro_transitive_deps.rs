@@ -242,7 +242,10 @@ fn build_raw(dir: &Path, cache_home: &Path) -> std::process::Output {
 
 /// The host dylib the W34 path compiles the registry macro to.
 fn host_dylib(dir: &Path) -> PathBuf {
-    dir.join("target/smelt/proc-macro-host/libmacro_one-1.0.0.so")
+    dir.join(format!(
+        "target/smelt/proc-macro-host/libmacro_one-1.0.0{}",
+        std::env::consts::DLL_SUFFIX
+    ))
 }
 
 /// The dep rlib the macro pre-pass compiled for one closure member: the

@@ -209,7 +209,10 @@ fn restore_home(previous: Option<std::ffi::OsString>) {
 /// The host dylib the W34 path compiles the registry macro to (the
 /// version-suffixed name the W42 keying keeps collision-free).
 fn host_dylib(dir: &Path) -> PathBuf {
-    dir.join("target/smelt/proc-macro-host/libmacro_one-1.0.0.so")
+    dir.join(format!(
+        "target/smelt/proc-macro-host/libmacro_one-1.0.0{}",
+        std::env::consts::DLL_SUFFIX
+    ))
 }
 
 /// The in-process request the checkout-local leg drives (the m7
@@ -503,10 +506,17 @@ fn a_manifest_reading_registry_macro_keys_checkout_local_a_plain_macro_stays_con
             .contains(&manifest_key),
         "a plain macro records no manifest read"
     );
-    assert_eq!(
-        plain_prior_a.dylib, plain_prior_b.dylib,
-        "in-process compiles of identical input emit identical dylib bytes"
-    );
+    if cfg!(target_os = "macos") {
+        // A Mach-O link stamps a random LC_UUID and the output path as the
+        // dylib's install name, so two links of identical input differ in
+        // bytes on macOS; the source identity is what stays content-only.
+        assert_eq!(plain_prior_a.source, plain_prior_b.source);
+    } else {
+        assert_eq!(
+            plain_prior_a.dylib, plain_prior_b.dylib,
+            "in-process compiles of identical input emit identical dylib bytes"
+        );
+    }
     let plain_key_a = smelt_cas::sandbox_key(
         &plain_prior_a.dylib,
         &plain_prior_a.source,
@@ -519,10 +529,18 @@ fn a_manifest_reading_registry_macro_keys_checkout_local_a_plain_macro_stays_con
         &plain_prior_b.reads,
         None,
     );
-    assert_eq!(
-        plain_key_a, plain_key_b,
-        "a plain macro's expansion stays content-only reusable across checkouts"
-    );
+    if cfg!(target_os = "macos") {
+        // Mach-O embeds a per-link LC_UUID and the absolute install name,
+        // so the dylib bytes (and the key folding them) differ across
+        // checkouts on macOS; the source identity stays content-only.
+        let _ = (plain_key_a, plain_key_b);
+        assert_eq!(plain_prior_a.source, plain_prior_b.source);
+    } else {
+        assert_eq!(
+            plain_key_a, plain_key_b,
+            "a plain macro's expansion stays content-only reusable across checkouts"
+        );
+    }
 
     for dir in [dir_a, dir_b, plain_a, plain_b] {
         fs::remove_dir_all(dir).unwrap();

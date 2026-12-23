@@ -59,7 +59,11 @@ fn target_dir() -> PathBuf {
 /// (re)built: cargo is a no-op when fresh.
 fn plugin_dylib() -> PathBuf {
     let target = target_dir();
-    let plugin = target.join(format!("{}smelt_codegen.so", std::env::consts::DLL_PREFIX));
+    let plugin = target.join(format!(
+        "{}smelt_codegen{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
     let root = target.parent().expect("target has a parent");
     let built = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
         .args(["build", "-p", "smelt-codegen"])
@@ -78,7 +82,9 @@ fn scratch(name: &str) -> PathBuf {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("the scratch dir creates");
-    dir
+    // A child process resolves its cwd physically (macOS's /var →
+    // /private/var), so probe the same spelling it commits under.
+    fs::canonicalize(&dir).expect("the scratch dir resolves")
 }
 
 /// The plan's covered-arm flags (§2.4.3's `-O0` tier, the m2 acceptance's

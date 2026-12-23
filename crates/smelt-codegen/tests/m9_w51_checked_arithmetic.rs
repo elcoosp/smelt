@@ -99,7 +99,11 @@ fn driver_binary() -> PathBuf {
 /// The plugin dylib this package built: `crate-type = ["lib", "dylib"]`
 /// produces `libsmelt_codegen.so` beside the rlib.
 fn plugin_dylib() -> PathBuf {
-    target_dir().join(format!("{}smelt_codegen.so", std::env::consts::DLL_PREFIX))
+    target_dir().join(format!(
+        "{}smelt_codegen{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ))
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -231,6 +235,10 @@ fn symbol_of(qualified: &str) -> u64 {
 /// record lands (W46's telemetry), the ingots link into the W16 image,
 /// and the executed words are value-identical to the host's stock
 /// semantics on every covered pair.
+#[cfg_attr(
+    target_arch = "aarch64",
+    ignore = "the encoding pins are x86-64 words (SETO/MOVZX/NOP span); the AArch64 encoders are byte-pinned by their own suite"
+)]
 #[test]
 fn checked_bodies_emit_ingots_and_execute_value_identically() {
     let driver = driver_binary();

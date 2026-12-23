@@ -217,8 +217,11 @@ fn write_checkout(dir: &Path) -> PathBuf {
 /// precedent keeps, dashes normalized the way `host_dylib_path` spells it —
 /// two macros carry two dylibs, never one shared file).
 fn host_dylib(dir: &Path, macro_name: &str) -> PathBuf {
-    dir.join("target/smelt/proc-macro-host")
-        .join(format!("lib{}-0.1.0.so", macro_name.replace('-', "_")))
+    dir.join("target/smelt/proc-macro-host").join(format!(
+        "lib{}-0.1.0{}",
+        macro_name.replace('-', "_"),
+        std::env::consts::DLL_SUFFIX
+    ))
 }
 
 /// The dep rlib the pre-pass compiled for the shared closure member: the

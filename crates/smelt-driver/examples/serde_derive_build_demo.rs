@@ -357,8 +357,11 @@ fn main() {
     }
     println!(
         "  host dylib libserde_derive-1.0.219.so -> {}",
-        dir.join("target/smelt/proc-macro-host/libserde_derive-1.0.219.so")
-            .is_file()
+        dir.join(format!(
+            "target/smelt/proc-macro-host/libserde_derive-1.0.219{}",
+            std::env::consts::DLL_SUFFIX
+        ))
+        .is_file()
     );
 
     // Phase 2 — the warm cycle reuses the closure and the dylib.

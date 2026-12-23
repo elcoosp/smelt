@@ -58,7 +58,11 @@ fn target_dir() -> PathBuf {
 /// produces `libsmelt_codegen.so` beside the other targets.
 fn plugin_dylib() -> PathBuf {
     let target = target_dir();
-    let plugin = target.join(format!("{}smelt_codegen.so", std::env::consts::DLL_PREFIX));
+    let plugin = target.join(format!(
+        "{}smelt_codegen{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
     // Always (re)build: cargo is a no-op when fresh, and a stale dylib
     // would handshake its seams against an older protocol.
     let root = target.parent().expect("target has a parent");
@@ -76,7 +80,9 @@ fn scratch(name: &str) -> PathBuf {
     dir.push(format!("smelt-driver-w08-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("the scratch dir creates");
-    dir
+    // A child process resolves its cwd physically (macOS's /var →
+    // /private/var), so probe the same spelling it commits under.
+    fs::canonicalize(&dir).expect("the scratch dir resolves")
 }
 
 fn copy_fixture_into(dir: &Path) {

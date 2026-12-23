@@ -277,7 +277,7 @@ struct WatchEvent {
 /// registration decision is test-driven on every host (the W18 split: the
 /// decisions live in this module on all platforms; the `kevent` syscalls
 /// are the macos-14 lane's edges).
-pub const EVFILT_VNODE: i16 = -1;
+pub const EVFILT_VNODE: i16 = -4;
 /// Attach the filter to the ident.
 pub const EV_ADD: u16 = 0x0001;
 /// Enable the filter.
@@ -694,8 +694,15 @@ mod macos {
                 udata: std::ptr::null_mut::<c_void>(),
             };
             let mut out: [kevent; 1] = unsafe { std::mem::zeroed() };
+            // A NULL timeout means wait forever: the registration call must
+            // pass a zero timespec so it only applies the change (and reports
+            // an EV_ERROR) without draining or blocking on events.
+            let no_wait = timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
             // SAFETY: one valid changelist entry and one valid eventlist
-            // slot; a null timeout registers synchronously without waiting.
+            // slot; the zero timeout applies the change without waiting.
             let n = unsafe {
                 kevent(
                     *kq,
@@ -703,7 +710,7 @@ mod macos {
                     1,
                     out.as_mut_ptr(),
                     1,
-                    std::ptr::null(),
+                    std::ptr::addr_of!(no_wait),
                 )
             };
             if n < 0 || (n > 0 && out[0].flags & EV_ERROR != 0) {

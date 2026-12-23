@@ -626,13 +626,18 @@ pub fn identity(_attr: TokenStream, item: TokenStream) -> TokenStream {
     /// A committed arena with `bytes` under the metadata record address of
     /// `rlib` — the coordinator's W08 ingest edge, verbatim.
     fn arena_with_metadata(name: &str, rlib: &Path, bytes: &[u8]) -> PathBuf {
-        let arena = std::env::temp_dir().join(format!(
+        // One directory per arena: the serve journal lives beside the arena,
+        // so a shared temp dir would make every test and process write the
+        // same `fallbacks.cas`.
+        let dir = std::env::temp_dir().join(format!(
             "smelt-codegen-w08-{name}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
+        std::fs::create_dir_all(&dir).expect("the arena directory creates");
+        let arena = dir.join("arena.cas");
         let _ = std::fs::remove_file(&arena);
         let mut store = MappedStore::create(&arena).expect("the arena creates");
         store
