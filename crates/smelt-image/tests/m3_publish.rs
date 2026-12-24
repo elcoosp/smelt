@@ -252,8 +252,8 @@ fn readers_acquire_the_patched_version_through_the_got() {
 /// GOT trampoline the real link writes at an `AdrpLdrGot` call site is
 /// exactly the plan's `adrp(x16,pc,got_addr) + ldr(x16,x16,imm) + blr(x16)`
 /// composition at the real pc and real GOT address (the returning-call
-/// form: the callee's `RET` must return past the call — the m2_forge /
-/// m3_image_runtime / m3_relayout pins carry the same word). The x86-64 `RipRel`
+/// form: the callee's `RET` must return past the call; the other three
+/// aarch64 pins in this file carry the same word). The x86-64 `RipRel`
 /// leg executes through the same link (`m3_link_real.rs`); executing these
 /// words is the `AArch64` lane's, not-run on this host.
 // The §2.5.2 dual map is the Linux memfd two-mmap, and macOS with §5 W18's
