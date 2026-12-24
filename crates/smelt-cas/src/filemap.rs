@@ -142,7 +142,15 @@ impl FileStore {
     /// parameter (the read's volume and duration join that phase's row).
     fn open_as(path: &Path, phase: usize) -> Result<Self, Error> {
         let started = std::time::Instant::now();
-        let arena = fs::read(path)?;
+        // A reader takes the file's shared `flock` for its read: a writer's
+        // whole-file rewrite (gc, compaction) truncates and rewrites the
+        // same inode under the exclusive lock, so a lock-free read could
+        // observe a half-written head — a torn store or a silently empty
+        // one. The shared lock makes the reader wait for the write.
+        let mut lock = StoreLock::shared(path)?;
+        let mut arena = Vec::new();
+        lock.read_to_end(&mut arena)?;
+        drop(lock);
         crate::stats::add_bytes(phase, arena.len() as u64);
         // The watermark is the bytes THIS engine holds — the read's length,
         // not a metadata query a concurrent writer's append could stale
@@ -293,9 +301,6 @@ impl FileStore {
             self.rebuild_from_file()?;
             return Ok(());
         }
-        if file_len == mark {
-            return Ok(());
-        }
         let Some((slot0, slot1)) = read_slots(&self.path)? else {
             // The slot region is absent: the file is not a store this
             // writer can bound — the whole-file merge path decides.
@@ -305,15 +310,58 @@ impl FileStore {
             self.persisted_len = None;
             return Ok(());
         };
+        let arena = self.engine.arena.as_slice();
+        let Some(own0_slice) = arena.get(SLOT0_OFF..SLOT0_OFF + SLOT_LEN) else {
+            // The engine's own arena never reached the slot region (a
+            // fresh writer's view): the file's head is the only head the
+            // whole-file merge path can trust.
+            self.rebuild_from_file()?;
+            return Ok(());
+        };
+        let Some(own1_slice) = arena.get(SLOT1_OFF..SLOT1_OFF + SLOT_LEN) else {
+            self.rebuild_from_file()?;
+            return Ok(());
+        };
+        let own0: [u8; SLOT_LEN] = own0_slice.try_into().expect("the slot is SLOT_LEN bytes");
+        let own1: [u8; SLOT_LEN] = own1_slice.try_into().expect("the slot is SLOT_LEN bytes");
+        if file_len == mark {
+            if own0 == slot0 && own1 == slot1 {
+                return Ok(());
+            }
+            if self.whole_write || self.engine.arena_rewritten.get() {
+                // The engine carries an unpersisted local rewrite
+                // (compaction, collection): its arena is deliberately not
+                // the file's prefix yet, so the head mismatch is this
+                // writer's own pending state — the caller's whole-file
+                // write lands it.
+                return Ok(());
+            }
+            // The file did not grow but its head changed: a concurrent gc
+            // rewrite replaced the file at the same length. The writer's
+            // view is not the file's prefix — rebuild from the file.
+            self.rebuild_from_file()?;
+            return Ok(());
+        }
         let tail = read_at(&self.path, mark, file_len - mark)?;
         crate::stats::add_bytes(
             crate::stats::STORE_TIP_READ,
             (SLOT0_OFF + SLOT_LEN + tail.len()) as u64,
         );
-        self.engine.adopt_appended(&slot0, &slot1, &tail)?;
-        // The watermark advances to the adopted end: this writer's next
-        // delta appends exactly there.
-        self.persisted_len = Some(file_len);
+        match self.engine.adopt_appended(&slot0, &slot1, &tail) {
+            Ok(()) => {
+                // The watermark advances to the adopted end: this writer's
+                // next delta appends exactly there.
+                self.persisted_len = Some(file_len);
+            }
+            Err(Error::Torn) => {
+                // The grown file's head claims segments that do not verify
+                // against this writer's prefix: a concurrent gc rewrite
+                // replaced the file (and left it no smaller than the
+                // watermark). Rebuild from the file's actual bytes.
+                self.rebuild_from_file()?;
+            }
+            Err(error) => return Err(error),
+        }
         Ok(())
     }
 
@@ -466,6 +514,24 @@ impl StoreLock {
         }
         Ok(Self { file })
     }
+
+    /// Lock `path` in shared mode for a reader's whole-file read, so a
+    /// writer's whole-file rewrite (which holds the exclusive lock) is not
+    /// observed half-written. Does not create the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when the file cannot open or `flock` refuses.
+    fn shared(path: &Path) -> Result<Self, Error> {
+        let file = fs::File::open(path)?;
+        // SAFETY: `flock` operates on the descriptor the `File` owns for
+        // this call's lifetime; no other invariants are involved.
+        let held = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
+        if held != 0 {
+            return Err(Error::Io(std::io::Error::last_os_error().to_string()));
+        }
+        Ok(Self { file })
+    }
 }
 
 impl Drop for StoreLock {
@@ -600,6 +666,13 @@ impl Store for FileStore {
         // merge stays for the rare classes the adoption names (a writer
         // that never persisted, a file that shrank).
         self.adopt_concurrent()?;
+        if self.engine.trim_torn_tail()? {
+            // A crashed writer's partial append tore the tail: the next
+            // delta must land at the walkable end, so the file is replaced
+            // whole (appending after the torn bytes would put the new
+            // segment out of the walk's reach).
+            self.engine.arena_rewritten.set(true);
+        }
         let generation = self.engine.commit()?;
         self.persist_commit()?;
         self.dirty = false;

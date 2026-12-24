@@ -53,6 +53,7 @@ pub mod run;
 pub mod test;
 pub mod watch;
 pub mod why;
+pub mod wrap;
 
 pub use cli::{Command, ParseError, parse};
 pub use du::DuReport;

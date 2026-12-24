@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "SMELT-CORE CLI + coordinator (§2.1): argv dispatch for the plan's build run test watch why du gc commands; `smelt du` reports the filesystem's logical vs on-disk bytes, `smelt run` drives the §1.4 run lifecycle — cold path and the hot-reload loop — over the smelt-cas accounting cores and the smelt-image runtime."
 
 [dependencies]
+blake3.workspace = true
 smelt-cas = { path = "../smelt-cas" }
 smelt-driver = { path = "../smelt-driver" }
 smelt-image = { path = "../smelt-image" }

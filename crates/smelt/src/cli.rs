@@ -60,6 +60,17 @@ pub enum Command {
     /// `smelt gc` — collect the records store from live roots (M4, real
     /// since W24).
     Gc,
+    /// `smelt wrap <rustc> <rustc-args...>` — the `RUSTC_WRAPPER` cache
+    /// mode (W61): Cargo calls a wrapper with the rustc path followed by
+    /// the compile arguments, so `wrap` captures the rest of argv verbatim
+    /// instead of parsing it as smelt flags.
+    Wrap {
+        /// The rustc executable Cargo asked the wrapper to run; empty when
+        /// `smelt wrap` was invoked with no rustc path (a usage mistake).
+        rustc: OsString,
+        /// The rustc arguments, passed through and folded into the key.
+        args: Vec<OsString>,
+    },
     /// `smelt --help` — the command list, on stdout, exit success.
     Help,
 }
@@ -76,6 +87,7 @@ impl Command {
             Self::Why { .. } => "why",
             Self::Du { .. } => "du",
             Self::Gc => "gc",
+            Self::Wrap { .. } => "wrap",
             Self::Help => "help",
         }
     }
@@ -93,6 +105,7 @@ impl Command {
             | Self::Why { .. }
             | Self::Du { .. }
             | Self::Gc
+            | Self::Wrap { .. }
             | Self::Help => None,
         }
     }
@@ -141,6 +154,20 @@ impl fmt::Display for ParseError {
 /// plan's surface admits: an unknown command, a surplus argument, or no
 /// command at all.
 pub fn parse(argv: &[OsString]) -> Result<Command, ParseError> {
+    let raw: Vec<OsString> = argv.iter().skip(1).cloned().collect();
+    if raw.first().is_some_and(|arg| arg == "wrap") {
+        if raw.len() == 2
+            && raw[1]
+                .to_str()
+                .is_some_and(|arg| arg == "--help" || arg == "-h")
+        {
+            return Ok(Command::Help);
+        }
+        return Ok(Command::Wrap {
+            rustc: raw.get(1).cloned().unwrap_or_default(),
+            args: raw.into_iter().skip(2).collect(),
+        });
+    }
     let positional: Vec<String> = argv
         .iter()
         .skip(1)

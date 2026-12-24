@@ -714,6 +714,25 @@ pub fn link_crate_ingots_mixed(
         .map(|(link, externs)| MixedLink { link, externs })
 }
 
+/// Link one crate's PARTIALLY covered ingot set, the W59 mixed hot-tier
+/// ride's version-move form: the same pending-extern contract as
+/// [`link_crate_ingots_mixed`] with the W55 ride's Conflict lever — an
+/// ingot whose symbol the resident image already binds under an OLDER
+/// compile identity hot-patches instead of refusing, so a build cycle's
+/// mixed unit rides the session image across cycles.
+///
+/// # Errors
+///
+/// The same classes as [`link_crate_ingots`].
+pub fn link_crate_ingots_mixed_ride(
+    store: &FileStore,
+    image: &mut Image,
+    crate_name: &str,
+) -> Result<MixedLink, LinkError> {
+    link_indexed_ingots(store, image, crate_name, true, true)
+        .map(|(link, externs)| MixedLink { link, externs })
+}
+
 /// Link one crate's emitted ingot set from the real store into `image`,
 /// the W55 covered warm ride's version-move form: an ingot whose symbol
 /// the image already binds under an OLDER compile identity hot-patches

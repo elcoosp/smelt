@@ -107,7 +107,8 @@ pub mod unwind;
 pub use link::{
     CrateLink, IngotBinding, LinkError, MixedLink, bind_stock_panic, decode_crate_link, dev_image,
     dev_image_for, encode_crate_link, host_isa, link_crate_ingots, link_crate_ingots_mixed,
-    link_crate_ingots_ride, register_crate_unwind, register_ingot_unwind,
+    link_crate_ingots_mixed_ride, link_crate_ingots_ride, register_crate_unwind,
+    register_ingot_unwind,
 };
 pub use release::{ReleaseLink, link_release};
 pub use reload::{CrateReload, LinkedKeys, reload_crate_ingots};
