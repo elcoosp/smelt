@@ -83,10 +83,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_deque::Steal;
 use smelt_cas::{
-    Class, FileStore, Grant, Group, Image, Jobserver, Key, MappedStore, Phase, Profile, ReadList,
-    SpeculationRecord, Store, Tag, TargetKind, covered_emit_key, crate_identity_key,
-    crate_ingot_index_key, explain, metadata_key, metadata_serve_key, speculation_head_decode,
-    speculation_head_key,
+    Class, FileStore, Grant, Group, Image, Jobserver, Key, MappedStore, MixedEmitRecord, Phase,
+    Profile, ReadList, SpeculationRecord, Store, Tag, TargetKind, covered_emit_key,
+    crate_identity_key, crate_ingot_index_key, explain, metadata_key, metadata_serve_key,
+    mixed_emit_key, speculation_head_decode, speculation_head_key,
 };
 
 use crate::pool::{
@@ -625,6 +625,33 @@ struct RunState {
 }
 
 impl RunState {
+    /// The cycle's fresh run state: the pool's slot classes, empty ready
+    /// queues, the cycle clock, and the observed trace's dependency table.
+    fn new(pool: &Pool, fe_cap: u32, slice: &[SliceUnit]) -> Self {
+        Self {
+            slots: pool
+                .classes()
+                .iter()
+                .map(|class| Slot::new(*class))
+                .collect(),
+            inflight: (0..pool.slots()).map(|_| None).collect(),
+            ready_fe: VecDeque::new(),
+            ready_cg: VecDeque::new(),
+            fe_cursor: 0,
+            cg_cursor: 0,
+            dispatched_any: false,
+            base: Instant::now(),
+            trace: SchedTrace {
+                runs: Vec::new(),
+                fe_cap,
+                fe_deps: slice.iter().map(|unit| unit.fe_deps.clone()).collect(),
+                poll_commits: Vec::new(),
+            },
+            worker_timings: std::collections::BTreeMap::new(),
+            evidence: EvidenceView::new(),
+        }
+    }
+
     /// No node is running or queued anywhere: a state only a stuck gate
     /// can produce (§2.3.2's stall report).
     fn is_idle(&self) -> bool {
@@ -755,28 +782,7 @@ pub(crate) fn drive_two_phase(
     // platform refusals (R3's shape): every covered unit takes the stock
     // path instead — never a faked link, never a silent claim.
     let mut image = covered.image.take();
-    let mut state = RunState {
-        slots: pool
-            .classes()
-            .iter()
-            .map(|class| Slot::new(*class))
-            .collect(),
-        inflight: (0..pool.slots()).map(|_| None).collect(),
-        ready_fe: VecDeque::new(),
-        ready_cg: VecDeque::new(),
-        fe_cursor: 0,
-        cg_cursor: 0,
-        dispatched_any: false,
-        base: Instant::now(),
-        trace: SchedTrace {
-            runs: Vec::new(),
-            fe_cap,
-            fe_deps: slice.iter().map(|unit| unit.fe_deps.clone()).collect(),
-            poll_commits: Vec::new(),
-        },
-        worker_timings: std::collections::BTreeMap::new(),
-        evidence: EvidenceView::new(),
-    };
+    let mut state = RunState::new(pool, fe_cap, &slice);
 
     loop {
         harvest(pass, records, arena, &mut slice, &mut *pool, &mut state)?;
@@ -824,6 +830,19 @@ pub(crate) fn drive_two_phase(
             )));
         }
     }
+
+    // §5 W59: the cycle's mixed-tier units link their covered ingots into
+    // the shared dev image after the stock CG harvests landed (the rlib
+    // stays the artifact of record). The pass runs once per cycle, over
+    // the units the wave-end covered resolution did not already bind.
+    resolve_mixed_units(
+        pass,
+        records,
+        &mut slice,
+        &mut image,
+        &mut covered.linked,
+        &mut state,
+    )?;
 
     // The pool's shutdown belongs to the session that owns it (§5 W45):
     // the one-shot `run_build` shuts its pool down after the report; the
@@ -1674,6 +1693,126 @@ fn harvest_covered_unit(
         smelt_cas::stats::INGOT_LINK,
         smelt_cas::stats::elapsed_us(started.elapsed()),
     );
+    Ok(())
+}
+
+/// The §5 W59 mixed-tier telemetry, vouched (INV-01): the mixed-emit
+/// record is trusted only when it decodes, names the live identity
+/// derivation's key, and the crate's partial ingot index stands beside
+/// it. A stale record (an earlier derivation) or a missing identity/index
+/// never vouches — the stock rlib stays the only artifact of record.
+fn mixed_vouch(
+    pass: &BuildPass<'_>,
+    crate_name: &str,
+    evidence: &mut EvidenceView,
+) -> Result<bool, DriverError> {
+    let Some(store) = evidence.get(pass.evidence_path) else {
+        return Ok(false);
+    };
+    let Some((emit_tag, emit_bytes)) = store
+        .get(&mixed_emit_key(crate_name))
+        .map_err(DriverError::from)?
+    else {
+        return Ok(false);
+    };
+    if !matches!(Tag::unpack(emit_tag), Some((Tag::MixedEmit, _))) {
+        return Ok(false);
+    }
+    let Ok(record) = MixedEmitRecord::decode(&emit_bytes) else {
+        return Ok(false);
+    };
+    let Some((identity_tag, identity_bytes)) = store
+        .get(&crate_identity_key(crate_name))
+        .map_err(DriverError::from)?
+    else {
+        return Ok(false);
+    };
+    if !matches!(Tag::unpack(identity_tag), Some((Tag::Identity, _))) {
+        return Ok(false);
+    }
+    if Key::of(&identity_bytes).as_bytes() != &record.identity() {
+        return Ok(false);
+    }
+    let Some((index_tag, _)) = store
+        .get(&crate_ingot_index_key(crate_name))
+        .map_err(DriverError::from)?
+    else {
+        return Ok(false);
+    };
+    Ok(matches!(Tag::unpack(index_tag), Some((Tag::IngotIndex, _))))
+}
+
+/// Resolve the cycle's mixed-tier units (§5 W59): a unit whose
+/// mixed-emit telemetry vouches against the live identity derivation
+/// links its covered ingot set into the cycle's shared dev image through
+/// the version-move mixed edge ([`smelt_image::link_crate_ingots_mixed_ride`]),
+/// writes the binding table beside the stock rlib as the unit's extra
+/// `lib<name>.ingot-link` output, and leaves the rlib first — the stock
+/// artifact of record for downstream consumers. Both rebuilt and reused
+/// units resolve here, so a fresh cycle maps the mixed bindings its
+/// predecessors' records carry. A link that cannot hold degrades
+/// honestly: nothing links, no artifact lands, and the stock rlib stays
+/// the only artifact of record. The CG trace row already exists (the
+/// dispatched stock harvest, or the reuse resolution's non-dispatched
+/// row), so this pass stamps none.
+fn resolve_mixed_units(
+    pass: &BuildPass<'_>,
+    records: &mut FileStore,
+    slice: &mut [SliceUnit],
+    image: &mut Option<Image>,
+    linked: &mut HashSet<String>,
+    state: &mut RunState,
+) -> Result<(), DriverError> {
+    let mut proved = Vec::new();
+    for (position, unit) in slice.iter().enumerate() {
+        if unit.kind == TargetKind::Bin || unit.stage != Stage::Done || linked.contains(&unit.name)
+        {
+            continue;
+        }
+        let name = unit.name.clone();
+        if mixed_vouch(pass, &name, &mut state.evidence)? {
+            proved.push((position, name));
+        }
+    }
+    if proved.is_empty() {
+        return Ok(());
+    }
+    map_ride_image(image, linked, true);
+    let Some(mapped) = image.as_mut() else {
+        return Ok(());
+    };
+    for (position, name) in proved {
+        let started = std::time::Instant::now();
+        let Some(evidence) = state.evidence.get(pass.evidence_path) else {
+            return Ok(());
+        };
+        let Ok(link) = smelt_image::link_crate_ingots_mixed_ride(evidence, mapped, &name) else {
+            continue;
+        };
+        let bytes = smelt_image::encode_crate_link(&link.link);
+        let artifact = slice[position].ingot_link_path(pass.out_dir);
+        if fs::write(&artifact, &bytes).is_err() {
+            continue;
+        }
+        let output_key = Key::of(&bytes);
+        records
+            .insert(output_key, Tag::IngotLink.pack(false), &bytes)
+            .map_err(DriverError::from)?;
+        if let Some(record) = &mut slice[position].record
+            && !record
+                .outputs
+                .iter()
+                .any(|(path, _)| path.as_path() == artifact.as_path())
+        {
+            record.outputs.push((artifact, output_key));
+        }
+        smelt_cas::stats::add_us(
+            smelt_cas::stats::INGOT_LINK,
+            smelt_cas::stats::elapsed_us(started.elapsed()),
+        );
+        smelt_cas::stats::bump(smelt_cas::stats::INGOT_LINK);
+        linked.insert(name);
+    }
     Ok(())
 }
 

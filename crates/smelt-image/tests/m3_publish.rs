@@ -250,8 +250,10 @@ fn readers_acquire_the_patched_version_through_the_got() {
 
 /// §5 W17: "§2.5.3 encodings applied to real emitted code" — the `AArch64`
 /// GOT trampoline the real link writes at an `AdrpLdrGot` call site is
-/// exactly the plan's `adrp(x16,pc,got_addr) + ldr(x16,x16,imm) + br(x16)`
-/// composition at the real pc and real GOT address. The x86-64 `RipRel`
+/// exactly the plan's `adrp(x16,pc,got_addr) + ldr(x16,x16,imm) + blr(x16)`
+/// composition at the real pc and real GOT address (the returning-call
+/// form: the callee's `RET` must return past the call; the other three
+/// aarch64 pins in this file carry the same word). The x86-64 `RipRel`
 /// leg executes through the same link (`m3_link_real.rs`); executing these
 /// words is the `AArch64` lane's, not-run on this host.
 // The §2.5.2 dual map is the Linux memfd two-mmap, and macOS with §5 W18's
@@ -327,7 +329,7 @@ fn the_trampolines_the_real_link_writes_match_the_plan_encodings() {
             16,
             u32::try_from((got_addr & 0xFFF) / 8).expect("the imm fits"),
         ),
-        aarch64::br(16),
+        aarch64::blr(16),
     ];
     for (index, word) in expected.iter().enumerate() {
         let expected_word = *word;

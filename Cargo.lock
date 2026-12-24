@@ -430,6 +430,7 @@ dependencies = [
 name = "smelt"
 version = "1.0.0"
 dependencies = [
+ "blake3",
  "libc",
  "smelt-cas",
  "smelt-driver",

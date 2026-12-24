@@ -30,6 +30,7 @@ use smelt::run;
 use smelt::test;
 use smelt::watch;
 use smelt::why;
+use smelt::wrap;
 use smelt_driver::DriverError;
 
 fn main() {
@@ -111,6 +112,7 @@ fn dispatch(argv: &[OsString]) -> i32 {
             let corruption = report.as_ref().is_err_and(smelt::WatchError::is_corruption);
             exit_for(report, corruption)
         }
+        Command::Wrap { rustc, args } => wrap::run(rustc, args),
     }
 }
 
@@ -170,7 +172,7 @@ fn refuse(error: &ParseError) {
 fn help() -> String {
     let mut text = String::new();
     let _ = writeln!(text, "smelt — SMELT-CORE CLI (docs/ARCHITECTURE.md §1.1)");
-    let _ = writeln!(text, "commands: build run test watch why du gc");
+    let _ = writeln!(text, "commands: build run test watch why du gc wrap");
     let _ = writeln!(
         text,
         "  --json (du, why, build)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)"
@@ -206,6 +208,10 @@ fn help() -> String {
     let _ = writeln!(
         text,
         "  watch        the §1.4 watch lifecycle: speculate-on-save on an idle worker, warm hand-off, cancel (real, M6 — §5 W30)"
+    );
+    let _ = writeln!(
+        text,
+        "  wrap <rustc> <rustc-args...>  RUSTC_WRAPPER cache mode: run the real rustc and replay cached outputs/stdout/stderr on a content-addressed hit under target/smelt/wrap-cas (real, W61)"
     );
     text
 }

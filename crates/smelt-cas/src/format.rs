@@ -181,6 +181,14 @@ pub enum Tag {
     /// consumed by the build path). Content-addressed: the key is the
     /// BLAKE3 of the binding-table bytes, byte-identical across checkouts.
     IngotLink = 20,
+    /// A crate's mixed-emit record (§5, W58): the per-function backend
+    /// mixing telemetry — the 32-byte content key of the identity
+    /// derivation the attempt's partial ingot index belongs to, plus every
+    /// body the Forge tier refused and why. Domain-keyed by crate name.
+    /// The stock LLVM tier compiles the refused bodies; the covered
+    /// bodies still link through the image with the refused targets
+    /// reserved as pending externs (`Image::bind_extern`).
+    MixedEmit = 21,
 }
 
 impl Tag {
@@ -208,6 +216,7 @@ impl Tag {
             Self::Binary => 18,
             Self::CoveredEmit => 19,
             Self::IngotLink => 20,
+            Self::MixedEmit => 21,
         }
     }
 
@@ -243,6 +252,7 @@ impl Tag {
             18 => Self::Binary,
             19 => Self::CoveredEmit,
             20 => Self::IngotLink,
+            21 => Self::MixedEmit,
             _ => return None,
         };
         Some((tag, executable))

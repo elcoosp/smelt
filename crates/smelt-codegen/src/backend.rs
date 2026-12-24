@@ -15,8 +15,13 @@
 //!
 //! > "A crate Forge cannot compile → the plugin records the reason and
 //! >  `smelt` re-invokes rustc **without** `-Zcodegen-backend` (stock
-//! >  LLVM). … one unsupported item falls back the whole crate's CG,
-//! >  never a mixed-backend crate."
+//! >  LLVM)."
+//!
+//! Since W58 the coverage boundary is the body (D-04 v6): a mixed crate
+//! emits its covered bodies' ingots and records each refused body in the
+//! `Tag::MixedEmit` record; the stock LLVM tier compiles the refused
+//! bodies (the re-invocation above still runs) and the mixed link binds
+//! the covered bodies' calls into them through the GOT.
 //!
 //! The W11 subset is empty (D-04: it grows by explicit sub-orders), so
 //! every crate is declined: `codegen_crate` writes the per-crate record
@@ -234,12 +239,10 @@ impl CodegenBackend for SmeltBackend {
             Some(store) => &|key| store.get(&key).ok().flatten().map(|(_tag, bytes)| bytes),
             None => &|_| None,
         };
-        let ingots_result =
-            crate::forge::crate_ingots_with(tcx, prior).map(|(ingots, retained, derived)| {
-                smelt_cas::session_clock::note_count("evidence_retained", retained);
-                smelt_cas::session_clock::note_count("evidence_derived", derived);
-                ingots
-            });
+        let emit_result = crate::forge::crate_emit_with(tcx, prior).inspect(|emit| {
+            smelt_cas::session_clock::note_count("evidence_retained", emit.retained());
+            smelt_cas::session_clock::note_count("evidence_derived", emit.derived());
+        });
         let tier = crate::identity::tier_of(tcx);
         // §2.3.5 (W46 NOUN B): the front-end attempt's incremental
         // dep-graph outlives the session. rustc's own end-of-session save
@@ -254,57 +257,13 @@ impl CodegenBackend for SmeltBackend {
         // the edited body's queries re-execute (the §4.1 red-green order).
         smelt_cas::session_clock::note("fe_evidence", evidence_started);
         save_and_publish_dep_graph(tcx);
-        match ingots_result {
-            Ok(ingots) => {
-                let count = ingots.ingots().len();
-                if let Err(error) = handle::record_ingots(&crate_name, &ingots) {
-                    tcx.sess
-                        .dcx()
-                        .struct_err(format!(
-                            "smelt-codegen: the ingot records for `{crate_name}` failed to \
-                             write: {error}"
-                        ))
-                        .emit();
-                    tcx.sess.dcx().abort_if_errors();
-                }
-                // §5 W46's coverage telemetry: the full-coverage emit is
-                // vouched against THIS attempt's identity derivation, so
-                // the build path's gate can tell this attempt's index from
-                // a stale one (the identity record re-encodes
-                // deterministically; its content key moves when the source
-                // moved).
-                if let Some(record) = &identity_record
-                    && let Err(error) = handle::record_covered_emit(&crate_name, record)
-                {
-                    tcx.sess
-                        .dcx()
-                        .struct_err(format!(
-                            "smelt-codegen: the covered-emit record for `{crate_name}` failed \
-                             to write: {error}"
-                        ))
-                        .emit();
-                    tcx.sess.dcx().abort_if_errors();
-                }
-                tcx.sess
-                    .dcx()
-                    .struct_err(format!(
-                        "smelt-codegen: forge emitted {count} ingots for `{crate_name}` at \
-                         the {tier:?} tier (§2.4.4); the stock rlib remains the artifact of \
-                         record unless the build path consumes the linked ingots (W46's \
-                         gate), so the crate falls back (§2.4.5)"
-                    ))
-                    .emit();
-            }
-            Err(reason) => {
-                tcx.sess
-                    .dcx()
-                    .struct_err(format!(
-                        "smelt-codegen: `{crate_name}` falls back to stock LLVM (§2.4.5): \
-                         {reason}"
-                    ))
-                    .emit();
-            }
-        }
+        finish_emit(
+            tcx,
+            &crate_name,
+            tier,
+            identity_record.as_ref(),
+            emit_result,
+        );
         tcx.sess.dcx().abort_if_errors();
         unreachable!("abort_if_errors raises a fatal error before codegen continues");
     }
@@ -327,6 +286,148 @@ impl CodegenBackend for SmeltBackend {
     ) -> rustc_codegen_ssa::CompiledModules {
         unreachable!("the empty forge subset aborts in codegen_crate (§2.4.5)");
     }
+}
+
+/// The emit outcome's evidence writes and diagnostics (§2.4.4/§2.4.5, and
+/// the W58 mixed tier): the covered ingots join the evidence store, the
+/// full-coverage emit vouches its index against the identity derivation,
+/// a mixed emit records the per-body refusals, and the diagnostic names
+/// which class fired. Every record write is an error-and-abort — a
+/// failed evidence write never leaves a silently partial store.
+fn finish_emit(
+    tcx: TyCtxt<'_>,
+    crate_name: &str,
+    tier: smelt_cas::Tier,
+    identity_record: Option<&IdentityRecord>,
+    emit_result: Result<crate::forge::CrateEmit, String>,
+) {
+    match emit_result {
+        Ok(emit) => {
+            let count = emit.ingots().ingots().len();
+            if count > 0
+                && let Err(error) = handle::record_ingots(crate_name, emit.ingots())
+            {
+                tcx.sess
+                    .dcx()
+                    .struct_err(format!(
+                        "smelt-codegen: the ingot records for `{crate_name}` failed to \
+                         write: {error}"
+                    ))
+                    .emit();
+                tcx.sess.dcx().abort_if_errors();
+            }
+            // §5 W46's coverage telemetry: the full-coverage emit is
+            // vouched against THIS attempt's identity derivation, so
+            // the build path's gate can tell this attempt's index from
+            // a stale one (the identity record re-encodes
+            // deterministically; its content key moves when the source
+            // moved).
+            if emit.is_fully_covered() {
+                if let Some(record) = &identity_record
+                    && let Err(error) = handle::record_covered_emit(crate_name, record)
+                {
+                    tcx.sess
+                        .dcx()
+                        .struct_err(format!(
+                            "smelt-codegen: the covered-emit record for `{crate_name}` \
+                             failed to write: {error}"
+                        ))
+                        .emit();
+                    tcx.sess.dcx().abort_if_errors();
+                }
+            } else if emit.is_mixed()
+                && let Err(error) = record_mixed_emit(crate_name, identity_record, &emit)
+            {
+                tcx.sess
+                    .dcx()
+                    .struct_err(format!(
+                        "smelt-codegen: the mixed-emit record for `{crate_name}` failed to \
+                         write: {error}"
+                    ))
+                    .emit();
+                tcx.sess.dcx().abort_if_errors();
+            }
+            if emit.is_fully_covered() {
+                tcx.sess
+                    .dcx()
+                    .struct_err(format!(
+                        "smelt-codegen: forge emitted {count} ingots for `{crate_name}` at \
+                         the {tier:?} tier (§2.4.4); the stock rlib remains the artifact of \
+                         record unless the build path consumes the linked ingots (W46's \
+                         gate), so the crate falls back (§2.4.5)"
+                    ))
+                    .emit();
+            } else if emit.is_mixed() {
+                let refused = emit.refused().len();
+                tcx.sess
+                    .dcx()
+                    .struct_err(format!(
+                        "smelt-codegen: forge emitted {count} ingots for `{crate_name}` at \
+                         the {tier:?} tier and refused {refused} bodies to the LLVM tier \
+                         (§5 W58 mixed backend): the covered ingots link through the image \
+                         and the refused symbols stay the stock CG session's, so the crate \
+                         still falls back (§2.4.5) for those bodies"
+                    ))
+                    .emit();
+            } else {
+                let reason = emit
+                    .refused()
+                    .first()
+                    .map_or("no body was inside the subset", |body| body.reason.as_str());
+                tcx.sess
+                    .dcx()
+                    .struct_err(format!(
+                        "smelt-codegen: `{crate_name}` falls back to stock LLVM (§2.4.5): \
+                         {reason}"
+                    ))
+                    .emit();
+            }
+        }
+        Err(reason) => {
+            tcx.sess
+                .dcx()
+                .struct_err(format!(
+                    "smelt-codegen: `{crate_name}` falls back to stock LLVM (§2.4.5): \
+                     {reason}"
+                ))
+                .emit();
+        }
+    }
+}
+
+/// Write the W58 mixed-emit telemetry: the identity derivation's content
+/// key (the same key the covered-emit record carries, so the driver's
+/// mixed gate vouches a partial index against the live derivation) plus
+/// the refused bodies in symbol order. A missing identity derivation
+/// records zero bytes — a key no live derivation can equal, so the gate
+/// never vouches a partial index whose derivation missed (honest miss,
+/// never a wrong key).
+fn record_mixed_emit(
+    crate_name: &str,
+    identity_record: Option<&IdentityRecord>,
+    emit: &crate::forge::CrateEmit,
+) -> Result<(), String> {
+    let identity = match identity_record {
+        Some(record) => {
+            let encoded = record
+                .encode()
+                .map_err(|error| format!("the identity record failed to encode: {error}"))?;
+            *Key::of(&encoded).as_bytes()
+        }
+        None => [0_u8; 32],
+    };
+    let refused = emit
+        .refused()
+        .iter()
+        .map(|body| smelt_cas::RefusedBody {
+            symbol: body.symbol,
+            reason: body.reason.clone(),
+        })
+        .collect();
+    let covered = u32::try_from(emit.ingots().ingots().len())
+        .map_err(|_| "the covered-body count does not fit the mixed-emit record".to_owned())?;
+    let record = smelt_cas::MixedEmitRecord::new(identity, covered, refused);
+    handle::record_mixed_emit(crate_name, &record)
 }
 
 /// The §2.4.2/W10b identity derivation and record write, extracted: the

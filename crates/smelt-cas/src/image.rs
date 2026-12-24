@@ -742,6 +742,42 @@ impl Image {
         })
     }
 
+    /// The W58 per-function backend mixing reserve: every call target this
+    /// ingot names that the image has not bound is reserved as a pending
+    /// foreign symbol, so a covered Forge body can call an LLVM-tier body
+    /// the mixed executor binds later through [`Image::bind_extern`]. The
+    /// qualifying kinds are the compiler's call relocations — `Bl`,
+    /// `AdrpLdrGot`, `GotIndirectCall`, and x86-64's `RipRel` — all of
+    /// which a pending target patches through its GOT entry (the x86-64
+    /// direct-call form becomes the `CALL [RIP+disp32]` indirect form for
+    /// a pending symbol, since a pending symbol has no slot address). A
+    /// rodata/branch/pointer relocation never reserves a symbol: those
+    /// name offsets or in-image slots, and stay the honest
+    /// [`Error::NotFound`] the link has always reported.
+    ///
+    /// Returns the symbols this call newly reserved, sorted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Integrity`] on an unknown relocation kind and
+    /// [`Error::Full`] when the GOT region is exhausted.
+    pub fn reserve_extern_targets(&mut self, ingot: &Ingot) -> Result<Vec<u64>, Error> {
+        let mut added = Vec::new();
+        for reloc in ingot.relocs() {
+            let Some(kind) = reloc.kind_enum() else {
+                return Err(Error::Integrity);
+            };
+            if !kind.is_got_call() || self.bound.contains_key(&reloc.target) {
+                continue;
+            }
+            self.reserve_extern(reloc.target)?;
+            added.push(reloc.target);
+        }
+        added.sort_unstable();
+        added.dedup();
+        Ok(added)
+    }
+
     /// Publish the executing process's address for a reserved foreign
     /// symbol into its GOT entry (one release store — the §2.5.4 publish
     /// order). The W53 covered overflow edge's indirect call reaches the
@@ -1233,6 +1269,25 @@ impl Image {
         Ok(sync && sync_core_pipelines())
     }
 
+    /// The x86-64 GOT-indirect call the W53 panic edge and the W58 mixed
+    /// backend share: `CALL [RIP+disp32]` (6 B) with the disp patching to
+    /// the symbol's GOT entry — the entry names a foreign or pending
+    /// address the executing process publishes (the stock panic body, an
+    /// LLVM-tier body).
+    fn write_x86_64_got_call(
+        &mut self,
+        binding: &Binding,
+        site: u64,
+        got_entry: usize,
+    ) -> Result<(), Error> {
+        let got_addr = self.got_addr(got_entry)?;
+        let disp = i32::try_from(got_addr.cast_signed() - (site.cast_signed() + 6))
+            .map_err(|_| Error::Layout)?;
+        let mut bytes = vec![0xFF_u8, 0x15]; // CALL [RIP+disp32]
+        bytes.extend_from_slice(&disp.to_le_bytes());
+        self.write_bytes(binding, site, 6, &bytes)
+    }
+
     /// Patch one relocation at its site with the §2.5.3 encodings.
     fn patch(&mut self, binding: &Binding, reloc: &Reloc) -> Result<(), Error> {
         let code_off = usize::try_from(reloc.code_off).map_err(|_| Error::Overflow)?;
@@ -1252,6 +1307,14 @@ impl Image {
             (Isa::Aarch64, RelocKind::RipRel)
             | (Isa::X86_64, RelocKind::Bl | RelocKind::RipRel) => {
                 let target = self.resolve(reloc.target)?;
+                // W58 mixed backend: a pending foreign symbol has no slot
+                // address (its code is the LLVM tier's, bound later) —
+                // the call routes through the symbol's GOT entry instead
+                // (`CALL [RIP+disp32]`, the GotIndirectCall form), so one
+                // `bind_extern` publishes the LLVM-tier address to it.
+                if target.pending {
+                    return self.write_x86_64_got_call(binding, site, target.got_entry);
+                }
                 let bytes = x86_64::call(site, target.slot_addr);
                 self.write_bytes(binding, site, CALL_BYTES, &bytes)
             }
@@ -1277,12 +1340,7 @@ impl Image {
             // trampoline (the AdrpLdrGot shape) loading the same entry.
             (Isa::X86_64, RelocKind::GotIndirectCall) => {
                 let target = self.resolve(reloc.target)?;
-                let got_addr = self.got_addr(target.got_entry)?;
-                let disp = i32::try_from(got_addr.cast_signed() - (site.cast_signed() + 6))
-                    .map_err(|_| Error::Layout)?;
-                let mut bytes = vec![0xFF_u8, 0x15]; // CALL [RIP+disp32]
-                bytes.extend_from_slice(&disp.to_le_bytes());
-                self.write_bytes(binding, site, 6, &bytes)
+                self.write_x86_64_got_call(binding, site, target.got_entry)
             }
             // The W53 Location record's file pointer: an 8-byte word inside
             // the ingot's RODATA patched to another rodata offset of the

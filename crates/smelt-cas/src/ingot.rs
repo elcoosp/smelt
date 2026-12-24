@@ -84,6 +84,20 @@ impl RelocKind {
         self as u8
     }
 
+    /// Whether a target this kind names is reached through its GOT entry —
+    /// the call relocations a pending foreign symbol can serve (§5 W58:
+    /// the mixed backend's unified ABI, a covered body calling an
+    /// LLVM-tier body through the GOT). `B`, `RodataPtr`, `AdrpAdd`,
+    /// `DataPtr`, and `LdrLit` name in-image slots or offsets, never a
+    /// bindable symbol's entry.
+    #[must_use]
+    pub const fn is_got_call(self) -> bool {
+        matches!(
+            self,
+            Self::Bl | Self::AdrpLdrGot | Self::GotIndirectCall | Self::RipRel
+        )
+    }
+
     /// Inverse of [`code`](Self::code). Unknown codes are rejected.
     #[must_use]
     pub const fn from_code(code: u8) -> Option<Self> {
@@ -670,6 +684,170 @@ pub const COVERED_EMIT_LABEL: &str = "smelt covered emit 1";
 pub fn covered_emit_key(crate_name: &str) -> Key {
     Key::domain(COVERED_EMIT_LABEL, &[crate_name.as_bytes()])
 }
+
+/// The domain label a crate's mixed-emit record keys itself under (§5
+/// W58 — per-function backend mixing): the telemetry of an attempt whose
+/// Forge emit covered part of the crate and refused the rest to the LLVM
+/// tier. The record carries the content key of the identity derivation
+/// the partial ingot index belongs to plus every refused body's symbol
+/// and reason, so a stale partial index never vouches for a newer
+/// attempt and the refusal story is explainable (`smelt why`).
+pub const MIXED_EMIT_LABEL: &str = "smelt mixed emit 1";
+
+/// The CAS key of one crate's mixed-emit record (§5 W58).
+#[must_use]
+pub fn mixed_emit_key(crate_name: &str) -> Key {
+    Key::domain(MIXED_EMIT_LABEL, &[crate_name.as_bytes()])
+}
+
+/// The domain label the plugin's per-crate MIXED-EMIT COUNT keys itself
+/// under (§5 W58): the mixed-emit record is latest-wins, so the running
+/// little-endian u64 count under this domain — +1 per mixed record write —
+/// is the per-cycle mixed-tier tally the coverage clause reads beside the
+/// ingot-write and fallback counters.
+pub const MIXED_EMIT_COUNT_LABEL: &str = "smelt mixed emit count 1";
+
+/// The CAS key of one crate's running mixed-emit count (§5 W58).
+#[must_use]
+pub fn mixed_emit_count_key(crate_name: &str) -> Key {
+    Key::domain(MIXED_EMIT_COUNT_LABEL, &[crate_name.as_bytes()])
+}
+
+/// One body the Forge tier refused on a mixed-emit attempt: the body's
+/// stable symbol id (the same link id its ingots would carry) and the
+/// lowering reason the LLVM tier's code answers for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedBody {
+    /// Stable symbol id of the refused body owner.
+    pub symbol: u64,
+    /// The honest lowering refusal.
+    pub reason: String,
+}
+
+/// A crate's mixed-emit record (§5 W58): the identity derivation this
+/// attempt's partial ingot index belongs to, the number of covered
+/// bodies, and the refused bodies in symbol order (INV-03 — the encoding
+/// is deterministic).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MixedEmitRecord {
+    identity: [u8; 32],
+    covered: u32,
+    refused: Vec<RefusedBody>,
+}
+
+impl MixedEmitRecord {
+    /// A record over `refused` (sorted by symbol — INV-03) and the
+    /// identity key the partial index was derived alongside.
+    #[must_use]
+    pub fn new(identity: [u8; 32], covered: u32, mut refused: Vec<RefusedBody>) -> Self {
+        refused.sort_by_key(|body| body.symbol);
+        Self {
+            identity,
+            covered,
+            refused,
+        }
+    }
+
+    /// The identity derivation's content key.
+    #[must_use]
+    pub fn identity(&self) -> [u8; 32] {
+        self.identity
+    }
+
+    /// The number of covered bodies the partial index names.
+    #[must_use]
+    pub fn covered(&self) -> u32 {
+        self.covered
+    }
+
+    /// The refused bodies, in symbol order.
+    #[must_use]
+    pub fn refused(&self) -> &[RefusedBody] {
+        &self.refused
+    }
+
+    /// Encode the record: magic, wire version, identity key, covered
+    /// count, refused count, then each refused body's symbol and reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Overflow`] when a count does not fit the field
+    /// that stores it — an honest error, never a silently clamped count.
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::with_capacity(8 + 32 + 8 + self.refused.len() * 16);
+        out.extend_from_slice(&MIXED_EMIT_MAGIC);
+        out.extend_from_slice(&MIXED_EMIT_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.identity);
+        out.extend_from_slice(&self.covered.to_le_bytes());
+        let count = u32::try_from(self.refused.len()).map_err(|_| Error::Overflow)?;
+        out.extend_from_slice(&count.to_le_bytes());
+        for body in &self.refused {
+            out.extend_from_slice(&body.symbol.to_le_bytes());
+            let len = u32::try_from(body.reason.len()).map_err(|_| Error::Overflow)?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(body.reason.as_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Decode a record written by [`MixedEmitRecord::encode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] when the bytes end mid-record,
+    /// [`Error::Integrity`] on a foreign magic/version or a non-UTF-8
+    /// reason — a torn or foreign record is an error, never silent bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let head = bytes.get(..8).ok_or(Error::Truncated)?;
+        if head[..4] != MIXED_EMIT_MAGIC {
+            return Err(Error::Integrity);
+        }
+        let mut version = [0_u8; 4];
+        version.copy_from_slice(&head[4..8]);
+        if u32::from_le_bytes(version) != MIXED_EMIT_VERSION {
+            return Err(Error::Integrity);
+        }
+        let identity: [u8; 32] = bytes
+            .get(8..40)
+            .ok_or(Error::Truncated)?
+            .try_into()
+            .map_err(|_| Error::Truncated)?;
+        let mut at = 40;
+        let read_u32 = |at: &mut usize| -> Result<u32, Error> {
+            let raw = bytes.get(*at..*at + 4).ok_or(Error::Truncated)?;
+            *at += 4;
+            Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+        };
+        let covered = read_u32(&mut at)?;
+        let count = read_u32(&mut at)? as usize;
+        let mut refused = Vec::with_capacity(count.min(4096));
+        for _ in 0..count {
+            let raw = bytes.get(at..at + 8).ok_or(Error::Truncated)?;
+            let mut symbol = [0_u8; 8];
+            symbol.copy_from_slice(raw);
+            at += 8;
+            let len = read_u32(&mut at)? as usize;
+            let reason = bytes.get(at..at + len).ok_or(Error::Truncated)?;
+            let reason = String::from_utf8(reason.to_vec()).map_err(|_| Error::Integrity)?;
+            at += len;
+            refused.push(RefusedBody {
+                symbol: u64::from_le_bytes(symbol),
+                reason,
+            });
+        }
+        Ok(Self {
+            identity,
+            covered,
+            refused,
+        })
+    }
+}
+
+/// On-media magic for a mixed-emit record: `SMME`.
+const MIXED_EMIT_MAGIC: [u8; 4] = *b"SMME";
+
+/// The mixed-emit record's wire format version.
+const MIXED_EMIT_VERSION: u32 = 1;
 
 /// A crate's ingot index: the sorted, deduplicated set of compile keys the
 /// backend's W12 emit produced for the crate's forge-covered bodies

@@ -895,6 +895,48 @@ impl Engine {
         Ok(Some((links, slot)))
     }
 
+    /// The end of the arena's structurally walkable prefix: the head plus
+    /// every segment whose structure parses. Bytes past it are a torn tail
+    /// (a crashed writer's partial append); a later append must not follow
+    /// them, or its segment is unreachable through every walk.
+    pub(crate) fn walkable_len(&self) -> usize {
+        let arena = self.arena.as_slice();
+        let mut off = ARENA_OFF;
+        while off + size_of::<SegHeader>() <= arena.len() {
+            let Ok(parsed) = segment::parse_structure(arena, off) else {
+                break;
+            };
+            let Ok(next) = align_up(off + parsed.len, 16) else {
+                break;
+            };
+            if next <= off {
+                break;
+            }
+            off = next;
+        }
+        off.min(arena.len())
+    }
+
+    /// Drop a torn tail past the walkable prefix (a partial append from a
+    /// crashed writer). Returns whether the arena was trimmed; the file
+    /// store must then replace the backing file so the next append lands at
+    /// the walkable end instead of after the torn bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backing's replace error.
+    pub(crate) fn trim_torn_tail(&mut self) -> Result<bool, Error> {
+        let end = self.walkable_len();
+        if end >= self.arena.as_slice().len() {
+            return Ok(false);
+        }
+        let prefix = self.arena.as_slice()[..end].to_vec();
+        self.arena.replace(prefix)?;
+        self.tip_cache.borrow_mut().take();
+        self.last_delta.set(None);
+        Ok(true)
+    }
+
     /// Adopt a concurrent writer's appended tail (§2.2.1's re-read head, the
     /// watermark-bounded shape the file store drives): the file's head slots
     /// replace this engine's, the appended bytes join the arena, the chain
