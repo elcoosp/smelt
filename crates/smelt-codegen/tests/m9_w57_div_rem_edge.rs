@@ -58,14 +58,14 @@ pub fn rem(a: i64, b: i64) -> i64 {
 }
 ";
 
-/// The still-refused neighbor: the unary neg (W57 covered the div/rem
-/// bodies the honest-fallback clauses once carried — this body's `Eq`
-/// assign rides no div chain and the core encodes no negation, so the
-/// crate falls back honestly).
+/// The still-refused neighbor: a three-argument body (outside the
+/// two-register mini-ABI — W57 covered the div/rem bodies the
+/// honest-fallback clauses once carried and W65 covered the unary neg,
+/// so the crate falls back honestly on a genuinely uncovered shape).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const NEG_LIB: &str = "\
-pub fn neg(a: i64) -> i64 {
-    -a
+pub fn refused(a: i64, b: i64, c: i64) -> i64 {
+    a + b + c
 }
 ";
 
@@ -529,7 +529,7 @@ fn build_twice_emits_byte_identical_ingots_at_the_div_rem_edges() {
 }
 
 /// The honest fallback clause: a body outside the D-04 subset stays
-/// refused — the neighbor crate (the unary neg) takes the per-crate
+/// refused — the neighbor crate (a three-argument body) takes the per-crate
 /// stock fallback (the §2.4.5 record names the unit), carries NO ingot
 /// index, and the div/rem crate beside it stays covered (per-crate,
 /// never per-build).

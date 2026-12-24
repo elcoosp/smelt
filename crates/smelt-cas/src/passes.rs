@@ -148,6 +148,11 @@ const fn is_pure(op: Op) -> bool {
             | Op::Shl
             | Op::Shr
             | Op::CmpLt
+            | Op::CmpEq
+            | Op::CmpNe
+            | Op::CmpLe
+            | Op::CmpGt
+            | Op::CmpGe
     )
 }
 

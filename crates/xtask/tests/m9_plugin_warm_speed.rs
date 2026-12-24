@@ -56,20 +56,19 @@ fn warm_corpus(dir: &Path) -> Vec<String> {
         .into_iter()
         .map(|package| package.name)
         .collect();
-    // The refused arm's still-refused shape (the W57 D-04 v5 migration):
-    // the generated leaf's checked-add bodies COVER since W51 and the
-    // `a / b` control joined the subset with W57 (the emitter's `Div` arm
-    // carries no signedness gate, so the planted u64 body rides the same
-    // IDIV path), so the whole-crate fallback premise needs a body outside
-    // the grown subset — the unary neg, exactly the shape the W57 row
-    // recorded for the migrated smelt-codegen controls ("the core encodes
-    // no negation; its negate-overflow `Eq` rides no div chain"). The
-    // refusal keeps its recorded reason (R5: the growth never widens
-    // silently).
+    // The refused arm's still-refused shape (the W65 D-04 v7 migration):
+    // the generated leaf's checked-add bodies COVER since W51, the
+    // `a / b` control joined the subset with W57 and the unary neg with
+    // W65, so the whole-crate fallback premise needs a body outside the
+    // grown subset — a three-argument body, outside the two-register
+    // mini-ABI (`MAX_ARGS`). The refusal keeps its recorded reason (R5:
+    // the growth never widens silently).
     let leaf = members.last().expect("the corpus has a leaf");
     let lib = dir.join(leaf).join("src").join("lib.rs");
     let mut source = std::fs::read_to_string(&lib).expect("the leaf source reads");
-    source.push_str("\npub fn refused_by_design(a: i64) -> i64 {\n    -a\n}\n");
+    source.push_str(
+        "\npub fn refused_by_design(a: i64, b: i64, c: i64) -> i64 {\n    a + b + c\n}\n",
+    );
     std::fs::write(&lib, source).expect("the refused body writes");
     members
 }
@@ -83,7 +82,7 @@ fn warm_corpus(dir: &Path) -> Vec<String> {
 /// subset covers it since W51). The members list names `liba`
 /// first so the probe's leaf (`members.last()`) is `libb`. The covered
 /// arm's fixture — the refused arm rides the generated corpus (the
-/// planted unary-neg body is outside the D-04 v5 subset).
+/// planted three-argument body is outside the two-register mini-ABI).
 fn two_crate_fixture(dir: &Path) {
     fs::create_dir_all(dir.join("liba/src")).expect("the root lays out");
     fs::create_dir_all(dir.join("libb/src")).expect("the leaf lays out");
@@ -144,8 +143,8 @@ fn workspace_root() -> PathBuf {
 /// names and the session `flags` name. The dylib and the driver come from
 /// the CLI's own locators. The covered arm passes the m2 acceptance's
 /// `-Cdebug-assertions=no` (the D-04 subset's own covered shape); the
-/// refused arm passes none (the neg body's free-standing `Eq` honestly
-/// refuses at the dev tier).
+/// refused arm passes none (the three-argument body honestly refuses at
+/// the dev tier).
 fn plugin_opts(root: &Path, leaf: &str, resident: bool, flags: &[&str]) -> WarmEditOpts {
     WarmEditOpts {
         flags: flags.iter().map(|flag| (*flag).to_owned()).collect(),
@@ -324,8 +323,9 @@ fn a_resident_warm_cycle_reuses_the_open_store_and_pool() {
 /// measured through the real seam: the covered leaf (the fixture's
 /// plain-arithmetic body) rides Forge `-O0` emit per cycle (the plugin's
 /// ingot-write counter ticks, the fallback counter does not), and the
-/// refused body (the corpus leaf's planted unary neg, outside the D-04
-/// v5 subset) honestly re-invokes stock (the fallback counter ticks) —
+/// refused body (the corpus leaf's planted three-argument function,
+/// outside the two-register mini-ABI) honestly re-invokes stock (the
+/// fallback counter ticks) —
 /// never relabeled.
 #[test]
 fn a_covered_leaf_rides_forge_emit_and_a_refused_leaf_names_the_fallback() {
@@ -366,7 +366,7 @@ fn a_covered_leaf_rides_forge_emit_and_a_refused_leaf_names_the_fallback() {
     );
 
     // The mixed arm: the generated corpus's leaf carries a planted
-    // unary-neg body outside the D-04 v5 subset beside its covered
+    // three-argument body outside the two-register mini-ABI beside its covered
     // checked-add bodies. Since W58 the coverage boundary is the body,
     // not the crate: the covered bodies still emit (the partial index
     // and the mixed-emit record land) and the refused body stays on the

@@ -49,6 +49,13 @@ pub enum Command {
         /// instead of the text report (§2.1's CLI contract).
         json: bool,
     },
+    /// `smelt replay` — re-run a recorded build from the recorded reads and
+    /// print a replay receipt (W63).
+    Replay {
+        /// `--json` was given: the answer is one schema'd JSON object
+        /// instead of the text receipt (§2.1's CLI contract).
+        json: bool,
+    },
     /// `smelt du [dir]` — §1.4 filesystem private-byte accounting (M1).
     Du {
         /// The directory to walk; omitted means the working directory.
@@ -85,6 +92,7 @@ impl Command {
             Self::Test => "test",
             Self::Watch => "watch",
             Self::Why { .. } => "why",
+            Self::Replay { .. } => "replay",
             Self::Du { .. } => "du",
             Self::Gc => "gc",
             Self::Wrap { .. } => "wrap",
@@ -103,6 +111,7 @@ impl Command {
             | Self::Test
             | Self::Watch
             | Self::Why { .. }
+            | Self::Replay { .. }
             | Self::Du { .. }
             | Self::Gc
             | Self::Wrap { .. }
@@ -200,6 +209,7 @@ fn head_command(arg: &str) -> Result<Command, ParseError> {
             package: None,
             json: false,
         }),
+        "replay" => Ok(Command::Replay { json: false }),
         "du" => Ok(Command::Du {
             dir: PathBuf::from("."),
             json: false,
@@ -258,6 +268,7 @@ fn attach(command: Command, arg: String) -> Result<Command, ParseError> {
             package,
             json: true,
         }),
+        Command::Replay { json: false } if arg == "--json" => Ok(Command::Replay { json: true }),
         Command::Du { dir, json } if dir.as_os_str() == "." && !arg.starts_with('-') => {
             Ok(Command::Du {
                 dir: PathBuf::from(arg),
@@ -475,6 +486,32 @@ mod tests {
             Err(ParseError::TooManyArguments {
                 command: "build",
                 unexpected: "--release".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn replay_takes_the_optional_json_flag() {
+        assert_eq!(
+            parse(&argv(&["replay"])),
+            Ok(Command::Replay { json: false })
+        );
+        assert_eq!(
+            parse(&argv(&["replay", "--json"])),
+            Ok(Command::Replay { json: true })
+        );
+        assert_eq!(
+            parse(&argv(&["replay", "--json", "--json"])),
+            Err(ParseError::TooManyArguments {
+                command: "replay",
+                unexpected: "--json".to_owned()
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["replay", "extra"])),
+            Err(ParseError::TooManyArguments {
+                command: "replay",
+                unexpected: "extra".to_owned()
             })
         );
     }

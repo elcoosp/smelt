@@ -52,14 +52,14 @@ pub fn shr(a: u64, b: u64) -> u64 {
 }
 ";
 
-/// The honest-fallback fixture crate: the still-refused unary-neg body
-/// (W57 covered the div/rem bodies this fixture once carried — the
-/// panic-on-zero and MIN/-1 edges are its acceptance — so the honest
-/// fallback clause rides a genuinely uncovered op instead).
+/// The honest-fallback fixture crate: the still-refused three-argument
+/// body (outside the two-register mini-ABI; W57 covered the div/rem
+/// bodies this fixture once carried and W65 the unary neg, so the honest
+/// fallback clause rides a genuinely uncovered shape).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const DIV_REM_LIB: &str = "\
-pub fn neg(a: i64) -> i64 {
-    -a
+pub fn refused(a: i64, b: i64, c: i64) -> i64 {
+    a + b + c
 }
 ";
 
@@ -499,9 +499,9 @@ fn build_twice_emits_byte_identical_ingots_at_the_shift_edge() {
 /// refused — the neighbor crate takes the per-crate stock fallback (the
 /// §2.4.5 record names the unit), carries NO ingot index, and the shift
 /// crate beside it stays covered (per-crate, never per-build). (The
-/// fixture was the Div/Rem crate until W57 covered it — the refused→
-/// covered flip is that sub-order's acceptance, and this clause's
-/// subject moved to the unary neg.)
+/// fixture was the Div/Rem crate until W57 covered it and the unary neg
+/// until W65 covered it — the refused→covered flip is each sub-order's
+/// acceptance, and this clause's subject is now a three-argument body.)
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn a_neighbor_outside_the_subset_stays_refused_with_the_honest_fallback() {

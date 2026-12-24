@@ -26,6 +26,7 @@ use smelt::cli::{self, Command, ParseError};
 use smelt::du::DuReport;
 use smelt::gc;
 use smelt::release;
+use smelt::replay;
 use smelt::run;
 use smelt::test;
 use smelt::watch;
@@ -96,6 +97,20 @@ fn dispatch(argv: &[OsString]) -> i32 {
             let corruption = report.as_ref().is_err_and(DriverError::is_corruption);
             exit_for(report, corruption)
         }
+        Command::Replay { json } => match replay::run(*json) {
+            Ok(answer) => {
+                print!("{}", answer.output);
+                i32::from(answer.diverged)
+            }
+            Err(error) if error.is_corruption() => {
+                eprintln!("error: {error}");
+                3
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                1
+            }
+        },
         Command::Run => exit_for(run::run(), false),
         Command::Gc => {
             let report = gc::run();
@@ -172,10 +187,10 @@ fn refuse(error: &ParseError) {
 fn help() -> String {
     let mut text = String::new();
     let _ = writeln!(text, "smelt — SMELT-CORE CLI (docs/ARCHITECTURE.md §1.1)");
-    let _ = writeln!(text, "commands: build run test watch why du gc wrap");
+    let _ = writeln!(text, "commands: build run test watch why replay du gc wrap");
     let _ = writeln!(
         text,
-        "  --json (du, why, build)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)"
+        "  --json (du, why, build, replay)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)"
     );
     let _ = writeln!(
         text,
@@ -192,6 +207,10 @@ fn help() -> String {
     let _ = writeln!(
         text,
         "  why [crate]  explain a rerun from recorded reads (real, M2 slice 1)"
+    );
+    let _ = writeln!(
+        text,
+        "  replay       re-run a recorded build from the recorded reads and print a replay receipt: per-unit matched/diverged/skipped; exits non-zero on divergence (real, W63)"
     );
     let _ = writeln!(
         text,

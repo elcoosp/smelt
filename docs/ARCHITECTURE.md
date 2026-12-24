@@ -44,7 +44,7 @@ SMELT-CORE is **five crates** and nothing else:
 │    • Cargo metadata/graph ingestion (never runs cargo builds)          │
 │    • kqueue/inotify watcher + generation certificate                    │
 │    • global memfd jobserver                                             │
-│    • commands: build run test watch why du gc                          │
+│    • commands: build run test watch why du gc wrap                      │
 └──────┬───────────────────────┬──────────────────────────┬──────────────┘
        │ spawn×N + memfd fd    │                          │
        ▼                       ▼                          ▼
@@ -95,6 +95,8 @@ One `memfd_create("smelt-cas", MFD_CLOEXEC)` is `ftruncate`'d to the CAS size an
 **`smelt du [dir]`:** walk target dirs; per artifact query filesystem private-byte count (APFS clone accounting; Linux stat + reflink extent sharing); report logical vs on-disk and dedup savings; shared clones counted ONCE. *Landed at baseline* (`crates/smelt/src/du.rs`).
 
 **`smelt gc`:** roots = live commands' leases + checkout answers' read-lists (§2.2.6); size-tiered compaction (B=1 MiB, G=4, K=4); merge segments, keep only what roots reach; copy on a lowered thread AFTER the command answers; retired segments unlinked after grace period; watermark high/low for budget.
+
+**`smelt wrap <rustc> <args...>`:** the `RUSTC_WRAPPER` cache mode (W61) — a content-addressed replay of rustc's outputs keyed over `rustc --version`, argv, the crate's `.rs` tree, `--extern` contents and the tracked environment; a hit replays the recorded outputs and stdout/stderr under `target/smelt/wrap-cas` without spawning rustc, a miss passes through and records the outputs.
 
 ---
 
@@ -238,7 +240,7 @@ Two identities per item:
 - `-O0` (dev): MIR → Forge SSA IR (32-byte insts, u32 handles) → isel → regalloc → direct encoding. **~30–50 µs/function.** No assembler, no textual round-trip.
 - `-O2` (release): same SSA, full pass pipeline (inline, mem2reg, CSE/GVN, LICM, BCE). The copy-and-patch tier was deleted (its ~40 µs delta is 2% of budget; front-end dominates).
 
-**MIR subset v1 (D-04, new):** the first real emitter covers integer/float arithmetic, comparisons, branches/switches, calls (direct + GOT-indirect), loads/stores of scalars and aggregates with known layout, `Operand::Const` scalars, and `Assert`/`Drop` terminators for non-panicking glue. Everything else (inline asm, exotic intrinsics, unwinding edges beyond §2.5.6's registration, SIMD beyond scalar lowering) records a fallback reason. The subset grows by explicit sub-orders, never silently.
+**MIR subset (D-04: v1 core + W51 v2 checked arithmetic, W53 panic edge, W57 v5 signed div/rem):** the emitter covers 64-bit-word bodies — up to two word-class arguments, `Operand::Const` scalars, `Add`/`Sub`/`Mul`/`Xor`/`And`/`Or`/`Shl`/`Shr`/`Lt` plus the signed `Div`/`Rem` word ops with their zero-divisor and overflow panic edges (W57), the overflow-checked `AddWithOverflow`/`SubWithOverflow`/`MulWithOverflow` tuple and its overflow `Assert` edge (the core's `Op::Check` guard, W51) whose panic edge calls the stock panic body through the GOT (W53), word loads/stores through a pointer, `Return`/`Goto`, a one-arm `SwitchInt` (`Bz`), bounds/overflow `Assert`, direct `FnDef` calls with zero to two word arguments and no cleanup unwind edge, and `Unreachable`. Everything else is refused **per body** (since W58) and recorded with its reason: floats and width-changing casts, indexed places, loops (no φ in Forge SSA), multi-arm switches, other binary/unary ops, drop glue, cleanup unwind edges, inline asm, tail calls. The subset grows by explicit sub-orders, never silently — the `emit_rvalue` refuse arm names the current D-04 v5 boundary (`crates/smelt-codegen/src/forge.rs`).
 
 #### §2.4.4 Ingot record emission
 
@@ -246,7 +248,7 @@ Emit `IngotHeader + code + Reloc[] + rodata + unwind + stackmap` into CAS (§2.5
 
 #### §2.4.5 Automatic per-crate LLVM fallback — and the W58 mixed tier
 
-A crate Forge cannot compile → the plugin records the reason and `smelt` re-invokes rustc **without** `-Zcodegen-backend` (stock LLVM). Fallback is stock rustc, zero maintenance. Granularity was per-crate (D-04 v1–v5): one unsupported item fell back the whole crate's CG. **W58 supersedes that clause for the mixed tier (D-04 v6):** the coverage boundary is the **body**, not the crate. The emitter lowers every body independently — a covered body emits its ingot and joins the crate's partial `Tag::IngotIndex`, a refused body is recorded per body (symbol + reason) in the `Tag::MixedEmit` record beside the identity derivation's content key, and the stock LLVM tier compiles the refused bodies (the measured §2.4.5 re-invocation, the rlib stays the artifact of record for downstream). The mixed link (`smelt_image::link_crate_ingots_mixed`) binds the covered bodies and reserves every call target the Forge tier did not define as a pending extern GOT entry; the executing process binds those to the LLVM tier's code through `Image::bind_extern`, so a covered Forge body calls an LLVM-compiled body through the GOT — the unified ABI contract, cross-backend calls are just indirect calls. A fully covered crate keeps the W46 covered-done gate (no stock CG, `Tag::CoveredEmit`), and a fully refused crate keeps the whole-crate fallback (no index, no mixed record). *Baseline:* "fallback fires correctly" as a gate means the automatic transition from plugin attempt to LLVM re-invocation, tested with a planted unsupported item (W12/W15); the mixed tier is pinned by `crates/smelt-codegen/tests/m9_w58_mixed_backend.rs` through the real plugin, driver, mixed link and an executed Forge→LLVM GOT call.
+A crate Forge cannot compile → the plugin records the reason and `smelt` re-invokes rustc **without** `-Zcodegen-backend` (stock LLVM). Fallback is stock rustc, zero maintenance. Granularity was per-crate (D-04 v1–v5): one unsupported item fell back the whole crate's CG. **W58 supersedes that clause for the mixed tier (D-04 v6):** the coverage boundary is the **body**, not the crate. The emitter lowers every body independently — a covered body emits its ingot and joins the crate's partial `Tag::IngotIndex`, a refused body is recorded per body (symbol + reason) in the `Tag::MixedEmit` record beside the identity derivation's content key, and the stock LLVM tier compiles the refused bodies (the measured §2.4.5 re-invocation, the rlib stays the artifact of record for downstream). The mixed link (`smelt_image::link_crate_ingots_mixed`) binds the covered bodies and reserves every call target the Forge tier did not define as a pending extern GOT entry; the executing process binds those to the LLVM tier's code through `Image::bind_extern`, so a covered Forge body calls an LLVM-compiled body through the GOT — the unified ABI contract, cross-backend calls are just indirect calls. W59 connects that link to the build session: a once-per-cycle `resolve_mixed_units` pass (`crates/smelt-driver/src/sched.rs`) vouches the mixed telemetry (`mixed_vouch`), links the covered ingots into the cycle's shared dev image through `link_crate_ingots_mixed_ride`, and writes `lib<name>.ingot-link` (stored under `Tag::IngotLink`) beside the stock rlib, which stays the primary artifact; any vouch or link failure degrades silently to the stock rlib alone. A fully covered crate keeps the W46 covered-done gate (no stock CG, `Tag::CoveredEmit`), and a fully refused crate keeps the whole-crate fallback (no index, no mixed record). *Baseline:* "fallback fires correctly" as a gate means the automatic transition from plugin attempt to LLVM re-invocation, tested with a planted unsupported item (W12/W15); the mixed tier is pinned by `crates/smelt-codegen/tests/m9_w58_mixed_backend.rs` through the real plugin, driver, mixed link and an executed Forge→LLVM GOT call.
 
 ### §2.5 `smelt-image` — peregrine unified runtime/linker
 
@@ -371,6 +373,8 @@ Every concurrent/durable component (two-slot commit, GC, hot-patch publish, DAG 
 | Warm-edit critical path | — | — | — | **~50 µs** *(derived)* | plugin key + Forge `-O0` emit + publish |
 
 **Warm-edit breakdown (500 kLOC workspace, small edited crate):** watcher 100 µs · session re-entry 200 µs · dep-metadata decode 700 µs (floor #1) · red-green 150 µs · re-typeck body 350 µs · borrowck+MIR 200 µs · plugin emit 40 µs · image patch 10 µs ≈ **1.75 ms**.
+
+**Measured on this host (W60 ratchet):** `perf/baselines.json` pins three real rows recorded on `mac-mini-m4-macos-arm64` (DEV class, commit `6cedc12`, §4.3 shape): `du-walk` p50 19.972 ms, `build-noop` p50 190.469 ms, and the bounds `no-op rebuild` seam p50 4 µs — re-measured by `scripts/perf-measure.py`/`xtask bounds` and gated by `scripts/perf-ratchet.py` (`perf/README.md`). The rest of the table stays the derived/target arithmetic it was authored as; no other row is a measurement on this host.
 
 ### §4.2 Roadmap index (rows → orders → gates)
 

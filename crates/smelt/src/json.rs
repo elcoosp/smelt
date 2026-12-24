@@ -1126,7 +1126,7 @@ mod tests {
     #[test]
     fn every_schema_command_covers_its_emitters_field_set() {
         let schema = Schema::parse(SCHEMA_TEXT).expect("the schema parses");
-        for command in ["du", "why", "build"] {
+        for command in ["du", "why", "build", "replay"] {
             let shape = schema.command(command).expect("the command is covered");
             assert!(
                 shape

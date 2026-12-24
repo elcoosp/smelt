@@ -34,6 +34,18 @@
 //! cannot prove was produced for the same key, and it never caches a failed
 //! compile. Any I/O failure on the cache side falls back to running rustc
 //! directly.
+//!
+//! # Integrity
+//!
+//! The manifest records each cached output's blake3 hash alongside its name
+//! (`<hex> <name>` per line), and the entry's `key` file must match the
+//! invocation's key. Before a hit is served every cached file is read back
+//! and re-hashed; any missing file, hash mismatch or key mismatch is a miss
+//! and drops the bad entry so the next compile records a fresh one. The
+//! bytes written to the destination are the exact verified bytes.
+//!
+//! With `SMELT_WRAP_DEBUG=1` the wrapper prints `smelt-wrap: hit <key>` or
+//! `smelt-wrap: miss <key>` to stderr for each cacheable invocation.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -72,14 +84,30 @@ pub fn run(rustc: &OsStr, args: &[OsString]) -> i32 {
     if let Some(entries) = plan.lookup()
         && plan.replay(&entries)
     {
+        debug_marker("hit", &plan.key);
         return 0;
     }
+    debug_marker("miss", &plan.key);
     let before = plan.snapshot();
     let (code, stdout, stderr) = run_captured(rustc, args);
     if code == 0 {
         plan.record(&before, &stdout, &stderr);
     }
     code
+}
+
+/// One cached output: its file name and the blake3 hash recorded when it was
+/// written.
+struct CachedEntry {
+    name: String,
+    hash: blake3::Hash,
+}
+
+/// Print a deterministic cache marker when `SMELT_WRAP_DEBUG=1`.
+fn debug_marker(outcome: &str, key: &str) {
+    if std::env::var_os("SMELT_WRAP_DEBUG").is_some_and(|value| value == "1") {
+        eprintln!("smelt-wrap: {outcome} {key}");
+    }
 }
 
 /// One cacheable invocation: its key, cache entry path and output destination.
@@ -127,45 +155,102 @@ impl Plan {
         })
     }
 
-    /// Read the cache entry's manifest when it exists and every recorded
-    /// file is present; anything short of that is a miss.
-    fn lookup(&self) -> Option<Vec<String>> {
-        let manifest = fs::read_to_string(self.cache_dir.join("manifest")).ok()?;
-        let entries: Vec<String> = manifest
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if entries.is_empty() {
+    /// Read and verify the cache entry. Every recorded file must exist and
+    /// hash to its manifest value, and the stored key must match ours;
+    /// anything short of that drops the entry and is a miss.
+    fn lookup(&self) -> Option<Vec<CachedEntry>> {
+        self.read_entry()
+    }
+
+    /// Parse the manifest and verify every entry; `None` on any mismatch.
+    fn read_entry(&self) -> Option<Vec<CachedEntry>> {
+        let stored_key = fs::read_to_string(self.cache_dir.join("key")).ok()?;
+        if stored_key.trim() != self.key {
+            self.drop_entry();
             return None;
         }
-        let files = self.cache_dir.join("files");
-        entries
-            .iter()
-            .all(|entry| files.join(entry).is_file())
-            .then_some(entries)
+        let manifest = fs::read_to_string(self.cache_dir.join("manifest")).ok()?;
+        let mut entries = Vec::new();
+        for line in manifest.lines().filter(|line| !line.is_empty()) {
+            let Some((hash, name)) = line.split_once(' ') else {
+                self.drop_entry();
+                return None;
+            };
+            let Ok(hash) = blake3::Hash::from_hex(hash) else {
+                self.drop_entry();
+                return None;
+            };
+            if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+                self.drop_entry();
+                return None;
+            }
+            entries.push(CachedEntry {
+                name: name.to_owned(),
+                hash,
+            });
+        }
+        if entries.is_empty() {
+            self.drop_entry();
+            return None;
+        }
+        for entry in &entries {
+            if !self.verify(entry) {
+                self.drop_entry();
+                return None;
+            }
+        }
+        Some(entries)
+    }
+
+    /// Whether the cached file still hashes to the recorded value.
+    fn verify(&self, entry: &CachedEntry) -> bool {
+        fs::read(self.cache_dir.join("files").join(&entry.name))
+            .is_ok_and(|bytes| blake3::hash(&bytes) == entry.hash)
+    }
+
+    /// Remove a broken entry so the next successful compile can replace it.
+    fn drop_entry(&self) {
+        let _ = fs::remove_dir_all(&self.cache_dir);
     }
 
     /// Restore the recorded outputs and streams; false on any I/O failure so
     /// the caller runs rustc instead.
-    fn replay(&self, entries: &[String]) -> bool {
+    fn replay(&self, entries: &[CachedEntry]) -> bool {
         let (Ok(stdout), Ok(stderr)) = (
             fs::read(self.cache_dir.join("stdout")),
             fs::read(self.cache_dir.join("stderr")),
         ) else {
             return false;
         };
+        let mut payloads = Vec::with_capacity(entries.len());
         for entry in entries {
-            let Some(destination) = self.destination(entry) else {
+            let Some(destination) = self.destination(&entry.name) else {
                 return false;
             };
+            let source = self.cache_dir.join("files").join(&entry.name);
+            let Ok(bytes) = fs::read(&source) else {
+                return false;
+            };
+            if blake3::hash(&bytes) != entry.hash {
+                self.drop_entry();
+                return false;
+            }
+            let permissions = fs::metadata(&source).ok().map(|meta| meta.permissions());
+            payloads.push((destination, bytes, permissions));
+        }
+        for (destination, bytes, permissions) in payloads {
             if let Some(parent) = destination.parent()
                 && !parent.as_os_str().is_empty()
                 && fs::create_dir_all(parent).is_err()
             {
                 return false;
             }
-            if fs::copy(self.cache_dir.join("files").join(entry), &destination).is_err() {
+            if fs::write(&destination, &bytes).is_err() {
+                return false;
+            }
+            if let Some(permissions) = permissions
+                && fs::set_permissions(&destination, permissions).is_err()
+            {
                 return false;
             }
         }
@@ -239,11 +324,15 @@ impl Plan {
         }
         let mut ok = fs::write(tmp.join("stdout"), stdout).is_ok()
             && fs::write(tmp.join("stderr"), stderr).is_ok()
-            && fs::write(tmp.join("manifest"), entries.join("\n")).is_ok()
             && fs::write(tmp.join("key"), format!("{}\n", self.key)).is_ok();
+        let mut manifest = String::new();
         if ok {
             for entry in &entries {
                 let Some(source) = self.destination(entry) else {
+                    ok = false;
+                    break;
+                };
+                let Ok(bytes) = fs::read(&source) else {
                     ok = false;
                     break;
                 };
@@ -251,7 +340,14 @@ impl Plan {
                     ok = false;
                     break;
                 }
+                manifest.push_str(blake3::hash(&bytes).to_hex().as_ref());
+                manifest.push(' ');
+                manifest.push_str(entry);
+                manifest.push('\n');
             }
+        }
+        if ok {
+            ok = fs::write(tmp.join("manifest"), manifest).is_ok();
         }
         if ok && fs::rename(&tmp, &self.cache_dir).is_ok() {
             return;
