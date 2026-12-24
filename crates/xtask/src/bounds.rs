@@ -43,8 +43,8 @@ use smelt_cas::{
     BLAZE_TOLERANCE_PCT, BoundsReport, Certificate, FileStore, Key, Measurement, MemoryStore,
     Metric, Profile, RunnerClass, Store, Tag, Watcher, bounds_fixture, crate_identity_key,
     crate_ingot_index_key, crate_ingot_write_count_key, drive_bounds, drive_launch_gate,
-    metadata_serve_count_key, no_op, planted_over_budget, plugin_fallback_count_key,
-    plugin_fallback_key, selection_key,
+    metadata_serve_count_key, mixed_emit_count_key, no_op, planted_over_budget,
+    plugin_fallback_count_key, plugin_fallback_key, selection_key,
 };
 use smelt_driver::{
     BuildReport, BuildRequest, BuildSession, PollLatencyRow, poll_latency_row, run_build,
@@ -954,8 +954,12 @@ fn push_row_breakdown_json(reading: &CorpusReading) -> String {
             Some(evidence) => {
                 let _ = write!(
                     text,
-                    "{{\"ingots_added\": {}, \"fallback_added\": {}, \"metadata_serves\": {}}}",
-                    evidence.ingots_added, evidence.fallback_added, evidence.metadata_serves
+                    "{{\"ingots_added\": {}, \"fallback_added\": {}, \"mixed_added\": {}, \
+                     \"metadata_serves\": {}}}",
+                    evidence.ingots_added,
+                    evidence.fallback_added,
+                    evidence.mixed_added,
+                    evidence.metadata_serves
                 );
             }
             None => {
@@ -1372,6 +1376,11 @@ pub struct PluginCycleEvidence {
     /// Whether the cycle added a fallback record for the edited unit —
     /// the honest per-crate stock re-invocation (never relabeled).
     pub fallback_added: bool,
+    /// Whether the cycle added a mixed-emit record for the edited unit
+    /// (§5 W58): the crate's covered bodies emitted and its refused
+    /// bodies stayed on the LLVM tier — partial coverage, never relabeled
+    /// as either full coverage or full refusal.
+    pub mixed_added: bool,
     /// Metadata serves the bridge journaled across the closure this
     /// cycle (the count delta) — the dep-metadata decode traffic per
     /// cycle.
@@ -1952,6 +1961,7 @@ fn plugin_cycle_snapshot(root: &Path, crate_name: &str) -> Result<PluginCounts, 
     };
     let fallback_added = count(&plugin_fallback_count_key(crate_name))?;
     let ingots_added = count(&crate_ingot_write_count_key(crate_name))?;
+    let mixed_added = count(&mixed_emit_count_key(crate_name))?;
     // The closure's serve counters: one per dependency rlib path under the
     // driver's out dir. The corpus's members are read off the workspace
     // manifest; a member's rlib rides cargo's dash→underscore crate-name
@@ -1968,6 +1978,7 @@ fn plugin_cycle_snapshot(root: &Path, crate_name: &str) -> Result<PluginCounts, 
     Ok(PluginCounts {
         ingot_writes: ingots_added,
         fallbacks: fallback_added,
+        mixed: mixed_added,
         serves: metadata_serves,
     })
 }
@@ -1981,6 +1992,8 @@ struct PluginCounts {
     ingot_writes: u64,
     /// The fallback record count (cumulative).
     fallbacks: u64,
+    /// The mixed-emit record count (cumulative, §5 W58).
+    mixed: u64,
     /// The metadata serve count summed over the closure's rlib paths
     /// (cumulative).
     serves: u64,
@@ -2041,26 +2054,29 @@ fn warm_edit_command(opts: &WarmEditOpts, plugin: Option<&PathBuf>) -> String {
 /// with no plugin evidence carry no clause.
 #[must_use]
 fn forge_coverage_clause(cycles: &[CycleRow]) -> Option<String> {
-    let (mut covered, mut refused) = (0_u64, 0_u64);
+    let (mut covered, mut mixed, mut refused) = (0_u64, 0_u64, 0_u64);
     for row in cycles {
         if let Some(evidence) = &row.plugin {
-            if evidence.ingots_added > 0 {
+            if evidence.mixed_added {
+                mixed += 1;
+            } else if evidence.ingots_added > 0 {
                 covered += 1;
             } else if evidence.fallback_added {
                 refused += 1;
             }
         }
     }
-    let attempts = covered + refused;
+    let attempts = covered + mixed + refused;
     if attempts == 0 {
         return None;
     }
     let pct = covered * 100 / attempts;
     Some(format!(
-        "{covered}/{attempts} warm cycles rode Forge emit ({pct} % coverage); {refused} \
-         refused the subset and rode stock alone; the covered cycles close covered-done — \
-         the linked ingot is the artifact of record, the stock CG re-invocation eliminated \
-         (§5 W52)"
+        "{covered}/{attempts} warm cycles rode Forge emit ({pct} % coverage); {mixed} mixed \
+         cycles closed partial (the covered ingots linked, the refused bodies on the stock \
+         LLVM tier, §5 W58); {refused} refused the subset and rode stock alone; the covered \
+         cycles close covered-done — the linked ingot is the artifact of record, the stock \
+         CG re-invocation eliminated (§5 W52)"
     ))
 }
 
@@ -2169,6 +2185,7 @@ fn run_warm_cycles(
                     let delta = PluginCycleEvidence {
                         ingots_added: after.ingot_writes.saturating_sub(before.ingot_writes),
                         fallback_added: after.fallbacks > before.fallbacks,
+                        mixed_added: after.mixed > before.mixed,
                         metadata_serves: after.serves.saturating_sub(before.serves),
                     };
                     *before = after;

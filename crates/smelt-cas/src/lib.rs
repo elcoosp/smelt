@@ -177,8 +177,9 @@ pub use ingest::{
 };
 pub use ingot::{
     COVERED_EMIT_LABEL, CrateIngotIndex, INGOT_INDEX_LABEL, Ingot, IngotBuilder, IngotHeader,
-    Reloc, RelocKind, VERSION, aarch64, covered_emit_key, crate_ingot_index_key,
-    crate_ingot_write_count_key, x86_64,
+    MIXED_EMIT_COUNT_LABEL, MIXED_EMIT_LABEL, MixedEmitRecord, RefusedBody, Reloc, RelocKind,
+    VERSION, aarch64, covered_emit_key, crate_ingot_index_key, crate_ingot_write_count_key,
+    mixed_emit_count_key, mixed_emit_key, x86_64,
 };
 pub use jobserver::{
     Grant, JobOp, JobReport, JobViolation, Jobserver, drive_jobs, jobserver_schedule,

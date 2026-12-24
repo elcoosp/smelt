@@ -365,44 +365,53 @@ fn a_covered_leaf_rides_forge_emit_and_a_refused_leaf_names_the_fallback() {
         "the coverage clause names the covered arm (every body emitted): {clause}"
     );
 
-    // The refused arm: the generated corpus's leaf carries a planted
-    // unary-neg body outside the D-04 v5 subset (the leaf's checked-add
-    // bodies cover since W51 and its `a / b` control joined the subset
-    // with W57 — `warm_corpus` plants the still-refused neg shape) —
-    // the per-crate stock fallback is measured and named, never relabeled.
-    let refused_dir = scratch("refused");
-    let members = warm_corpus(&refused_dir);
-    let refused = probe_warm_edit(&plugin_opts(
-        &refused_dir,
+    // The mixed arm: the generated corpus's leaf carries a planted
+    // unary-neg body outside the D-04 v5 subset beside its covered
+    // checked-add bodies. Since W58 the coverage boundary is the body,
+    // not the crate: the covered bodies still emit (the partial index
+    // and the mixed-emit record land) and the refused body stays on the
+    // stock LLVM tier (the fallback counter ticks), measured and named —
+    // never relabeled as full coverage or full refusal.
+    let mixed_dir = scratch("mixed");
+    let members = warm_corpus(&mixed_dir);
+    let mixed = probe_warm_edit(&plugin_opts(
+        &mixed_dir,
         members.last().expect("leaf"),
         true,
         &[],
     ))
-    .expect("the refused probe measures");
-    for (index, cycle) in refused.cycles.iter().enumerate() {
+    .expect("the mixed probe measures");
+    for (index, cycle) in mixed.cycles.iter().enumerate() {
         assert!(
             cycle
                 .plugin
                 .as_ref()
                 .is_some_and(|evidence| evidence.fallback_added),
-            "the refused leaf honestly re-invoked stock in cycle {index}"
+            "the mixed leaf still re-invoked stock for its refused body in cycle {index}"
         );
         assert!(
             cycle
                 .plugin
                 .as_ref()
-                .is_some_and(|evidence| evidence.ingots_added == 0),
-            "the refused leaf emitted no ingots in cycle {index}"
+                .is_some_and(|evidence| evidence.ingots_added > 0),
+            "the mixed leaf's covered bodies still emitted in cycle {index}"
+        );
+        assert!(
+            cycle
+                .plugin
+                .as_ref()
+                .is_some_and(|evidence| evidence.mixed_added),
+            "the mixed leaf recorded the mixed tier in cycle {index}"
         );
     }
-    let clause = refused.forge_coverage.as_deref().unwrap_or_default();
+    let clause = mixed.forge_coverage.as_deref().unwrap_or_default();
     assert!(
-        clause.contains("refused the subset"),
-        "the coverage clause names the refused arm: {clause}"
+        clause.contains("mixed cycles closed partial"),
+        "the coverage clause names the mixed arm: {clause}"
     );
 
     let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_dir_all(&refused_dir);
+    let _ = fs::remove_dir_all(&mixed_dir);
 }
 
 /// The plan's warmup-count constant, re-pinned here so the dev-scale

@@ -7,18 +7,18 @@
 //!
 //! > "A crate Forge cannot compile → the plugin records the reason and
 //! >  `smelt` re-invokes rustc **without** `-Zcodegen-backend` (stock
-//! >  LLVM). … one unsupported item falls back the whole crate's CG,
-//! >  never a mixed-backend crate."
+//! >  LLVM)."
 //!
 //! The plant is D-04's own boundary: an inline-asm body is outside the
-//! v1 subset (`smelt-codegen/src/forge.rs` refuses it with its reason),
-//! so `libb`'s CG must fall back whole — a recorded fallback, **no** ingot
-//! index for the crate, and a successful stock re-invocation — while its
-//! covered sibling `liba`, compiled by the same pipeline in the same
-//! build, still emits its W12 ingot index. That contrast is the proof
-//! that the fallback fired for the *planted reason* and not for an
-//! environment accident, and that per-crate granularity never leaks into
-//! the neighbor crate.
+//! v1 subset (`smelt-codegen/src/forge.rs` refuses it with its reason).
+//! Since W58 the coverage boundary is the **body** (D-04 v6): `libb`'s
+//! covered `doubled` body still emits and joins the partial index, the
+//! planted body is refused per body with its recorded reason in the
+//! `Tag::MixedEmit` record, and the stock LLVM tier re-invokes for it
+//! (the recorded fallback + the stock rlib) — while its covered sibling
+//! `liba`, compiled by the same pipeline in the same build, still emits
+//! its W12 ingot index. That contrast is the proof that the fallback
+//! fired for the *planted reason* and not for an environment accident.
 
 // The load-bearing `extern crate` block every target that links
 // `smelt_driver` must declare (see `crates/smelt/src/main.rs`): this test
@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use smelt_cas::FileStore;
-use smelt_codegen::handle::{fallback_recorded_at, ingot_index_at};
+use smelt_codegen::handle::{fallback_recorded_at, ingot_index_at, mixed_emit_at};
 use smelt_driver::{BuildRequest, run_build};
 
 /// The workspace target dir: the driver binary and the plugin dylib land
@@ -129,11 +129,12 @@ fn build(root: &Path, driver: &Path, plugin: &Path) -> smelt_driver::BuildReport
     .expect("the planted build succeeds through the fallback")
 }
 
-/// The §5 W15 fallback-fires acceptance, verbatim: the planted unsupported
-/// item falls its whole crate back — record, no ingots, stock artifact —
-/// while the covered sibling crate's emit is untouched.
+/// The §5 W15 fallback-fires acceptance, under the W58 per-body boundary:
+/// the planted unsupported item is refused per body — recorded reason,
+/// mixed record, stock artifact — while the crate's covered body still
+/// emits and the covered sibling crate's emit is untouched.
 #[test]
-fn a_planted_unsupported_item_falls_the_whole_crate_back() {
+fn a_planted_unsupported_item_falls_back_per_body_with_the_recorded_reason() {
     let driver = driver_binary();
     let plugin = plugin_dylib();
     let dir = scratch("planted");
@@ -174,19 +175,59 @@ fn a_planted_unsupported_item_falls_the_whole_crate_back() {
 
     // The evidence store: `libb` carries the recorded fallback the driver
     // consulted before honoring the re-invocation (INV-01), and — the
-    // planted-item distinction — no ingot index, because Forge refused
-    // the whole crate's emit. `liba`, covered and compiled by the same
-    // pipeline in the same build, carries its W12 ingot index.
+    // W58 per-body distinction — a mixed-emit record naming the planted
+    // body's symbol and its inline-asm reason, beside a partial ingot
+    // index holding the covered `doubled` body alone. `liba`, covered and
+    // compiled by the same pipeline in the same build, carries its W12
+    // ingot index.
     let fallbacks =
         FileStore::open(&dir.join("target/smelt/fallbacks.cas")).expect("the records store opens");
     assert!(
         fallback_recorded_at(&fallbacks, "libb"),
         "the planted crate's fallback is recorded (§2.4.5)"
     );
-    let planted_index = ingot_index_at(&fallbacks, "libb").expect("libb's index probe reads");
+    let planted_symbol = smelt_cas::Key::domain(
+        smelt_codegen::forge::SYMBOL_LABEL,
+        &[b"libb::planted".as_slice()],
+    );
+    let planted_symbol = u64::from_le_bytes(
+        planted_symbol.as_bytes()[..8]
+            .try_into()
+            .expect("the symbol fold has an 8-byte prefix"),
+    );
+    let mixed = mixed_emit_at(&fallbacks, "libb")
+        .expect("libb's mixed-emit probe reads")
+        .expect("the mixed plant records the per-body refusal");
     assert!(
-        planted_index.is_none(),
-        "a crate Forge refused emits no ingots — the whole-crate fallback (D-04)"
+        mixed
+            .refused()
+            .iter()
+            .any(|body| { body.symbol == planted_symbol && body.reason.contains("inline asm") }),
+        "the refused body's symbol and reason are recorded: {:?}",
+        mixed.refused()
+    );
+    let partial_index = ingot_index_at(&fallbacks, "libb")
+        .expect("libb's index probe reads")
+        .expect("the covered body of the mixed crate still emits its ingot index");
+    assert!(
+        !partial_index.keys().is_empty(),
+        "the covered `doubled` body still emits"
+    );
+    let planted_indexed = partial_index.keys().iter().any(|key| {
+        use smelt_cas::Store as _;
+        let (_, bytes) = fallbacks
+            .get(key)
+            .expect("the index's ingot probes")
+            .expect("every indexed ingot is in the store");
+        smelt_cas::Ingot::from_bytes(&bytes)
+            .expect("the indexed ingot decodes")
+            .header()
+            .symbol
+            == planted_symbol
+    });
+    assert!(
+        !planted_indexed,
+        "the refused planted body never joins the index"
     );
     let covered_index = ingot_index_at(&fallbacks, "liba")
         .expect("liba's index probe reads")

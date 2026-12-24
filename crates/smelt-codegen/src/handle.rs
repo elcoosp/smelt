@@ -30,9 +30,10 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use smelt_cas::{
-    CrateIngotIndex, Error, FallbackRecord, FileStore, IdentityRecord, Ingot, Key, SelectionRecord,
-    Store, Tag, crate_identity_key, crate_ingot_index_key, crate_ingot_write_count_key,
-    harness_selection_key, metadata_serve_count_key, metadata_serve_key, plugin_fallback_count_key,
+    CrateIngotIndex, Error, FallbackRecord, FileStore, IdentityRecord, Ingot, Key, MixedEmitRecord,
+    SelectionRecord, Store, Tag, crate_identity_key, crate_ingot_index_key,
+    crate_ingot_write_count_key, harness_selection_key, metadata_serve_count_key,
+    metadata_serve_key, mixed_emit_count_key, mixed_emit_key, plugin_fallback_count_key,
     plugin_fallback_key, selection_key,
 };
 
@@ -507,6 +508,84 @@ pub fn record_covered_emit(crate_name: &str, record: &IdentityRecord) -> Result<
     commit_locked(path, |store| {
         record_covered_emit_at(store, crate_name, record)
     })
+}
+
+/// Write the crate's mixed-emit record (§5 W58): the per-function backend
+/// mixing telemetry — the identity derivation the attempt's PARTIAL ingot
+/// index belongs to, the covered-body count, and every refused body with
+/// its reason. Domain-keyed under [`smelt_cas::mixed_emit_key`] and
+/// latest-wins like the covered-emit record; the driver's mixed gate
+/// vouches the partial index against the live identity key, so a stale
+/// partial index never serves old covered bodies.
+///
+/// # Errors
+///
+/// Returns the store's failure, rendered with its context.
+pub fn record_mixed_emit_at(
+    store: &mut FileStore,
+    crate_name: &str,
+    record: &MixedEmitRecord,
+) -> Result<(), String> {
+    let encoded = record
+        .encode()
+        .map_err(|error| format!("the mixed-emit record failed to encode: {error}"))?;
+    store
+        .insert(
+            mixed_emit_key(crate_name),
+            Tag::MixedEmit.pack(false),
+            &encoded,
+        )
+        .map_err(|error| format!("the mixed-emit record failed to insert: {error}"))?;
+    bump_count_at(store, &mixed_emit_count_key(crate_name))?;
+    store
+        .commit()
+        .map_err(|error| format!("the mixed-emit record failed to commit: {error}"))?;
+    store
+        .flush()
+        .map_err(|error| format!("the mixed-emit record failed to flush: {error}"))
+}
+
+/// The env-edge wrapper the backend's `codegen_crate` calls: resolve
+/// `SMELT_FALLBACKS`, open or recreate the store, and write the crate's
+/// mixed-emit record.
+///
+/// # Errors
+///
+/// Returns a diagnostic naming the missing variable or the store's
+/// failure.
+pub fn record_mixed_emit(crate_name: &str, record: &MixedEmitRecord) -> Result<(), String> {
+    let path = fallbacks_path().ok_or_else(|| {
+        "smelt-codegen: SMELT_FALLBACKS is not set; the coordinator names the records store"
+            .to_owned()
+    })?;
+    commit_locked(path, |store| {
+        record_mixed_emit_at(store, crate_name, record)
+    })
+}
+
+/// The mixed-emit record the plugin last wrote for `crate_name` from
+/// `store`, or `None` when the crate carries none.
+///
+/// # Errors
+///
+/// Returns the store's read failure or a decode fault, rendered with its
+/// context; a missing store reads as `Ok(None)`.
+pub fn mixed_emit_at(
+    store: &FileStore,
+    crate_name: &str,
+) -> Result<Option<MixedEmitRecord>, String> {
+    let Some((tag, bytes)) = store
+        .get(&mixed_emit_key(crate_name))
+        .map_err(|error| format!("the mixed-emit record failed to read: {error}"))?
+    else {
+        return Ok(None);
+    };
+    if !matches!(Tag::unpack(tag), Some((Tag::MixedEmit, _))) {
+        return Err("the record at a mixed-emit key is not a mixed-emit record".to_owned());
+    }
+    MixedEmitRecord::decode(&bytes)
+        .map(Some)
+        .map_err(|error| format!("the mixed-emit record failed to decode: {error}"))
 }
 
 /// The ingot index the plugin last emitted for `crate_name` from `store`,

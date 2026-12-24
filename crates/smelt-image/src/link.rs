@@ -433,6 +433,20 @@ pub struct CrateLink {
     pub bindings: Vec<IngotBinding>,
 }
 
+/// One mixed-backend crate link (§5 W58): the covered bodies the partial
+/// index names are bound in the image, and every cross-function call
+/// target the image does not carry (a body the Forge tier refused to the
+/// LLVM tier) is reserved as a pending extern symbol the executing
+/// process binds through [`Image::bind_extern`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MixedLink {
+    /// The covered bindings, in the link's deterministic order.
+    pub link: CrateLink,
+    /// The pending extern symbols the covered bodies call into, sorted —
+    /// the LLVM tier's hooks.
+    pub externs: Vec<u64>,
+}
+
 /// The loader's failures: every variant names the step and the subject,
 /// so a missing index is distinguishable from a vouched-records violation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -676,7 +690,28 @@ pub fn link_crate_ingots(
     image: &mut Image,
     crate_name: &str,
 ) -> Result<CrateLink, LinkError> {
-    link_indexed_ingots(store, image, crate_name, false)
+    link_indexed_ingots(store, image, crate_name, false, false).map(|(link, _)| link)
+}
+
+/// Link one crate's PARTIALLY covered ingot set (the §5 W58 per-function
+/// backend mixing): the crate's partial `Tag::IngotIndex` names the
+/// bodies the Forge tier covered; every cross-function call target the
+/// index does not define and the image has not bound is reserved as a
+/// pending extern symbol instead of failing the link. The mixed executor
+/// binds those symbols to the LLVM tier's code through
+/// [`Image::bind_extern`], so a covered Forge body calls an LLVM-compiled
+/// body through the GOT — the unified ABI contract.
+///
+/// # Errors
+///
+/// The same classes as [`link_crate_ingots`].
+pub fn link_crate_ingots_mixed(
+    store: &FileStore,
+    image: &mut Image,
+    crate_name: &str,
+) -> Result<MixedLink, LinkError> {
+    link_indexed_ingots(store, image, crate_name, false, true)
+        .map(|(link, externs)| MixedLink { link, externs })
 }
 
 /// Link one crate's emitted ingot set from the real store into `image`,
@@ -695,7 +730,7 @@ pub fn link_crate_ingots_ride(
     image: &mut Image,
     crate_name: &str,
 ) -> Result<CrateLink, LinkError> {
-    link_indexed_ingots(store, image, crate_name, true)
+    link_indexed_ingots(store, image, crate_name, true, false).map(|(link, _)| link)
 }
 
 /// The shared link body: fetch + vouch the index's set, reserve the panic
@@ -712,7 +747,8 @@ fn link_indexed_ingots(
     image: &mut Image,
     crate_name: &str,
     version_moves: bool,
-) -> Result<CrateLink, LinkError> {
+    pending_externs: bool,
+) -> Result<(CrateLink, Vec<u64>), LinkError> {
     let index_key = crate_ingot_index_key(crate_name);
     let Some((index_tag, index_bytes)) = store.get(&index_key)? else {
         return Err(LinkError::Missing(format!(
@@ -744,6 +780,35 @@ fn link_indexed_ingots(
     image
         .reserve_extern(smelt_cas::panic_extern_symbol())
         .map_err(LinkError::from)?;
+
+    // W58 mixed-backend reserve: a covered body's call target the index
+    // does not define and the image has not bound is reserved as a pending
+    // extern symbol BEFORE any link — the caller's GotIndirectCall then
+    // patches against a GOT entry the executing process publishes with the
+    // LLVM tier's address. A symbol the set itself defines is left to the
+    // callees-first link order below.
+    let mut externs = Vec::new();
+    if pending_externs {
+        let defined: std::collections::HashSet<u64> = ingots
+            .iter()
+            .map(|(_, ingot)| ingot.header().symbol)
+            .collect();
+        for (_, ingot) in &ingots {
+            for reloc in ingot.relocs() {
+                if reloc.kind_enum().is_some_and(RelocKind::is_got_call)
+                    && !defined.contains(&reloc.target)
+                    && image.binding(reloc.target).is_err()
+                {
+                    image
+                        .reserve_extern(reloc.target)
+                        .map_err(LinkError::from)?;
+                    externs.push(reloc.target);
+                }
+            }
+        }
+        externs.sort_unstable();
+        externs.dedup();
+    }
 
     // Link callees first (a leaf carries no code-control relocation, a
     // caller's patch names a bound symbol), then increasing key order.
@@ -777,8 +842,11 @@ fn link_indexed_ingots(
             cross_function,
         });
     }
-    Ok(CrateLink {
-        crate_name: crate_name.to_owned(),
-        bindings,
-    })
+    Ok((
+        CrateLink {
+            crate_name: crate_name.to_owned(),
+            bindings,
+        },
+        externs,
+    ))
 }

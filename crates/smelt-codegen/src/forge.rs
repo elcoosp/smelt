@@ -20,8 +20,11 @@
 //! [`emit`]: smelt_cas::forge::emit
 //!
 //! **The D-04 v1 subset, exactly as this lowering accepts it** (everything
-//! else records the fallback reason and the crate falls back whole, §2.4.5
-//! — "the subset grows by explicit sub-orders, never silently"):
+//! else records a per-body refusal: since W58 the coverage boundary is the
+//! body, not the crate — [`crate_emit_with`] records each refused body
+//! with its reason and the stock LLVM tier compiles it, while the covered
+//! bodies still emit; §2.4.5 — "the subset grows by explicit sub-orders,
+//! never silently"):
 //!
 //! * arriving arguments: at most two ([`MAX_ARGS`] — the mini-ABI's two
 //!   call-argument registers), each a 64-bit-class integer, bool, char, or
@@ -130,9 +133,9 @@ impl CrateIngots {
 
 /// Emit one [`Ingot`] per body owner of the crate (§2.4.4, W12): every
 /// body whose MIR is inside the D-04 v1 subset lowers to a Forge SSA body
-/// and emits through the cas `-O0` pipeline; the first body outside the
-/// subset fails the whole crate with its reason (§2.4.5 — per-crate
-/// granularity, never a mixed-backend crate).
+/// and emits through the cas `-O0` pipeline. Since W58 the all-or-nothing
+/// wrapper: the first body outside the subset fails the whole call with
+/// its reason — the per-body mixed emit is [`crate_emit_with`].
 ///
 /// # Errors
 ///
@@ -177,6 +180,100 @@ pub fn crate_ingots_with(
     tcx: TyCtxt<'_>,
     prior: &dyn Fn(Key) -> Option<Vec<u8>>,
 ) -> Result<(CrateIngots, u64, u64), String> {
+    let emit = crate_emit_with(tcx, prior)?;
+    if let Some(refusal) = emit.refused().first() {
+        return Err(refusal.reason.clone());
+    }
+    Ok((emit.ingots, emit.retained, emit.derived))
+}
+
+/// One body the Forge tier refused on a mixed-emit attempt (W58): the
+/// body owner's stable symbol id and the honest lowering reason the LLVM
+/// tier's code answers for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyRefusal {
+    /// Stable symbol id of the refused body owner (the same link id its
+    /// ingot would carry).
+    pub symbol: u64,
+    /// The lowering refusal.
+    pub reason: String,
+}
+
+/// One crate's W58 emit: the covered bodies' ingot set plus the bodies
+/// the Forge tier refused (per body, never per crate — the §2.4.5
+/// all-or-nothing clause grows a mixed tier). An empty refusal list is
+/// the fully covered emit (W46's artifact-of-record gate); a non-empty
+/// list beside a non-empty ingot set is the mixed crate whose refused
+/// bodies the stock LLVM tier compiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrateEmit {
+    ingots: CrateIngots,
+    refused: Vec<BodyRefusal>,
+    retained: u64,
+    derived: u64,
+}
+
+impl CrateEmit {
+    /// The covered bodies' ingot set.
+    #[must_use]
+    pub fn ingots(&self) -> &CrateIngots {
+        &self.ingots
+    }
+
+    /// The refused bodies, in symbol order (INV-03).
+    #[must_use]
+    pub fn refused(&self) -> &[BodyRefusal] {
+        &self.refused
+    }
+
+    /// True when every body the emit walked was covered (the W46
+    /// full-coverage gate).
+    #[must_use]
+    pub fn is_fully_covered(&self) -> bool {
+        self.refused.is_empty()
+    }
+
+    /// True when the crate carries both covered ingots and refused bodies
+    /// — the per-function mixed crate (§5 W58).
+    #[must_use]
+    pub fn is_mixed(&self) -> bool {
+        !self.refused.is_empty() && !self.ingots.ingots().is_empty()
+    }
+
+    /// The bodies the evidence store retained (W50 NOUN B).
+    #[must_use]
+    pub fn retained(&self) -> u64 {
+        self.retained
+    }
+
+    /// The bodies this session lowered and derived.
+    #[must_use]
+    pub fn derived(&self) -> u64 {
+        self.derived
+    }
+}
+
+/// The W58 per-function backend mixing emit: lower every body
+/// independently — a body inside the subset emits its ingot, a body
+/// outside it is recorded in [`CrateEmit::refused`] with its reason — so
+/// one unsupported item no longer falls the whole crate back to LLVM.
+/// The covered bodies' ingots are the hot tier; the refused bodies stay
+/// the stock LLVM tier's to compile (the driver re-invokes stock rustc as
+/// ever, and the mixed link binds the refused symbols through the GOT).
+///
+/// Retention (W50 NOUN B) rides unchanged: a key the prior emit already
+/// carries retains its ingot; the refused bodies have no record and
+/// re-lower (and re-refuse) every attempt.
+///
+/// # Errors
+///
+/// Returns the crate-level derivation failure (target/panic/tier
+/// derivation), a retained record's decode failure, or a vouch failure —
+/// never a per-body refusal (those are the emit's data).
+pub fn crate_emit_with(
+    tcx: TyCtxt<'_>,
+    prior: &dyn Fn(Key) -> Option<Vec<u8>>,
+) -> Result<CrateEmit, String> {
     let tier = tier_of(tcx);
     let target = target_of(tcx)?;
     let panic = panic_of(tcx)?;
@@ -192,6 +289,7 @@ pub fn crate_ingots_with(
     // release-tier edge) never consults when retention is off there.
     let mut lowered = Vec::with_capacity(bodies.len());
     let mut ingots: Vec<(Key, Ingot)> = Vec::with_capacity(bodies.len());
+    let mut refused: Vec<BodyRefusal> = Vec::new();
     let mut retained_count = 0u64;
     let mut derived_count = 0u64;
     // W50 NOUN A: the walk's own wall (the identity fold + the key
@@ -236,9 +334,17 @@ pub fn crate_ingots_with(
             retained_count += 1;
             continue;
         }
-        let ssa = lower_body(tcx, def, body)?;
-        lowered.push((compile_id, ssa, symbol, key));
-        derived_count += 1;
+        // W58: the per-body decision. A refusal is data (the mixed crate's
+        // refused set), not a crate failure — the coverage boundary is the
+        // body, the §2.4.5 all-or-nothing clause superseded for the mixed
+        // tier.
+        match lower_body(tcx, def, body) {
+            Ok(ssa) => {
+                lowered.push((compile_id, ssa, symbol, key));
+                derived_count += 1;
+            }
+            Err(reason) => refused.push(BodyRefusal { symbol, reason }),
+        }
     }
     smelt_cas::session_clock::note("retention_walk", walk_started);
     let callees: std::collections::BTreeMap<u64, Body> = lowered
@@ -257,7 +363,14 @@ pub fn crate_ingots_with(
             .map_err(|error| format!("the emit refused the body {symbol:#x}: {error}"))?;
         ingots.push((key, ingot));
     }
-    Ok((CrateIngots::new(ingots), retained_count, derived_count))
+    refused.sort_by_key(|body| body.symbol);
+    refused.dedup_by_key(|body| body.symbol);
+    Ok(CrateEmit {
+        ingots: CrateIngots::new(ingots),
+        refused,
+        retained: retained_count,
+        derived: derived_count,
+    })
 }
 
 /// The §2.4.3 `-O2` pipeline over one lowered body: the five plan-named

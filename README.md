@@ -62,7 +62,7 @@ cargo run -p smelt -- build
 
 - **One storage primitive.** A single mapping holds the two-slot head, immutable segments, the chunk tier and every record the engine stores. A commit flips the inactive head slot only after the segment digest and CRC32C are in place, so a torn write is ignored and never served.
 - **A resident compiler driver.** Worker processes loop rustc's driver entrypoint over a CAS-backed `FileLoader` and `MetadataLoader` bridge, and a two-phase FE/CG scheduler gates a crate's front-end on its dependencies' metadata, never their codegen, so codegen overlaps the next front-end.
-- **A real codegen backend, with an honest fallback.** The `-Zcodegen-backend` plugin lowers covered MIR bodies into Forge SSA and emits ingot records; anything outside the covered subset falls back per crate through a recorded reason instead of a silent wrong answer.
+- **A real codegen backend, with per-function backend mixing.** The `-Zcodegen-backend` plugin lowers covered MIR bodies into Forge SSA and emits ingot records; a body outside the covered subset is recorded per body and stays on the stock LLVM tier, and the mixed link routes the covered body's call into the LLVM-compiled body through the GOT — one crate, two backends, no silent wrong answer.
 - **An in-memory execution image.** Dual-mapped W^X pages, a GOT release store, hot-patching while a process runs, and a deterministic release export that reopens and executes its own bytes.
 - **Tests selected by behaviour, not by name.** Per-body compile keys and entered code identities mean only tests whose code changed rerun; unchanged tests serve stored verdicts through a fork-server.
 - **Speculate on save.** The watcher maps a save to its crate, runs the front-end on an idle worker, and an arriving build either serves that record warm or cancels it when a newer save lands.
@@ -128,7 +128,7 @@ cargo run -p xtask -- bounds --check               # run the benches and record 
 ## Status
 
 > [!NOTE]
-> Experimental and unreleased. The workspace is version `1.0.0` with `publish = false`, and the repository has no tagged release yet. Every authored work order (`W00`–`W57`) is closed; what remains is measurement and rider rows tracked in `docs/STATUS.md`, and the next order needs maintainer authoring.
+> Experimental and unreleased. The workspace is version `1.0.0` with `publish = false`, and the repository has no tagged release yet. Every authored work order (`W00`–`W58`) is closed; what remains is measurement and rider rows tracked in `docs/STATUS.md`, and the next order needs maintainer authoring.
 
 - CI runs `fmt`, `clippy` (pedantic, denied), tests and benches on `ubuntu-latest` and `macos-14` (arm64).
 - Measured performance rows are recorded with their INV-12 tuple (commit, runner class, corpus, command); reference-Mac numbers stay pending until the maintainer runs the kit.
