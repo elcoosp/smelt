@@ -102,6 +102,7 @@ Every concurrent or durable seam is split the same way: a sans-IO decision core,
 | `smelt why [crate]` | Explains a rerun from recorded reads, group by group. |
 | `smelt du [dir]` | Logical vs on-disk bytes and dedup savings for a tree. |
 | `smelt gc` | Collects the records store down to live leases and the answer of record, reaping stale leases. |
+| `smelt wrap <rustc> <args...>` | `RUSTC_WRAPPER` cache mode: content-addressed replay of rustc outputs under `target/smelt/wrap-cas`. |
 
 `--json` turns `du`, `why` and `build` into one schema'd JSON object (`schema/cli.v1.json`). Exit codes: `0` success, `1` build failure, `2` usage error, `3` store corruption.
 
@@ -128,7 +129,7 @@ cargo run -p xtask -- bounds --check               # run the benches and record 
 ## Status
 
 > [!NOTE]
-> Experimental and unreleased. The workspace is version `1.0.0` with `publish = false`, and the repository has no tagged release yet. Every authored work order (`W00`–`W58`) is closed; what remains is measurement and rider rows tracked in `docs/STATUS.md`, and the next order needs maintainer authoring.
+> Experimental and unreleased. The workspace is version `1.0.0` with `publish = false`, and the repository has no tagged release yet. Every authored work order (`W00`–`W62`) is closed; what remains is measurement and rider rows tracked in `docs/STATUS.md`, and the next order needs maintainer authoring.
 
 - CI runs `fmt`, `clippy` (pedantic, denied), tests and benches on `ubuntu-latest` and `macos-14` (arm64).
 - Measured performance rows are recorded with their INV-12 tuple (commit, runner class, corpus, command); reference-Mac numbers stay pending until the maintainer runs the kit.
