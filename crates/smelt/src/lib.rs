@@ -51,6 +51,7 @@ pub mod json;
 pub mod release;
 pub mod replay;
 pub mod run;
+pub mod stats;
 pub mod test;
 pub mod watch;
 pub mod why;
@@ -63,6 +64,7 @@ pub use gc::{GcError, GcReport, LeaseGuard};
 pub use json::{JsonError, JsonValue, Schema, SchemaError};
 pub use release::{ReleaseAnswer, ReleaseError, ReleaseExport};
 pub use run::{CycleReport, ExecutedAnswer, ReloadAudit, ReloadStep, RunError, RunSession};
+pub use stats::StatsReport;
 pub use test::{TestError, TestOptions};
 pub use watch::{
     ServeOutcome, ServeReport, SpecCycle, SpecTurn, SpeculationRecord, WatchError, WatchSession,
