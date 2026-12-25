@@ -689,14 +689,55 @@ impl Image {
         if ingot.header().symbol != symbol {
             return Err(Error::Conflict);
         }
+        // W74: publish is atomic per patch. Snapshot the bookkeeping before
+        // placement so a failure after placement (an unencodable relocation,
+        // a missing target, a truncated site) restores the previous binding
+        // instead of leaving the symbol pointing at a half-patched slot.
+        let before_place = self.bound.clone();
+        let before_cursors = (self.slot_cursor, self.rodata_cursor, self.unwind_cursor);
         let placed = self.place_with(ingot, republish)?;
+        let after_place = self.bound.clone();
+        let after_cursors = (self.slot_cursor, self.rodata_cursor, self.unwind_cursor);
+        let previous_key = self.bound_keys.get(&symbol).copied();
+        let previous_relocs = self.live_relocs.get(&symbol).cloned();
+        let previous_journal = self.publish_log.len();
         let binding = self.bind(symbol, &placed, got_entry);
         // The patched version carries its own compile identity: the map's
         // entry moves with it, so a subsequent link's idempotency check
         // compares against the LIVE body, never the patched-over one.
         self.bound_keys.insert(symbol, ingot.header().key);
-        self.emit(&binding, ingot, true, true)?;
         self.live_relocs.insert(symbol, ingot.relocs().to_vec());
+        if let Err(err) = self.emit(&binding, ingot, true, true) {
+            let relocated = after_place != before_place;
+            self.bound = after_place;
+            if relocated {
+                // The relayout's writer cursors name the live set's new
+                // compaction; keep them so later placements do not overlap.
+                (self.slot_cursor, self.rodata_cursor, self.unwind_cursor) = after_cursors;
+            } else {
+                // No relayout moved the live set: the failed placement's
+                // reserved cursors are dead space and are reclaimed too.
+                (self.slot_cursor, self.rodata_cursor, self.unwind_cursor) = before_cursors;
+            }
+            match previous_key {
+                Some(key) => {
+                    self.bound_keys.insert(symbol, key);
+                }
+                None => {
+                    self.bound_keys.remove(&symbol);
+                }
+            }
+            match previous_relocs {
+                Some(relocs) => {
+                    self.live_relocs.insert(symbol, relocs);
+                }
+                None => {
+                    self.live_relocs.remove(&symbol);
+                }
+            }
+            self.publish_log.truncate(previous_journal);
+            return Err(err);
+        }
         Ok(binding)
     }
 
