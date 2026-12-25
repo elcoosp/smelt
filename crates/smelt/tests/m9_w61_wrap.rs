@@ -191,15 +191,34 @@ fn help_lists_the_wrap_command() {
     assert!(text.contains("wrap <rustc>"), "{text}");
 }
 
+/// Resolve a real `rustc` from the environment or `PATH`, never a hardcoded
+/// toolchain path. Fails with a clear message when no compiler is reachable.
+fn real_rustc() -> PathBuf {
+    if let Some(rustc) = std::env::var_os("RUSTC")
+        && !rustc.is_empty()
+    {
+        return PathBuf::from(rustc);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("rustc");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    panic!("the real rustc smoke needs `rustc`: set RUSTC or put rustc on PATH");
+}
+
 #[test]
-#[ignore = "spawns the real rustc; run with --ignored"]
 fn real_rustc_smoke() {
     let root = scratch("real");
     fs::write(root.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let rustc = real_rustc();
     let out_dir = root.join("target/debug/deps");
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_smelt"))
+            .env("SMELT_WRAP_DEBUG", "1")
             .arg("wrap")
             .arg(&rustc)
             .args([
@@ -214,13 +233,14 @@ fn real_rustc_smoke() {
             .arg(&out_dir)
             .arg(root.join("src/lib.rs"))
             .output()
-            .unwrap()
+            .unwrap_or_else(|error| panic!("spawning smelt wrap failed: {error}"))
     };
     let first = run();
+    let first_stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "stderr: {first_stderr}");
     assert!(
-        first.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&first.stderr)
+        first_stderr.contains("smelt-wrap: miss"),
+        "stderr: {first_stderr}"
     );
     let names: Vec<String> = fs::read_dir(&out_dir)
         .unwrap()
@@ -234,9 +254,10 @@ fn real_rustc_smoke() {
         "{names:?}"
     );
     let second = run();
+    let second_stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(second.status.success(), "stderr: {second_stderr}");
     assert!(
-        second.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&second.stderr)
+        second_stderr.contains("smelt-wrap: hit"),
+        "stderr: {second_stderr}"
     );
 }
