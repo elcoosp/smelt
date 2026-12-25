@@ -16,9 +16,19 @@ name: ci
 # clippy pedantic, tests, benches. The driver slices are nightly-only by
 # the plan's own header ("pinned nightly, zero rustc source patches");
 # the rustc-dev component ships the rustc crates smelt-driver drives.
+# One CI run per branch, not two: `github.head_ref` names the source branch
+# on a pull request and is empty on a push, so the fallback (`github.ref_name`)
+# gives pushes — now only `main` — their own stable group while a PR and its
+# branch push share a single group. Fork PRs are scoped by their head
+# repository so a fork branch named `main` cannot cancel the post-merge run.
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   gates:
