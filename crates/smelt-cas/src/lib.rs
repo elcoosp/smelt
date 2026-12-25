@@ -115,6 +115,7 @@ mod sim;
 mod speculate;
 pub mod stats;
 mod testsel;
+mod verify;
 mod vfs;
 mod watch;
 mod why;
@@ -150,8 +151,8 @@ pub use forge::{
 };
 pub use format::{
     ARENA_OFF, COLD_BIT, EXEC_BIT, FORMAT_VERSION, HEAD_BYTES, IndexEntry, Key, NAMESPACE,
-    SLOT_LEN, SegFooter, SegHeader, Tag, exec_bit, pack_place, place_is_cold, place_mark_cold,
-    unpack_place,
+    SLOT_LEN, SLOT0_OFF, SLOT1_OFF, SegFooter, SegHeader, Tag, exec_bit, pack_place, place_is_cold,
+    place_mark_cold, unpack_place,
 };
 pub use gc::{
     CollectOp, Collection, GC_BASE_BYTES, GC_FANOUT, GC_TIERS, GcPolicy, Retired, Roots, collect,
@@ -251,6 +252,7 @@ pub use speculate::{
     speculation_key,
 };
 pub use testsel::{CodeId, Postings, Select, select};
+pub use verify::{VerifyFinding, VerifyKind, VerifyReport, verify_store};
 pub use vfs::{CasFileLoader, FileLoader};
 pub use watch::{
     Certificate, EV_ADD, EV_CLEAR, EV_ENABLE, EV_ERROR, EVFILT_VNODE, KqueueDecision,
