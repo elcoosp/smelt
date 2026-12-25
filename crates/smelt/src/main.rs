@@ -23,6 +23,7 @@ use std::fmt::Write as _;
 
 use smelt::build;
 use smelt::cli::{self, Command, ParseError};
+use smelt::doctor;
 use smelt::du::DuReport;
 use smelt::gc;
 use smelt::release;
@@ -30,6 +31,7 @@ use smelt::replay;
 use smelt::run;
 use smelt::stats;
 use smelt::test;
+use smelt::verify;
 use smelt::watch;
 use smelt::why;
 use smelt::wrap;
@@ -101,6 +103,21 @@ fn dispatch(argv: &[OsString]) -> i32 {
         Command::Stats { json } => {
             print!("{}", stats::run(*json));
             0
+        }
+        Command::Verify { json } => match verify::run(*json) {
+            Ok(answer) => {
+                print!("{}", answer.output);
+                answer.code
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                1
+            }
+        },
+        Command::Doctor { json } => {
+            let answer = doctor::run(*json);
+            print!("{}", answer.output);
+            answer.code
         }
         Command::Replay { json } => match replay::run(*json) {
             Ok(answer) => {
@@ -194,11 +211,11 @@ fn help() -> String {
     let _ = writeln!(text, "smelt — SMELT-CORE CLI (docs/ARCHITECTURE.md §1.1)");
     let _ = writeln!(
         text,
-        "commands: build run test watch why replay du gc wrap stats"
+        "commands: build run test watch why replay du gc wrap stats verify doctor"
     );
     let _ = writeln!(
         text,
-        "  --json (du, why, build, replay, stats)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)"
+        "  --json (du, why, build, replay, stats, verify, doctor)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)"
     );
     let _ = writeln!(
         text,
@@ -243,6 +260,14 @@ fn help() -> String {
     let _ = writeln!(
         text,
         "  wrap <rustc> <rustc-args...>  RUSTC_WRAPPER cache mode: run the real rustc and replay cached outputs/stdout/stderr on a content-addressed hit under target/smelt/wrap-cas (real, W61)"
+    );
+    let _ = writeln!(
+        text,
+        "  verify       walk the records store arena read-only and report integrity findings; exits 3 on findings, 0 when clean or absent (real, W75)"
+    );
+    let _ = writeln!(
+        text,
+        "  doctor       read-only environment readiness report: pinned toolchain, rustc-dev, codegen plugin, records store and wrap cache (real, W75)"
     );
     text
 }

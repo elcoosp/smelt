@@ -45,9 +45,11 @@ use std::path::Path;
 use smelt_cas::{Group, Profile};
 use smelt_driver::{BuildReport, UnitOutcome, UnitWhy, WhySummary};
 
+use crate::doctor::DoctorReport;
 use crate::du::DuReport;
 use crate::release::ReleaseExport;
 use crate::stats::StatsReport;
+use crate::verify::VerifyOutcome;
 use crate::why::group_name;
 
 /// The embedded `schema/cli.v1.json`: the schema the contract names, and
@@ -859,6 +861,70 @@ pub fn stats_object(report: &StatsReport) -> JsonValue {
         ("report_units".to_owned(), optional(report.report_units)),
         ("report_reused".to_owned(), optional(report.report_reused)),
         ("report_rebuilt".to_owned(), optional(report.report_rebuilt)),
+    ])
+}
+
+/// The `verify` object: the read-only store integrity walk's answer,
+/// field-for-field what `VerifyOutcome::render` prints.
+#[must_use]
+pub fn verify_object(outcome: &VerifyOutcome) -> JsonValue {
+    let findings = outcome
+        .findings
+        .iter()
+        .map(|finding| {
+            JsonValue::Object(vec![
+                ("kind".to_owned(), JsonValue::Str(finding.kind.to_owned())),
+                ("offset".to_owned(), JsonValue::Uint(finding.offset)),
+            ])
+        })
+        .collect();
+    JsonValue::Object(vec![
+        ("command".to_owned(), JsonValue::Str("verify".to_owned())),
+        (
+            "path".to_owned(),
+            JsonValue::Str(outcome.path.display().to_string()),
+        ),
+        ("present".to_owned(), JsonValue::Bool(outcome.present)),
+        ("clean".to_owned(), JsonValue::Bool(outcome.clean)),
+        ("generation".to_owned(), JsonValue::Uint(outcome.generation)),
+        (
+            "segments_walked".to_owned(),
+            JsonValue::Uint(outcome.segments_walked),
+        ),
+        (
+            "records_checked".to_owned(),
+            JsonValue::Uint(outcome.records_checked),
+        ),
+        ("findings".to_owned(), JsonValue::Array(findings)),
+    ])
+}
+
+/// The `doctor` object: the environment readiness rows, field-for-field
+/// what `DoctorReport::render` prints.
+#[must_use]
+pub fn doctor_object(report: &DoctorReport) -> JsonValue {
+    let rows = report
+        .rows
+        .iter()
+        .map(|row| {
+            JsonValue::Object(vec![
+                ("name".to_owned(), JsonValue::Str(row.name.to_owned())),
+                (
+                    "status".to_owned(),
+                    JsonValue::Str(row.status.label().to_owned()),
+                ),
+                ("reason".to_owned(), JsonValue::Str(row.reason.clone())),
+            ])
+        })
+        .collect();
+    JsonValue::Object(vec![
+        ("command".to_owned(), JsonValue::Str("doctor".to_owned())),
+        (
+            "root".to_owned(),
+            JsonValue::Str(report.root.display().to_string()),
+        ),
+        ("ready".to_owned(), JsonValue::Bool(report.ready())),
+        ("rows".to_owned(), JsonValue::Array(rows)),
     ])
 }
 
