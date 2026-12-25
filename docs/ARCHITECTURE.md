@@ -44,7 +44,7 @@ SMELT-CORE is **five crates** and nothing else:
 │    • Cargo metadata/graph ingestion (never runs cargo builds)          │
 │    • kqueue/inotify watcher + generation certificate                    │
 │    • global memfd jobserver                                             │
-│    • commands: build run test watch why du gc wrap                      │
+│    • commands: build run test watch why du gc wrap replay stats         │
 └──────┬───────────────────────┬──────────────────────────┬──────────────┘
        │ spawn×N + memfd fd    │                          │
        ▼                       ▼                          ▼
@@ -97,6 +97,10 @@ One `memfd_create("smelt-cas", MFD_CLOEXEC)` is `ftruncate`'d to the CAS size an
 **`smelt gc`:** roots = live commands' leases + checkout answers' read-lists (§2.2.6); size-tiered compaction (B=1 MiB, G=4, K=4); merge segments, keep only what roots reach; copy on a lowered thread AFTER the command answers; retired segments unlinked after grace period; watermark high/low for budget.
 
 **`smelt wrap <rustc> <args...>`:** the `RUSTC_WRAPPER` cache mode (W61) — a content-addressed replay of rustc's outputs keyed over `rustc --version`, argv, the crate's `.rs` tree, `--extern` contents and the tracked environment; a hit replays the recorded outputs and stdout/stderr under `target/smelt/wrap-cas` without spawning rustc, a miss passes through and records the outputs.
+
+With `SMELT_WRAP_MAX_BYTES` set the cache keeps a byte budget (W70): after a miss stores its entry, entries are evicted oldest-first by directory mtime until the cache is at or under budget, never the entry just written; an absent, unparsable or zero budget disables eviction. `SMELT_WRAP_DEBUG=1` prints one hit/miss/evict marker per invocation.
+
+**`smelt replay`:** re-run a recorded generation's build from its recorded reads and print a receipt (W63). **`smelt stats [--json]`:** a cumulative usage snapshot of the checkout — the wrap cache's entries and bytes, the records store arena's bytes and record counts, and the latest recorded build report's reused/rebuilt counts; absent artifacts are honest zero rows (W69). **Store integrity:** `smelt_cas::verify_store` walks an arena read-only and reports head, segment, record-CRC, content-address and torn-tail findings instead of stopping at the first one (W71). **Hot-patch atomicity:** a patch that fails during publish restores the previous binding and reloc table, so the running image stays on its old version (W74).
 
 ---
 
