@@ -48,7 +48,10 @@
 //!   W51 `Lt`) through the core's `CmpEq`/`CmpNe`/`CmpLe`/`CmpGt`/`CmpGe`
 //!   word ops and unary negation (`-a`, lowered through the existing
 //!   `Sub` as `0 - a`; its MIR negate-overflow assert rides the W53
-//!   panic edge with the stock negate class). Every other binop and
+//!   panic edge with the stock negate class). The W81 D-04 v8 sub-order
+//!   adds the pure word bitwise NOT (`!a` on integer words, the core's
+//!   `Not` word op; the bool `!` stays refused because it is a 0/1
+//!   inversion rather than the word complement). Every other binop and
 //!   unary op records a fallback reason;
 //! * loads/stores through a pointer whose pointee is a word ([`Op::Load`]
 //!   / [`Op::Store`]); other pointee widths, and indexed places (arrays,
@@ -980,7 +983,7 @@ impl<'tcx> Lowering<'tcx> {
                      destination assign"
             )),
             Rvalue::BinaryOp(op, _) => Err(format!(
-                "the binary op `{op:?}` is outside the D-04 v7 subset: the core encodes \
+                "the binary op `{op:?}` is outside the D-04 v8 subset: the core encodes \
                  Add/Sub/Mul/Xor/And/Or/Shl/Shr and the comparison set \
                  Lt/Le/Gt/Ge/Eq/Ne, plus the signed Div/Rem with their zero/overflow \
                  edges (more arithmetic grows by explicit sub-orders)"
@@ -993,9 +996,25 @@ impl<'tcx> Lowering<'tcx> {
                 let zero = self.out.push(Inst::const_(self.at, 0));
                 Ok(self.out.push(Inst::sub(self.at, zero, value)))
             }
+            Rvalue::UnaryOp(mir::UnOp::Not, operand) => {
+                // The W81 bitwise NOT: the MIR `Not` unary on an integer
+                // word lowers to the core's pure `Op::Not`. The bool `!`
+                // also arrives as `Not` but is a 0/1 inversion, not the
+                // word complement, so it stays refused.
+                let ty = operand.ty(self.body, self.tcx);
+                if !is_word_ty(ty) || matches!(ty.kind(), rustc_middle::ty::TyKind::Bool) {
+                    return Err(
+                        "the bool or non-word unary op `Not` is outside the D-04 v8 subset: \
+                         the core's Not is a word bitwise inversion, not the bool negation"
+                            .to_owned(),
+                    );
+                }
+                let value = self.emit_operand(operand)?;
+                Ok(self.out.push(Inst::not(self.at, value)))
+            }
             Rvalue::UnaryOp(op, _) => Err(format!(
-                "the unary op `{op:?}` is outside the D-04 v7 subset: only integer \
-                 negation (`-a`) covers"
+                "the unary op `{op:?}` is outside the D-04 v8 subset: only integer \
+                 negation (`-a`) and integer bitwise not (`!a`) cover"
             )),
             Rvalue::Cast(_, _, _) => Err(
                 "casts are outside the D-04 v1 subset: the core encodes no width changes"
