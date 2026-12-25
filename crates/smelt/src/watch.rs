@@ -58,7 +58,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smelt_cas::{
     Error as CasError, FileStore, SPECULATE_STEPS, SpecOp, SpecReport, Store, SweepFile, Tag,
@@ -76,6 +76,12 @@ use crate::gc::LeaseGuard;
 pub fn records_store_path(root: &Path) -> PathBuf {
     root.join("target/smelt/records.cas")
 }
+
+/// The watch loop's default coalescing window: saves for one crate that
+/// land inside this window collapse into a single speculation for the
+/// newest save. Short enough to stay imperceptible, long enough to fold the
+/// save bursts an editor delivers.
+pub const WATCH_DEBOUNCE: Duration = Duration::from_millis(50);
 
 /// Every way the watch lifecycle can fail, naming the step.
 #[derive(Debug)]
@@ -284,6 +290,8 @@ pub struct WatchSession {
     file_ids: BTreeMap<PathBuf, usize>,
     watcher: Watcher,
     real_watch: bool,
+    /// The coalescing window the loop drains saves through.
+    debounce: Duration,
     store: FileStore,
     in_flight: BTreeMap<String, InFlight>,
     /// Completed sessions' turns, in completion order.
@@ -316,6 +324,18 @@ impl WatchSession {
     /// Returns [`WatchError`] naming the step that failed: the build
     /// lifecycle, the records store, or the watcher's start.
     pub fn start_at(root: &Path) -> Result<Self, WatchError> {
+        Self::start_at_with_debounce(root, WATCH_DEBOUNCE)
+    }
+
+    /// The cold start with an explicit coalescing window: saves for one
+    /// crate that arrive within `debounce` collapse into one speculation
+    /// for the newest save.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WatchError`] naming the step that failed: the build
+    /// lifecycle, the records store, or the watcher's start.
+    pub fn start_at_with_debounce(root: &Path, debounce: Duration) -> Result<Self, WatchError> {
         let report = crate::run::drive_build(root)?;
         let mut owners = BTreeMap::new();
         for unit in &report.units {
@@ -360,6 +380,7 @@ impl WatchSession {
             file_ids,
             watcher,
             real_watch,
+            debounce,
             store,
             in_flight: BTreeMap::new(),
             turns: Vec::new(),
@@ -451,6 +472,10 @@ impl WatchSession {
             for path in &changed {
                 self.snapshot.insert(path.clone(), sweep_fact(path));
             }
+            // Coalesce the save burst: saves for the same crate that arrive
+            // inside the debounce window collapse into one speculation for
+            // the newest save.
+            self.drain_debounce(&mut changed)?;
         }
         let mut batch_cancelled = 0_usize;
         let mut edited: BTreeMap<String, u64> = BTreeMap::new();
@@ -471,6 +496,16 @@ impl WatchSession {
             self.ops.push(SpecOp::Save {
                 file: self.file_ids[path],
             });
+            // Per crate the newest save wins: each save replaces the
+            // crate's entry, so the pending older one is dropped and never
+            // queued twice.
+            edited.insert(package, self.generation);
+        }
+
+        // §1.4 2b: start the idle sessions — one real worker process per
+        // edited crate, off the command path (the thread owns the wait;
+        // the channel is the join mechanism).
+        for (package, generation) in edited {
             if let Some(in_flight) = self.in_flight.get_mut(&package) {
                 // §1.4 3: "a newer save cancels in-flight speculation (CAS
                 // txn abort)" — the session is marked superseded; its
@@ -479,13 +514,6 @@ impl WatchSession {
                 batch_cancelled += 1;
                 self.cancelled += 1;
             }
-            edited.insert(package, self.generation);
-        }
-
-        // §1.4 2b: start the idle sessions — one real worker process per
-        // edited crate, off the command path (the thread owns the wait;
-        // the channel is the join mechanism).
-        for (package, generation) in edited {
             let request = self.speculation_request()?;
             let edited_package = package.clone();
             let (sender, receiver) = std::sync::mpsc::channel();
@@ -511,6 +539,35 @@ impl WatchSession {
             cancelled: batch_cancelled,
             frontend_stages: SPECULATE_STEPS,
         }))
+    }
+
+    /// Drain saves through the coalescing window: wait out `debounce`,
+    /// collecting every save that arrives inside it into the same cycle.
+    /// The window is trailing — each save restarts it — so a burst collapses
+    /// into one speculation for its newest save.
+    fn drain_debounce(&mut self, changed: &mut Vec<PathBuf>) -> Result<(), WatchError> {
+        if self.debounce.is_zero() {
+            return Ok(());
+        }
+        let mut deadline = Instant::now() + self.debounce;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            if remaining.is_zero() {
+                break;
+            }
+            let extra = self
+                .watcher
+                .poll(remaining)
+                .map_err(|error| WatchError::Watch(error.to_string()))?;
+            if extra.is_empty() {
+                break;
+            }
+            deadline = Instant::now() + self.debounce;
+            for path in extra {
+                self.snapshot.insert(path.clone(), sweep_fact(&path));
+                changed.push(path);
+            }
+        }
+        Ok(())
     }
 
     /// The §2.1 full stat sweep: one fact per hot-set file (the remembered
@@ -727,7 +784,7 @@ impl WatchSession {
     /// disagree on the §1.4 contract.
     #[must_use]
     pub fn oracle_replay(&self) -> SpecReport {
-        smelt_cas::drive_speculate(&self.oracle_owners, &self.ops, true, true)
+        smelt_cas::drive_speculate(&self.oracle_owners, &self.ops, true, true, 0)
     }
 
     /// The report the command prints: the cold start's build answer, the

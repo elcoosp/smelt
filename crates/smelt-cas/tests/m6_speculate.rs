@@ -40,7 +40,7 @@ fn newer_save_cancels_in_flight_speculation() {
         },
         SpecOp::Build,
     ];
-    let report = drive_speculate(OWNERS, &ops, true, true);
+    let report = drive_speculate(OWNERS, &ops, true, true, 0);
     assert!(
         report.violations.is_empty(),
         "honest debounce must be clean: {:?}",
@@ -74,7 +74,7 @@ fn build_serves_the_completed_speculation() {
         },
         SpecOp::Build,
     ];
-    let report = drive_speculate(OWNERS, &ops, true, true);
+    let report = drive_speculate(OWNERS, &ops, true, true, 0);
     assert!(report.violations.is_empty(), "{:?}", report.violations);
     assert_eq!(report.warm_hits, 1, "completed speculation is served warm");
     assert_eq!(
@@ -89,7 +89,7 @@ fn build_does_not_wait_for_in_flight_speculation() {
     // arriving before completion computes its own front-end instead of
     // waiting, and the idle session keeps running.
     let ops = [SpecOp::Save { file: 0 }, SpecOp::Build];
-    let report = drive_speculate(OWNERS, &ops, true, true);
+    let report = drive_speculate(OWNERS, &ops, true, true, 0);
     assert!(report.violations.is_empty(), "{:?}", report.violations);
     assert_eq!(
         report.cold_frontends, 1,
@@ -109,7 +109,7 @@ fn build_does_not_wait_for_in_flight_speculation() {
             steps: SPECULATE_STEPS,
         },
     ];
-    let report = drive_speculate(OWNERS, &ops, true, true);
+    let report = drive_speculate(OWNERS, &ops, true, true, 0);
     assert!(
         report.sessions[0].completed,
         "speculation finishes off-path"
@@ -128,7 +128,7 @@ fn speculation_completes_after_exactly_four_stages() {
         },
         SpecOp::Build,
     ];
-    let report = drive_speculate(OWNERS, &ops, true, true);
+    let report = drive_speculate(OWNERS, &ops, true, true, 0);
     assert!(
         !report.sessions[0].completed,
         "three of four stages are not a finished front-end"
@@ -142,7 +142,7 @@ fn speculation_completes_after_exactly_four_stages() {
         },
         SpecOp::Build,
     ];
-    let report = drive_speculate(OWNERS, &ops, true, true);
+    let report = drive_speculate(OWNERS, &ops, true, true, 0);
     assert!(report.sessions[0].completed);
 }
 
@@ -206,7 +206,7 @@ fn fresh_speculation_is_committed_as_metadata_and_stale_is_not() {
         },
         SpecOp::Build,
     ];
-    let report = drive_speculate(OWNERS, &ops, true, true);
+    let report = drive_speculate(OWNERS, &ops, true, true, 0);
     let fresh = speculation_key(7, 2);
     let metadata_tag = Tag::Metadata.pack(false);
     assert!(
@@ -231,7 +231,7 @@ fn unmapped_save_is_flagged() {
     // Plan §1.4 step 2a: "map F → crate C (cached path→crate table)" — a save
     // the table cannot map is a violation, never a guessed crate.
     let ops = [SpecOp::Save { file: 99 }];
-    let report = drive_speculate(OWNERS, &ops, true, true);
+    let report = drive_speculate(OWNERS, &ops, true, true, 0);
     assert_eq!(
         report.violations,
         vec![SpecViolation::UnmappedSave],
@@ -251,7 +251,7 @@ fn a_save_on_one_crate_does_not_cancel_another_crate_session() {
         },
         SpecOp::Build,
     ];
-    let report = drive_speculate(OWNERS, &ops, true, true);
+    let report = drive_speculate(OWNERS, &ops, true, true, 0);
     assert!(report.violations.is_empty(), "{:?}", report.violations);
     assert_eq!(
         report.cancelled, 0,
@@ -282,7 +282,7 @@ fn a_stale_completed_session_is_never_served() {
         },
         SpecOp::Build,
     ];
-    let report = drive_speculate(OWNERS, &ops, true, true);
+    let report = drive_speculate(OWNERS, &ops, true, true, 0);
     assert!(
         report.violations.is_empty(),
         "the honest path serves only the fresh session: {:?}",
