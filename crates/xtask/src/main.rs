@@ -59,6 +59,7 @@ fn main() -> ExitCode {
             eprintln!("error: {message}");
             ExitCode::FAILURE
         }
+        Err(Failure::Status(code)) => ExitCode::from(code),
     }
 }
 
@@ -68,6 +69,8 @@ enum Failure {
     Usage(String),
     /// The command ran and failed; the message names the context.
     Run(String),
+    /// A child tool failed; the status propagates as-is.
+    Status(u8),
 }
 
 fn dispatch(argv: &[String]) -> Result<(), Failure> {
@@ -80,12 +83,120 @@ fn dispatch(argv: &[String]) -> Result<(), Failure> {
         "bounds" => bounds_command(&rest[1..]),
         "gate" => gate_command(&rest[1..]),
         "ref-kit" => refkit_command(&rest[1..]),
+        "perf" => perf_command(&rest[1..]),
         "--help" | "-h" => {
             print!("{}", usage());
             Ok(())
         }
         other => Err(Failure::Usage(format!("unknown command `{other}`"))),
     }
+}
+
+/// `xtask perf [--only ROW]... [--report FILE] [--strict] [--dry-run]`:
+/// measure the CLI rows through `scripts/perf-measure.py`, then gate the
+/// report through `scripts/perf-ratchet.py`; both tools' output is printed
+/// and the ratchet's status is the exit status. `--dry-run` prints the
+/// exact commands without running them.
+fn perf_command(args: &[&str]) -> Result<(), Failure> {
+    let mut only: Vec<String> = Vec::new();
+    let mut report = PathBuf::from("perf/report.json");
+    let mut strict = false;
+    let mut dry_run = false;
+    let mut flags = args.iter();
+    while let Some(flag) = flags.next() {
+        let mut value = |flag: &str| -> Result<String, Failure> {
+            flags
+                .next()
+                .copied()
+                .map(str::to_owned)
+                .ok_or_else(|| Failure::Usage(format!("`{flag}` needs a value")))
+        };
+        match *flag {
+            "--only" => only.push(value("--only")?),
+            "--report" => report = PathBuf::from(value("--report")?),
+            "--strict" => strict = true,
+            "--dry-run" => dry_run = true,
+            other => return Err(Failure::Usage(format!("unknown perf flag `{other}`"))),
+        }
+    }
+    let root = workspace_root();
+    let report = if report.is_absolute() {
+        report
+    } else {
+        root.join(report)
+    };
+    let mut measure = vec![
+        "python3".to_owned(),
+        root.join("scripts/perf-measure.py").display().to_string(),
+    ];
+    for row in &only {
+        measure.push("--only".to_owned());
+        measure.push(row.clone());
+    }
+    measure.push("--out".to_owned());
+    measure.push(report.display().to_string());
+    let mut ratchet = vec![
+        "python3".to_owned(),
+        root.join("scripts/perf-ratchet.py").display().to_string(),
+        "--baselines".to_owned(),
+        root.join("perf/baselines.json").display().to_string(),
+        "--report".to_owned(),
+        report.display().to_string(),
+    ];
+    if strict {
+        ratchet.push("--strict".to_owned());
+    }
+    if dry_run {
+        println!("{}", shell_join(&measure));
+        println!("{}", shell_join(&ratchet));
+        return Ok(());
+    }
+    run_perf_tool(&measure, &root)?;
+    run_perf_tool(&ratchet, &root)
+}
+
+/// Print and run one perf tool command from the workspace root; a missing
+/// interpreter is an honest run failure, and a child's status propagates.
+fn run_perf_tool(argv: &[String], root: &Path) -> Result<(), Failure> {
+    let program = &argv[0];
+    let output = Command::new(program)
+        .args(&argv[1..])
+        .current_dir(root)
+        .output()
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Failure::Run(format!(
+                    "`{program}` not found on PATH — python3 is required for `xtask perf`"
+                ))
+            } else {
+                Failure::Run(format!("could not run `{program}`: {error}"))
+            }
+        })?;
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    if output.status.success() {
+        return Ok(());
+    }
+    let code = output
+        .status
+        .code()
+        .and_then(|code| u8::try_from(code).ok())
+        .unwrap_or(1);
+    Err(Failure::Status(code))
+}
+
+/// Render an argv as one shell-like line for `--dry-run`.
+fn shell_join(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| {
+            if arg.is_empty() || arg.chars().any(char::is_whitespace) {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `xtask ref-kit [--root DIR] [--out DIR] [--crates N] [--loc N]
@@ -1033,7 +1144,15 @@ fn usage() -> String {
     );
     let _ = writeln!(
         text,
-        "commands: corpus gen|rg, bounds [--check] [--plugin], gate g2|g3|g4, ref-kit"
+        "commands: corpus gen|rg, bounds [--check] [--plugin], gate g2|g3|g4, ref-kit, perf"
+    );
+    let _ = writeln!(
+        text,
+        "  perf [--only ROW]... [--report FILE] [--strict] [--dry-run]"
+    );
+    let _ = writeln!(
+        text,
+        "      measure the CLI perf rows (scripts/perf-measure.py) then gate them against perf/baselines.json (scripts/perf-ratchet.py); prints both tools' output and exits with the ratchet's status; --dry-run prints the exact commands without running them"
     );
     let _ = writeln!(
         text,
