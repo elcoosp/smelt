@@ -83,7 +83,7 @@ impl VerifyOutcome {
 }
 
 /// The finding class's stable CLI spelling.
-fn kind_name(kind: VerifyKind) -> &'static str {
+pub(crate) fn kind_name(kind: VerifyKind) -> &'static str {
     match kind {
         VerifyKind::HeadDecode => "head-decode",
         VerifyKind::HeadCrc => "head-crc",

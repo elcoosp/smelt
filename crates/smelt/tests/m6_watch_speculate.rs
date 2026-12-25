@@ -317,6 +317,7 @@ fn the_loop_replays_clean_through_the_oracle_and_the_controls_have_teeth() {
         ],
         true,
         true,
+        0,
     );
     assert!(
         schedule.violations.is_empty(),

@@ -48,6 +48,7 @@ use smelt_driver::{BuildReport, UnitOutcome, UnitWhy, WhySummary};
 use crate::doctor::DoctorReport;
 use crate::du::DuReport;
 use crate::release::ReleaseExport;
+use crate::repair::RepairOutcome;
 use crate::stats::StatsReport;
 use crate::verify::VerifyOutcome;
 use crate::why::group_name;
@@ -895,6 +896,37 @@ pub fn verify_object(outcome: &VerifyOutcome) -> JsonValue {
             "records_checked".to_owned(),
             JsonValue::Uint(outcome.records_checked),
         ),
+        ("findings".to_owned(), JsonValue::Array(findings)),
+    ])
+}
+
+/// The `repair` object: the store repair's answer, field-for-field what
+/// `RepairOutcome::render` prints, with the remaining findings in the same
+/// shape `verify_object` uses.
+#[must_use]
+pub fn repair_object(outcome: &RepairOutcome) -> JsonValue {
+    let findings = outcome
+        .findings
+        .iter()
+        .map(|finding| {
+            JsonValue::Object(vec![
+                ("kind".to_owned(), JsonValue::Str(finding.kind.to_owned())),
+                ("offset".to_owned(), JsonValue::Uint(finding.offset)),
+            ])
+        })
+        .collect();
+    JsonValue::Object(vec![
+        ("command".to_owned(), JsonValue::Str("repair".to_owned())),
+        (
+            "path".to_owned(),
+            JsonValue::Str(outcome.path.display().to_string()),
+        ),
+        ("present".to_owned(), JsonValue::Bool(outcome.present)),
+        (
+            "trimmed_bytes".to_owned(),
+            JsonValue::Uint(outcome.trimmed_bytes),
+        ),
+        ("head_reset".to_owned(), JsonValue::Bool(outcome.head_reset)),
         ("findings".to_owned(), JsonValue::Array(findings)),
     ])
 }

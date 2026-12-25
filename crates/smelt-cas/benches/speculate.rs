@@ -52,7 +52,7 @@ fn main() {
         });
         ops.push(SpecOp::Build);
     }
-    let custom = drive_speculate(OWNERS, &ops, true, true);
+    let custom = drive_speculate(OWNERS, &ops, true, true, 0);
     assert!(
         custom.violations.is_empty(),
         "the edit-cycle schedule must be clean: {:?}",

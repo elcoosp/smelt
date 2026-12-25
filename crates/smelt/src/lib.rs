@@ -50,6 +50,7 @@ pub mod fork_server;
 pub mod gc;
 pub mod json;
 pub mod release;
+pub mod repair;
 pub mod replay;
 pub mod run;
 pub mod stats;

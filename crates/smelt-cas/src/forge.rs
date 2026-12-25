@@ -233,6 +233,10 @@ pub enum Op {
     /// `dst = (a >= b) as u64` beside [`Op::CmpEq`] (signed SETGE /
     /// CSET GE).
     CmpGe = 29,
+    /// `dst = !a` — the W81 D-04 v8 sub-order's pure word bitwise NOT
+    /// (x86-64 MOV + NOT, `AArch64` MVN). Pure: the inverted word is a
+    /// function of the operand alone.
+    Not = 30,
 }
 
 impl Op {
@@ -276,6 +280,7 @@ impl Op {
             27 => Some(Self::CmpLe),
             28 => Some(Self::CmpGt),
             29 => Some(Self::CmpGe),
+            30 => Some(Self::Not),
             _ => None,
         }
     }
@@ -310,6 +315,7 @@ impl Op {
             | Self::MulOv
             | Self::Div
             | Self::Rem
+            | Self::Not
             | Self::PanicCall => true,
         }
     }
@@ -324,7 +330,8 @@ impl Op {
             | Self::Bz
             | Self::Ret
             | Self::Load
-            | Self::RodataRef => false,
+            | Self::RodataRef
+            | Self::Not => false,
             Self::Add
             | Self::Sub
             | Self::Mul
@@ -378,6 +385,7 @@ impl Op {
                 | Self::MulOv
                 | Self::Div
                 | Self::Rem
+                | Self::Not
                 | Self::RodataRef
         )
     }
@@ -671,6 +679,20 @@ impl Inst {
     #[must_use]
     pub const fn cmp_ge(block: u32, a: u32, b: u32) -> Self {
         Self::cmp_lt(block, a, b).with_op(Op::CmpGe)
+    }
+
+    /// A [`Op::Not`] in `block` over `a` (the W81 bitwise complement).
+    #[must_use]
+    pub const fn not(block: u32, a: u32) -> Self {
+        Self {
+            op: Op::Not.code(),
+            block,
+            imm: 0,
+            dst: NO_VALUE,
+            a,
+            b: 0,
+            aux: 0,
+        }
     }
 
     const fn with_op(mut self, op: Op) -> Self {
@@ -1314,7 +1336,8 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             | Op::Store
             | Op::Br
             | Op::Bz
-            | Op::Div => 4,
+            | Op::Div
+            | Op::Not => 4,
             // CmpLt is SUBS + CSET; Ret is the move into x0 plus RET — the
             // value never sits in the return register (x0 is the
             // arriving/call-argument register), so the move is unconditional.
@@ -1358,7 +1381,7 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             // same shape IMUL always needed (the fresh-dst defect the W51
             // differential control caught: `ADD dst, b` alone computed
             // garbage + b whenever the destination was not already `a`).
-            Op::Add | Op::Sub | Op::Xor | Op::And | Op::Or => 6,
+            Op::Add | Op::Sub | Op::Xor | Op::And | Op::Or | Op::Not => 6,
             Op::Load | Op::Store => 3,
             // Shl/Shr: the fresh-dst move of `a` into dst (3), the count
             // move of `b` into CL (3) — the x86-64 variable shift reads
@@ -1448,6 +1471,14 @@ fn encode_aarch64_div(out: &mut Vec<u32>, a: u32, b: u32, dst: u32, remainder: b
     out.push(0x9B00_8000 | (b << 16) | (a << 10) | (0x11 << 5) | dst);
 }
 
+/// The W81 bitwise NOT: `MVN Xd, Xm` — the ORN alias with XZR as the
+/// first source (the LLVM-pinned `mvn x0, x0` = 0xAA2003E0), byte-pinned
+/// only and not-run on this x86-64 host (the W54/W56 lane convention).
+fn encode_aarch64_not(out: &mut Vec<u32>, a: u32, dst: u32) -> Option<Reloc> {
+    out.push(0xAA20_0000 | (a << 16) | (31 << 5) | dst);
+    None
+}
+
 /// Encode one instruction into the `AArch64` word buffer at `offset`.
 /// Returns the relocation a call site contributes.
 fn encode_aarch64_inst(
@@ -1521,6 +1552,7 @@ fn encode_aarch64_inst(
             out.push(0xAA00_0000 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
             Ok(None)
         }
+        Op::Not => Ok(encode_aarch64_not(out, reg(inst.a), reg(inst.dst))),
         // The W56 variable shifts: LSLV/LSRV — the count rides the
         // operand register itself (the LLVM-pinned words, helper-held).
         Op::Shl | Op::Shr => {
@@ -1833,6 +1865,18 @@ fn encode_x86_64_div(out: &mut Vec<u8>, dst: u8, a: u8, b: u8, remainder: bool) 
     out.push(mod_rm(result, dst));
 }
 
+/// Encode the W81 bitwise NOT (`dst = !a`): the fresh-dst move of `a`
+/// into dst, then the one-operand `NOT r/m64` (REX.W F7 /2) — six bytes,
+/// no scratch clobber.
+fn encode_x86_64_not(out: &mut Vec<u8>, dst: u8, a: u8) {
+    out.push(rex(true, a >= 8, dst >= 8));
+    out.push(0x89); // MOV r/m64, r64
+    out.push(mod_rm(a, dst));
+    out.push(rex(true, false, dst >= 8));
+    out.push(0xF7);
+    out.push(mod_rm(2, dst)); // /2 = NOT
+}
+
 /// The x86-64 `SETcc` low-byte opcode for each comparison op: signed
 /// SETL/SETE/SETNE/SETLE/SETG/SETGE over the CMP a - b flags.
 const fn x86_64_setcc(op: Op) -> Option<u8> {
@@ -1902,6 +1946,13 @@ fn encode_x86_64_inst(
         Op::Shl | Op::Shr => {
             let (dst, a, b) = (reg(inst.dst), reg(inst.a), reg(inst.b));
             encode_x86_64_shift(out, dst, a, b, op == Op::Shl);
+            Ok(None)
+        }
+        // The W81 bitwise NOT: the fresh-dst move of `a` into dst, then
+        // the one-operand NOT.
+        Op::Not => {
+            let (dst, a) = (reg(inst.dst), reg(inst.a));
+            encode_x86_64_not(out, dst, a);
             Ok(None)
         }
         // The W57 fixed-register division: one helper marshals the

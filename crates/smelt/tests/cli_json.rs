@@ -41,6 +41,7 @@ extern crate rustc_target;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use smelt::json::{JsonValue, SCHEMA_TEXT, SCHEMA_VERSION, Schema};
 use smelt_cas::usage;
@@ -73,11 +74,44 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+/// The cargo-built `smelt-driver` binary, built once and copied to a
+/// stable path no concurrent cargo build can replace mid-test.
+fn stable_driver() -> &'static Path {
+    static DRIVER: OnceLock<PathBuf> = OnceLock::new();
+    DRIVER.get_or_init(|| {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let status = Command::new(cargo)
+            .args(["build", "-p", "smelt-driver", "--bin", "smelt-driver"])
+            .current_dir(&root)
+            .status()
+            .expect("cargo starts");
+        assert!(
+            status.success(),
+            "smelt-driver builds for the cli_json rows"
+        );
+        let built = PathBuf::from(env!("CARGO_BIN_EXE_smelt"))
+            .parent()
+            .map(|dir| dir.join("smelt-driver"))
+            .expect("the smelt binary names its target dir");
+        assert!(
+            built.is_file(),
+            "the smelt-driver binary is missing at {}",
+            built.display()
+        );
+        let stable =
+            std::env::temp_dir().join(format!("smelt-cli-json-driver-{}", std::process::id()));
+        fs::copy(&built, &stable).expect("the driver binary copies to a stable path");
+        stable
+    })
+}
+
 /// Run the real `smelt` binary in `dir`.
 fn run_at(dir: &Path, args: &[&str]) -> (String, String, Option<i32>) {
     let out = Command::new(env!("CARGO_BIN_EXE_smelt"))
         .args(args)
         .current_dir(dir)
+        .env("SMELT_DRIVER_BINARY", stable_driver())
         .output()
         .expect("smelt binary runs");
     (

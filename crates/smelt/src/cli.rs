@@ -81,6 +81,14 @@ pub enum Command {
         /// instead of the text report (§2.1's CLI contract).
         json: bool,
     },
+    /// `smelt repair [--json]` — repair the records store arena: trim a
+    /// torn tail and reset corrupt head slots, then report what remains
+    /// (W80).
+    Repair {
+        /// `--json` was given: the answer is one schema'd JSON object
+        /// instead of the text report (§2.1's CLI contract).
+        json: bool,
+    },
     /// `smelt doctor [--json]` — a read-only environment readiness report
     /// (W75).
     Doctor {
@@ -118,6 +126,7 @@ impl Command {
             Self::Stats { .. } => "stats",
             Self::Gc => "gc",
             Self::Verify { .. } => "verify",
+            Self::Repair { .. } => "repair",
             Self::Doctor { .. } => "doctor",
             Self::Wrap { .. } => "wrap",
             Self::Help => "help",
@@ -140,6 +149,7 @@ impl Command {
             | Self::Stats { .. }
             | Self::Gc
             | Self::Verify { .. }
+            | Self::Repair { .. }
             | Self::Doctor { .. }
             | Self::Wrap { .. }
             | Self::Help => None,
@@ -244,6 +254,7 @@ fn head_command(arg: &str) -> Result<Command, ParseError> {
         "stats" => Ok(Command::Stats { json: false }),
         "gc" => Ok(Command::Gc),
         "verify" => Ok(Command::Verify { json: false }),
+        "repair" => Ok(Command::Repair { json: false }),
         "doctor" => Ok(Command::Doctor { json: false }),
         other => Err(ParseError::UnknownCommand(other.to_owned())),
     }
@@ -301,6 +312,7 @@ fn attach(command: Command, arg: String) -> Result<Command, ParseError> {
         Command::Replay { json: false } if arg == "--json" => Ok(Command::Replay { json: true }),
         Command::Stats { json: false } if arg == "--json" => Ok(Command::Stats { json: true }),
         Command::Verify { json: false } if arg == "--json" => Ok(Command::Verify { json: true }),
+        Command::Repair { json: false } if arg == "--json" => Ok(Command::Repair { json: true }),
         Command::Doctor { json: false } if arg == "--json" => Ok(Command::Doctor { json: true }),
         Command::Du { dir, json } if dir.as_os_str() == "." && !arg.starts_with('-') => {
             Ok(Command::Du {

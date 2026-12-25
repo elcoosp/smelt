@@ -167,6 +167,15 @@ struct Active {
     superseded: bool,
 }
 
+/// One crate's coalesced save: the newest save inside the debounce window,
+/// waiting for the window to close before its speculation starts. A crate
+/// holds at most one pending save — a newer save within the window replaces
+/// it, so the older pending one is dropped and never queued twice.
+struct Pending {
+    generation: u64,
+    deadline: u64,
+}
+
 /// The drive's state: the §1.4 contract applied to one schedule.
 struct Drive {
     /// The cached path→crate table (§1.4 2a).
@@ -180,6 +189,11 @@ struct Drive {
     trace: Vec<SpecSession>,
     /// The in-flight sessions, keyed by crate: one idle worker per crate.
     active: BTreeMap<usize, Active>,
+    /// Coalesced saves waiting out the debounce window, keyed by crate: one
+    /// pending save per crate at most.
+    pending: BTreeMap<usize, Pending>,
+    /// The debounce window in virtual clock units; zero disables coalescing.
+    debounce: u32,
     /// Each crate's latest edit generation.
     crate_gen: BTreeMap<usize, u64>,
     /// The watcher generation (§1.4 2a: one bump per save).
@@ -190,7 +204,8 @@ struct Drive {
 
 impl Drive {
     /// §1.4 2a–b: bump the generation, map F → C through the cached table,
-    /// and start (or honestly cancel and restart) the crate's session.
+    /// cancel the crate's in-flight session (§1.4 3) and either start the
+    /// fresh session or coalesce the save into the crate's pending window.
     fn save(&mut self, file: usize, cancel: bool) {
         self.generation = self.generation.saturating_add(1);
         let Some(&crate_id) = self.table.get(&file) else {
@@ -214,15 +229,52 @@ impl Drive {
                 return;
             }
         }
+        if self.debounce == 0 {
+            self.start(crate_id, self.generation, self.clock);
+        } else {
+            // Coalesce: a newer save inside the window replaces the pending
+            // one (the newest save wins; the older pending one is dropped,
+            // never queued twice). The window is trailing: each save restarts
+            // it, so a burst of saves collapses into one speculation.
+            self.pending.insert(
+                crate_id,
+                Pending {
+                    generation: self.generation,
+                    deadline: self.clock.saturating_add(u64::from(self.debounce)),
+                },
+            );
+        }
+    }
+
+    /// Start crate `crate_id`'s speculative session at `started_clock` for
+    /// the save at `started_gen`.
+    fn start(&mut self, crate_id: usize, started_gen: u64, started_clock: u64) {
         self.active.insert(
             crate_id,
             Active {
                 crate_id,
-                started_gen: self.generation,
-                started_clock: self.clock,
+                started_gen,
+                started_clock,
                 superseded: false,
             },
         );
+    }
+
+    /// Close every pending window the clock has reached, starting one
+    /// session per crate for the newest coalesced save. The session starts
+    /// at its window's deadline, so time spent past the deadline counts
+    /// toward its stages.
+    fn flush_pending(&mut self) {
+        let due: Vec<(usize, u64, u64)> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.deadline <= self.clock)
+            .map(|(&crate_id, pending)| (crate_id, pending.generation, pending.deadline))
+            .collect();
+        for (crate_id, generation, deadline) in due {
+            self.pending.remove(&crate_id);
+            self.start(crate_id, generation, deadline);
+        }
     }
 
     /// §1.4 2b: advance the idle workers `steps` stages; sessions that
@@ -230,6 +282,7 @@ impl Drive {
     /// stage+commit (§2.3.2: partial work is never visible).
     fn settle(&mut self, steps: u32) {
         self.clock += u64::from(steps);
+        self.flush_pending();
         // Sessions complete in crate order: the deterministic worker order.
         let ready: Vec<usize> = self
             .active
@@ -332,12 +385,18 @@ impl Drive {
 /// session — the planted coordinator behind [`planted_stale_serve`]. With
 /// `reuse = false` a build ignores completed speculation and redoes the
 /// front-end — the planted coordinator behind [`planted_rebuild`].
+/// `debounce` is the coalescing window in virtual clock units (the units
+/// [`SpecOp::Settle`] advances): saves for the same crate inside the window
+/// collapse into one speculation for the newest save, while a save after the
+/// window starts its own. Zero disables coalescing (every save speculates
+/// immediately, cancelling an in-flight session as before).
 #[must_use]
 pub fn drive_speculate(
     owners: &[(usize, usize)],
     ops: &[SpecOp],
     cancel: bool,
     reuse: bool,
+    debounce: u32,
 ) -> SpecReport {
     let mut drive = Drive {
         table: owners.iter().copied().collect(),
@@ -345,6 +404,8 @@ pub fn drive_speculate(
         report: SpecReport::default(),
         trace: Vec::new(),
         active: BTreeMap::new(),
+        pending: BTreeMap::new(),
+        debounce,
         crate_gen: BTreeMap::new(),
         generation: 0,
         clock: 0,
@@ -379,7 +440,7 @@ pub fn speculate_schedule() -> SpecReport {
         },
         SpecOp::Build,
     ];
-    drive_speculate(OWNERS, &ops, true, true)
+    drive_speculate(OWNERS, &ops, true, true, 0)
 }
 
 /// The §1.4 3 debounce fixture: two saves of the same file before any settle.
@@ -396,7 +457,7 @@ pub fn speculate_debounce_schedule() -> SpecReport {
         },
         SpecOp::Build,
     ];
-    drive_speculate(OWNERS, &ops, true, true)
+    drive_speculate(OWNERS, &ops, true, true, 0)
 }
 
 /// The planted-bug control for the §1.4 3 debounce: the debounce fixture with
@@ -415,7 +476,7 @@ pub fn planted_stale_serve() -> SpecReport {
         },
         SpecOp::Build,
     ];
-    drive_speculate(OWNERS, &ops, false, true)
+    drive_speculate(OWNERS, &ops, false, true, 0)
 }
 
 /// The planted-bug control for the §1.4 2c hand-off: the hand-off fixture
@@ -437,7 +498,7 @@ pub fn planted_rebuild() -> SpecReport {
         },
         SpecOp::Build,
     ];
-    drive_speculate(OWNERS, &ops, true, false)
+    drive_speculate(OWNERS, &ops, true, false, 0)
 }
 
 /// The label prefixing the speculation head keys so a head can never alias
@@ -734,7 +795,7 @@ mod tests {
                 steps: SPECULATE_STEPS - 1,
             },
         ];
-        let report = drive_speculate(OWNERS, &ops, true, true);
+        let report = drive_speculate(OWNERS, &ops, true, true, 0);
         assert!(!report.sessions[0].completed);
         let ops = [
             SpecOp::Save { file: 0 },
@@ -742,7 +803,7 @@ mod tests {
                 steps: SPECULATE_STEPS,
             },
         ];
-        let report = drive_speculate(OWNERS, &ops, true, true);
+        let report = drive_speculate(OWNERS, &ops, true, true, 0);
         assert!(report.sessions[0].completed);
         assert_eq!(report.published.len(), 1);
     }
@@ -758,7 +819,7 @@ mod tests {
                 steps: SPECULATE_STEPS,
             },
         ];
-        let report = drive_speculate(OWNERS, &ops, true, true);
+        let report = drive_speculate(OWNERS, &ops, true, true, 0);
         assert_eq!(report.cancelled, 2);
         assert_eq!(report.sessions.len(), 1);
         assert_eq!(report.sessions[0].started_gen, 3);

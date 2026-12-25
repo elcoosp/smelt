@@ -27,6 +27,7 @@ use smelt::doctor;
 use smelt::du::DuReport;
 use smelt::gc;
 use smelt::release;
+use smelt::repair;
 use smelt::replay;
 use smelt::run;
 use smelt::stats;
@@ -114,6 +115,7 @@ fn dispatch(argv: &[OsString]) -> i32 {
                 1
             }
         },
+        Command::Repair { json } => dispatch_repair(*json),
         Command::Doctor { json } => {
             let answer = doctor::run(*json);
             print!("{}", answer.output);
@@ -150,6 +152,20 @@ fn dispatch(argv: &[OsString]) -> i32 {
             exit_for(report, corruption)
         }
         Command::Wrap { rustc, args } => wrap::run(rustc, args),
+    }
+}
+
+/// The `repair` dispatch: the store repair's rendered answer and exit code.
+fn dispatch_repair(json: bool) -> i32 {
+    match repair::run(json) {
+        Ok(answer) => {
+            print!("{}", answer.output);
+            answer.code
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            1
+        }
     }
 }
 
@@ -211,11 +227,11 @@ fn help() -> String {
     let _ = writeln!(text, "smelt — SMELT-CORE CLI (docs/ARCHITECTURE.md §1.1)");
     let _ = writeln!(
         text,
-        "commands: build run test watch why replay du gc wrap stats verify doctor"
+        "commands: build run test watch why replay du gc wrap stats verify repair doctor"
     );
     let _ = writeln!(
         text,
-        "  --json (du, why, build, replay, stats, verify, doctor)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)"
+        "  --json (du, why, build, replay, stats, verify, repair, doctor)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)"
     );
     let _ = writeln!(
         text,
@@ -264,6 +280,10 @@ fn help() -> String {
     let _ = writeln!(
         text,
         "  verify       walk the records store arena read-only and report integrity findings; exits 3 on findings, 0 when clean or absent (real, W75)"
+    );
+    let _ = writeln!(
+        text,
+        "  repair       trim a torn tail and reset corrupt head slots in the records store arena, reporting any remaining findings; exits 3 on remaining findings, 0 when repaired, clean or absent (real, W80)"
     );
     let _ = writeln!(
         text,

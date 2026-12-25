@@ -27,7 +27,7 @@ fn main() {
         },
         SpecOp::Build,
     ];
-    let report = drive_speculate(&owners, &ops, true, true);
+    let report = drive_speculate(&owners, &ops, true, true, 0);
     println!(
         "double save: cancelled={} warm_hits={}",
         report.cancelled, report.warm_hits
@@ -68,7 +68,7 @@ fn main() {
         },
         SpecOp::Build,
     ];
-    let handoff = drive_speculate(&owners, &ops, true, true);
+    let handoff = drive_speculate(&owners, &ops, true, true, 0);
     println!(
         "hand-off: warm_hits={} cold_frontends={}",
         handoff.warm_hits, handoff.cold_frontends

@@ -171,7 +171,9 @@ fn execute_at(root: &Path, no_plugin: bool) -> Result<(BuildReport, String), Dri
     let request = BuildRequest {
         root: root.to_path_buf(),
         workers: worker_count(),
-        driver: None,
+        driver: Some(
+            crate::run::driver_binary().map_err(|error| DriverError::Io(error.to_string()))?,
+        ),
         plugin,
         flags: Vec::new(),
         profile: smelt_cas::Profile::Dev,
