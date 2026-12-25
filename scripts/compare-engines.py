@@ -12,9 +12,18 @@ One host, one project, five engines:
 Each engine runs `--reps` independent cycles on a fresh copy of the project
 (so every cold build starts clean), preceded by `--warmups` discarded cycles:
 
-  * cold build wall  — first build in the clean copy
-  * warm no-op wall  — the identical build again
-  * edit wall        — one body edit in a library source, then a rebuild
+  * cold build wall      — first build in the clean copy
+  * warm no-op wall      — the identical build again
+  * edit wall            — one body edit in a library source, then a rebuild
+  * test-selection no-op — a second test invocation with nothing changed
+  * edit-to-build wall   — the single-body edit through the first finished
+    rebuild whose output reflects that edit
+
+`test_noop_p50` runs `smelt test` with nothing changed for smelt. For the
+cargo-family engines it runs `cargo test --no-run` (and the analogous
+`whizzler` / `blaze` test form): an explicit analogue — a no-op test *build*
+on the same fixture — not an equivalence to smelt's stored-verdict test
+selection.
 
 The row reports the p50 of the measured samples in milliseconds. An engine
 that is not installed (or whose build fails, times out, or produces no build
@@ -114,10 +123,12 @@ def find_smelt(explicit):
 
 
 def resolve_engine(engine, smelt_bin):
-    """Return (argv, env_extra, label) or None when the engine is absent."""
+    """Return (build_argv, test_argv, env_extra, label) or None when absent."""
     if engine == "cargo":
         cargo = which("cargo")
-        return None if not cargo else ([cargo, "build"], {}, "cargo build")
+        if not cargo:
+            return None
+        return ([cargo, "build"], [cargo, "test", "--no-run"], {}, "cargo build")
     if engine == "kache":
         cargo = which("cargo")
         kache = find_kache()
@@ -125,18 +136,30 @@ def resolve_engine(engine, smelt_bin):
             return None
         return (
             [cargo, "build"],
+            [cargo, "test", "--no-run"],
             {"RUSTC_WRAPPER": kache},
             "RUSTC_WRAPPER=%s cargo build" % kache,
         )
     if engine == "whizzler":
         whizzler = find_whizzler()
-        return None if not whizzler else ([whizzler, "build"], {}, "whizzler build")
+        if not whizzler:
+            return None
+        return (
+            [whizzler, "build"],
+            [whizzler, "test", "--no-run"],
+            {},
+            "whizzler build",
+        )
     if engine == "blaze":
         blaze = find_blaze()
-        return None if not blaze else ([blaze, "build"], {}, "%s build" % blaze)
+        if not blaze:
+            return None
+        return ([blaze, "build"], [blaze, "test"], {}, "%s build" % blaze)
     if engine == "smelt":
         smelt = find_smelt(smelt_bin)
-        return None if not smelt else ([smelt, "build"], {}, "smelt build")
+        if not smelt:
+            return None
+        return ([smelt, "build"], [smelt, "test"], {}, "smelt build")
     raise ValueError("unknown engine: %s" % engine)
 
 
@@ -184,50 +207,86 @@ def edit_source(work):
     return target
 
 
-def build_output_exists(work, engine):
-    """True when the build actually left output in the project's target dir."""
+def target_root(work, engine):
     root = os.path.join(work, "target")
     if engine == "smelt":
         root = os.path.join(root, "smelt")
+    return root
+
+
+def build_output_exists(work, engine):
+    """True when the build actually left output in the project's target dir."""
+    root = target_root(work, engine)
     return os.path.isdir(root) and any(os.scandir(root))
 
 
-def one_rep(project, engine, argv, env_extra, timeout):
-    """One fresh copy: cold, warm no-op, one-body-edit rebuild (ms)."""
+def newest_output_mtime(work, engine):
+    """Newest mtime under the engine's target root (0.0 when absent)."""
+    root = target_root(work, engine)
+    newest = 0.0
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            try:
+                newest = max(newest, os.path.getmtime(os.path.join(dirpath, name)))
+            except OSError:
+                pass
+    return newest
+
+
+def one_rep(project, engine, build_argv, test_argv, env_extra, timeout):
+    """One fresh copy: cold, warm no-op, test no-op, edit, edit-to-build (ms)."""
     tmp = tempfile.mkdtemp(prefix="smelt-compare-%s-" % engine)
     try:
         work = os.path.join(tmp, "project")
         shutil.copytree(project, work)
-        cold = timed(argv, work, env_extra, timeout)
+        cold = timed(build_argv, work, env_extra, timeout)
         if not build_output_exists(work, engine):
             raise RuntimeError("exit 0 but the build produced no target output")
-        warm = timed(argv, work, env_extra, timeout)
-        edit_source(work)
-        edit = timed(argv, work, env_extra, timeout)
-        return cold, warm, edit
+        warm = timed(build_argv, work, env_extra, timeout)
+        timed(test_argv, work, env_extra, timeout)
+        test_noop = timed(test_argv, work, env_extra, timeout)
+        edit_started = time.perf_counter()
+        edited = edit_source(work)
+        edit = timed(build_argv, work, env_extra, timeout)
+        edit_to_build = (time.perf_counter() - edit_started) * 1000.0
+        if newest_output_mtime(work, engine) < os.path.getmtime(edited):
+            raise RuntimeError(
+                "the rebuild finished but its output does not reflect the edit"
+            )
+        return cold, warm, edit, test_noop, edit_to_build
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def empty_row(engine, status):
+    return {"engine": engine, "status": status, "command": None,
+            "cold_p50": None, "warm_p50": None, "edit_p50": None,
+            "test_noop_p50": None, "edit_to_build_p50": None, "samples": None}
 
 
 def measure_engine(engine, project, reps, warmups, smelt_bin, timeout):
     resolved = resolve_engine(engine, smelt_bin)
     if resolved is None:
-        return {"engine": engine, "status": "not installed", "command": None,
-                "cold_p50": None, "warm_p50": None, "edit_p50": None, "samples": None}
-    argv, env_extra, label = resolved
+        return empty_row(engine, "not installed")
+    build_argv, test_argv, env_extra, label = resolved
     try:
         for _ in range(warmups):
-            one_rep(project, engine, argv, env_extra, timeout)
-        cold, warm, edit = [], [], []
+            one_rep(project, engine, build_argv, test_argv, env_extra, timeout)
+        cold, warm, edit, test_noop, edit_to_build = [], [], [], [], []
         for _ in range(reps):
-            c, w, e = one_rep(project, engine, argv, env_extra, timeout)
+            c, w, e, t, etb = one_rep(
+                project, engine, build_argv, test_argv, env_extra, timeout
+            )
             cold.append(round(c, 3))
             warm.append(round(w, 3))
             edit.append(round(e, 3))
+            test_noop.append(round(t, 3))
+            edit_to_build.append(round(etb, 3))
     except RuntimeError as error:
-        return {"engine": engine, "status": "failed", "command": label,
-                "error": str(error), "cold_p50": None, "warm_p50": None,
-                "edit_p50": None, "samples": None}
+        row = empty_row(engine, "failed")
+        row["command"] = label
+        row["error"] = str(error)
+        return row
     return {
         "engine": engine,
         "status": "ok",
@@ -235,7 +294,15 @@ def measure_engine(engine, project, reps, warmups, smelt_bin, timeout):
         "cold_p50": round(statistics.median(cold), 3),
         "warm_p50": round(statistics.median(warm), 3),
         "edit_p50": round(statistics.median(edit), 3),
-        "samples": {"cold": cold, "warm": warm, "edit": edit},
+        "test_noop_p50": round(statistics.median(test_noop), 3),
+        "edit_to_build_p50": round(statistics.median(edit_to_build), 3),
+        "samples": {
+            "cold": cold,
+            "warm": warm,
+            "edit": edit,
+            "test_noop": test_noop,
+            "edit_to_build": edit_to_build,
+        },
     }
 
 
@@ -249,20 +316,23 @@ def cell(row, key):
 
 def render_markdown(report):
     lines = [
-        "| engine | cold build p50 (ms) | warm no-op p50 (ms) | one-body-edit p50 (ms) | status |",
-        "|---|---|---|---|---|",
+        "| engine | cold build p50 (ms) | warm no-op p50 (ms) | one-body-edit p50 (ms)"
+        " | test no-op p50 (ms) | edit-to-build p50 (ms) | status |",
+        "|---|---|---|---|---|---|---|",
     ]
     for row in report["engines"]:
         status = row["status"]
         if status == "failed":
             status = "failed: %s" % row.get("error", "unknown error")
         lines.append(
-            "| %s | %s | %s | %s | %s |"
+            "| %s | %s | %s | %s | %s | %s | %s |"
             % (
                 row["engine"],
                 cell(row, "cold_p50"),
                 cell(row, "warm_p50"),
                 cell(row, "edit_p50"),
+                cell(row, "test_noop_p50"),
+                cell(row, "edit_to_build_p50"),
                 status.replace("|", "/"),
             )
         )
