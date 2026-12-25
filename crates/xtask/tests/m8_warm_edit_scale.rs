@@ -63,6 +63,29 @@ fn warm_corpus(dir: &Path) -> Vec<String> {
         .collect::<Vec<_>>()
 }
 
+/// The poll-tick fixture (W72): a corpus sized so each front-end's
+/// `.rmeta` sits stable on disk while its session is still in codegen —
+/// at least one poll-boundary commit is observed before the harvest on
+/// any runner. The sandbox corpus (9 × 300 LOC) was fast enough on Apple
+/// Silicon that every FE session finished and harvested before the first
+/// 2 ms tick (`PollLatencyRow { samples: 0, harvest_commits: 9 }`), a
+/// harness gap rather than a perf gate.
+fn poll_corpus(dir: &Path) -> Vec<String> {
+    let spec = CorpusSpec::new(4, 4_000, 2, PLAN_SEED).expect("the spec is valid");
+    let files = generate(&spec);
+    write(&files, dir).expect("the corpus writes");
+    let generated = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(dir)
+        .status()
+        .expect("the lockfile resolves");
+    assert!(generated.success(), "the corpus lockfile resolves");
+    Package::dag(&spec)
+        .into_iter()
+        .map(|package| package.name)
+        .collect::<Vec<_>>()
+}
+
 /// The workspace root: the driver binary and the plugin dylib land there.
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -354,11 +377,16 @@ fn the_ref_kit_detects_the_runner_class_and_names_the_mac_command() {
 /// FE-boundary commit latency rides every build's trace, the poll row's
 /// p50/p99 summarize the mid-flight commits, and the content-key
 /// stability control (the W38 torn-metadata fix) stays green — the audit
-/// is clean over the same build that measured the cadence.
+/// is clean over the same build that measured the cadence. W72: the
+/// harness fixture is sized so at least one poll-boundary commit is
+/// guaranteed before the comparison — the sandbox corpus was small enough
+/// that every front-end completed and harvested before the first tick on
+/// Apple Silicon (`samples: 0, harvest_commits: 9`), a harness gap rather
+/// than a perf gate.
 #[test]
 fn the_poll_tick_row_records_the_fe_boundary_latency() {
     let dir = scratch("poll");
-    let _members = warm_corpus(&dir);
+    let members = poll_corpus(&dir);
     let driver = ensure_driver(&workspace_root()).expect("the driver builds");
     let request = smelt_driver::BuildRequest {
         root: dir.clone(),
@@ -378,6 +406,10 @@ fn the_poll_tick_row_records_the_fe_boundary_latency() {
     );
     let row = smelt_driver::poll_latency_row(&report.trace)
         .expect("a two-phase cold build commits metadata mid-flight");
+    println!(
+        "W39 poll row (dev-class context): {row:?}; corpus {} crates x 4000 LOC",
+        members.len()
+    );
     assert!(
         row.samples > 0,
         "the mid-flight commits carry the cadence's latency: {row:?}"
