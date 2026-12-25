@@ -44,8 +44,8 @@ SMELT-CORE is **five crates** and nothing else:
 │    • Cargo metadata/graph ingestion (never runs cargo builds)          │
 │    • kqueue/inotify watcher + generation certificate                    │
 │    • global memfd jobserver                                             │
-│    • commands: build run test watch why du gc wrap replay stats verify  │
-│      repair doctor                                                       │
+│    • commands: build run test watch why du gc clean wrap replay stats   │
+│      verify repair doctor                                                │
 └──────┬───────────────────────┬──────────────────────────┬──────────────┘
        │ spawn×N + memfd fd    │                          │
        ▼                       ▼                          ▼
@@ -106,6 +106,8 @@ With `SMELT_WRAP_MAX_BYTES` set the cache keeps a byte budget (W70): after a mis
 **`smelt verify [--json]`:** walks the records store arena through `smelt_cas::verify_store` and prints every finding (kind + offset) plus a summary; exit 0 when clean or absent, 3 when findings exist (W75). **`smelt doctor [--json]`:** the environment readiness report — pinned toolchain vs the active `rustc`, the `rustc-dev` component, the codegen plugin dylib under `target`, the store path's writability and the wrap cache (W75). **Repair:** `smelt_cas::repair_store` trims a torn tail through the engine's own rollback and resets a CRC-failed head slot to the surviving one, refusing a clean store and reporting (never dropping) damaged records (W77). **Wrap key coverage:** the wrap cache key feeds the `-L` library files' content hashes and the `--cfg`/`--check-cfg` values (W76).
 
 **`smelt repair [--json]`:** runs `smelt_cas::repair_store` over the checkout's arena — trim a torn tail, reset a CRC-failed head slot, report remaining findings; exits 0 when repaired or clean, 3 when findings remain (W80). **`xtask perf`:** the one-command ratchet — runs `scripts/perf-measure.py` then `scripts/perf-ratchet.py` against `perf/baselines.json`, forwarding `--only`/`--strict`, with `--dry-run` (W84). **Watch coalescing:** the watcher collapses saves for one crate inside a debounce window into a single speculation, newest save wins (W83). **D-04 v8:** `Op::Not = 30` (bitwise not on the word) joins the covered core, both encoders and the MIR lowering; bool `!` stays refused honestly (W81).
+
+**`smelt clean [--dry-run] [--json]`:** removes smelt's own artifacts under `target/` — the records store, the wrap cache and the per-crate incremental session directories — and never anything outside `target/`; **`smelt gc --dry-run [--json]`** reports the same numbers gc would reap without reaping (W86). **Constant folding:** `smelt_cas::passes::fold_consts` folds the pure comparison and bitwise ops on known immediates at the -O2 tier, refusing a shift at or past the word width; it sits after `mem2reg` and before `cse` in the pipeline (W88). **Reload outcomes:** a failed reload is reported as an outcome row (kind + reason) and the running image keeps the previous version, so the reload loop continues to the next save (W89).
 
 ---
 
