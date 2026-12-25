@@ -82,6 +82,19 @@
         ]}
       ]
     },
+    "repair": {
+      "fields": [
+        {"name": "command", "type": "string"},
+        {"name": "path", "type": "string"},
+        {"name": "present", "type": "bool"},
+        {"name": "trimmed_bytes", "type": "u64"},
+        {"name": "head_reset", "type": "bool"},
+        {"name": "findings", "type": "array<object>", "item_fields": [
+          {"name": "kind", "type": "string"},
+          {"name": "offset", "type": "u64"}
+        ]}
+      ]
+    },
     "doctor": {
       "fields": [
         {"name": "command", "type": "string"},
