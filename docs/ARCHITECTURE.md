@@ -45,7 +45,7 @@ SMELT-CORE is **five crates** and nothing else:
 │    • kqueue/inotify watcher + generation certificate                    │
 │    • global memfd jobserver                                             │
 │    • commands: build run test watch why du gc wrap replay stats verify  │
-│      doctor                                                              │
+│      repair doctor                                                       │
 └──────┬───────────────────────┬──────────────────────────┬──────────────┘
        │ spawn×N + memfd fd    │                          │
        ▼                       ▼                          ▼
@@ -104,6 +104,8 @@ With `SMELT_WRAP_MAX_BYTES` set the cache keeps a byte budget (W70): after a mis
 **`smelt replay`:** re-run a recorded generation's build from its recorded reads and print a receipt (W63). **`smelt stats [--json]`:** a cumulative usage snapshot of the checkout — the wrap cache's entries and bytes, the records store arena's bytes and record counts, and the latest recorded build report's reused/rebuilt counts; absent artifacts are honest zero rows (W69). **Store integrity:** `smelt_cas::verify_store` walks an arena read-only and reports head, segment, record-CRC, content-address and torn-tail findings instead of stopping at the first one (W71). **Hot-patch atomicity:** a patch that fails during publish restores the previous binding and reloc table, so the running image stays on its old version (W74).
 
 **`smelt verify [--json]`:** walks the records store arena through `smelt_cas::verify_store` and prints every finding (kind + offset) plus a summary; exit 0 when clean or absent, 3 when findings exist (W75). **`smelt doctor [--json]`:** the environment readiness report — pinned toolchain vs the active `rustc`, the `rustc-dev` component, the codegen plugin dylib under `target`, the store path's writability and the wrap cache (W75). **Repair:** `smelt_cas::repair_store` trims a torn tail through the engine's own rollback and resets a CRC-failed head slot to the surviving one, refusing a clean store and reporting (never dropping) damaged records (W77). **Wrap key coverage:** the wrap cache key feeds the `-L` library files' content hashes and the `--cfg`/`--check-cfg` values (W76).
+
+**`smelt repair [--json]`:** runs `smelt_cas::repair_store` over the checkout's arena — trim a torn tail, reset a CRC-failed head slot, report remaining findings; exits 0 when repaired or clean, 3 when findings remain (W80). **`xtask perf`:** the one-command ratchet — runs `scripts/perf-measure.py` then `scripts/perf-ratchet.py` against `perf/baselines.json`, forwarding `--only`/`--strict`, with `--dry-run` (W84). **Watch coalescing:** the watcher collapses saves for one crate inside a debounce window into a single speculation, newest save wins (W83). **D-04 v8:** `Op::Not = 30` (bitwise not on the word) joins the covered core, both encoders and the MIR lowering; bool `!` stays refused honestly (W81).
 
 ---
 

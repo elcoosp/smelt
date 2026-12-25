@@ -31,7 +31,7 @@ cargo run -p smelt -- --help
 
 ```text
 smelt — SMELT-CORE CLI (docs/ARCHITECTURE.md §1.1)
-commands: build run test watch why du gc wrap replay stats verify doctor
+commands: build run test watch why du gc wrap replay stats verify repair doctor
   --json (du, why, build, replay, stats, verify, doctor)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)
   du [dir]     walk a directory tree; report logical vs on-disk bytes and dedup savings (real, M1)
   build        build the crate graph through the driver pool (real, M2 slice 1; W37: bin targets compile through the stock path, the plugin is attempted by default, --no-plugin escapes)
@@ -45,6 +45,7 @@ commands: build run test watch why du gc wrap replay stats verify doctor
   replay       re-run a recorded generation from its recorded reads and print a receipt (real, W63)
   stats        cumulative usage snapshot: wrap cache, records store, last generation's reuse counts (real, W69; --json)
   verify       walk the records store arena and report integrity findings (real, W75; exit 3 on findings)
+  repair       repair a damaged store: trim a torn tail, reset a bad head slot, report bad records (real, W80)
   doctor       check the environment: toolchain pin, rustc-dev, plugin dylib, store writability (real, W75)
 ```
 
@@ -67,7 +68,7 @@ cargo run -p smelt -- build
 
 - **One storage primitive.** A single mapping holds the two-slot head, immutable segments, the chunk tier and every record the engine stores. A commit flips the inactive head slot only after the segment digest and CRC32C are in place, so a torn write is ignored and never served.
 - **A resident compiler driver.** Worker processes loop rustc's driver entrypoint over a CAS-backed `FileLoader` and `MetadataLoader` bridge, and a two-phase FE/CG scheduler gates a crate's front-end on its dependencies' metadata, never their codegen, so codegen overlaps the next front-end.
-- **A real codegen backend, with per-function backend mixing.** The `-Zcodegen-backend` plugin lowers covered MIR bodies into Forge SSA and emits ingot records; a body outside the covered subset is recorded per body and stays on the stock LLVM tier, and the mixed link routes the covered body's call into the LLVM-compiled body through the GOT — one crate, two backends, no silent wrong answer. A mixed unit in a build session links its covered ingots into the shared dev image and exports a `.ingot-link` artifact beside the stock rlib (W59), so the mixed hot tier is the build's own artifact.
+- **A real codegen backend, with per-function backend mixing.** The `-Zcodegen-backend` plugin lowers covered MIR bodies into Forge SSA and emits ingot records; a body outside the covered subset is recorded per body and stays on the stock LLVM tier (the covered set is D-04 v8: checked add/sub/mul, the bitwise trio and bitwise not, shifts, div/rem with their panic edges, the comparisons and unary negation), and the mixed link routes the covered body's call into the LLVM-compiled body through the GOT — one crate, two backends, no silent wrong answer. A mixed unit in a build session links its covered ingots into the shared dev image and exports a `.ingot-link` artifact beside the stock rlib (W59), so the mixed hot tier is the build's own artifact.
 - **An in-memory execution image.** Dual-mapped W^X pages, a GOT release store, hot-patching while a process runs, and a deterministic release export that reopens and executes its own bytes.
 - **Tests selected by behaviour, not by name.** Per-body compile keys and entered code identities mean only tests whose code changed rerun; unchanged tests serve stored verdicts through a fork-server.
 - **Speculate on save.** The watcher maps a save to its crate, runs the front-end on an idle worker, and an arriving build either serves that record warm or cancels it when a newer save lands.
@@ -111,9 +112,10 @@ Every concurrent or durable seam is split the same way: a sans-IO decision core,
 | `smelt replay` | Re-runs a recorded generation from its recorded reads and prints a receipt. |
 | `smelt stats` | Cumulative usage: wrap cache entries/bytes, records store bytes/records, and the last generation's reused/rebuilt counts (`--json`). |
 | `smelt verify` | Walks the records store arena and reports head, segment, record-CRC, content-address and torn-tail findings. Clean or absent store exits 0, findings exit 3. |
+| `smelt repair` | Repairs a damaged store: trims a torn tail, resets a CRC-failed head slot to the surviving one, reports (never drops) damaged records. Exits 3 when findings remain. |
 | `smelt doctor` | Environment readiness: the pinned toolchain, the `rustc-dev` component, the codegen plugin dylib, the store path and the wrap cache. |
 
-`--json` turns `du`, `why`, `build`, `replay`, `stats`, `verify` and `doctor` into one schema'd JSON object (`schema/cli.v1.json`). Exit codes: `0` success, `1` build failure, `2` usage error, `3` store corruption.
+`--json` turns `du`, `why`, `build`, `replay`, `stats`, `verify`, `repair` and `doctor` into one schema'd JSON object (`schema/cli.v1.json`). Exit codes: `0` success, `1` build failure, `2` usage error, `3` store corruption.
 
 More than 80 runnable demos live under each crate's `examples/` directory, one per seam:
 
@@ -138,7 +140,7 @@ cargo run -p xtask -- bounds --check               # run the benches and record 
 ## Status
 
 > [!NOTE]
-> Experimental and unreleased. The workspace is version `1.0.0` with `publish = false`, and the repository has no tagged release yet. Every authored work order (`W00`–`W79`) is closed; what remains is measurement and rider rows tracked in `docs/STATUS.md`, and the next order needs maintainer authoring.
+> Experimental and unreleased. The workspace is version `1.0.0` with `publish = false`, and the repository has no tagged release yet. Every authored work order (`W00`–`W85`) is closed; what remains is measurement and rider rows tracked in `docs/STATUS.md`, and the next order needs maintainer authoring.
 
 - CI runs `fmt`, `clippy` (pedantic, denied), tests and benches on `ubuntu-latest` and `macos-14` (arm64).
 - Measured performance rows are recorded with their INV-12 tuple (commit, runner class, corpus, command); reference-Mac numbers stay pending until the maintainer runs the kit.
