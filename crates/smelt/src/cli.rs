@@ -71,9 +71,25 @@ pub enum Command {
         /// instead of the text report (§2.1's CLI contract).
         json: bool,
     },
-    /// `smelt gc` — collect the records store from live roots (M4, real
-    /// since W24).
-    Gc,
+    /// `smelt gc [--dry-run] [--json]` — collect the records store from
+    /// live roots (M4, real since W24; W86 adds the dry-run report).
+    Gc {
+        /// `--dry-run` was given: report what gc would reap, reap nothing.
+        dry_run: bool,
+        /// `--json` was given: the answer is one schema'd JSON object
+        /// instead of the text report (§2.1's CLI contract).
+        json: bool,
+    },
+    /// `smelt clean [--dry-run] [--json]` — remove this checkout's own
+    /// smelt artifacts under `target/` (W86).
+    Clean {
+        /// `--dry-run` was given: report what would be removed, remove
+        /// nothing.
+        dry_run: bool,
+        /// `--json` was given: the answer is one schema'd JSON object
+        /// instead of the text report (§2.1's CLI contract).
+        json: bool,
+    },
     /// `smelt verify [--json]` — walk the records store arena read-only and
     /// report integrity findings (W75).
     Verify {
@@ -124,7 +140,8 @@ impl Command {
             Self::Replay { .. } => "replay",
             Self::Du { .. } => "du",
             Self::Stats { .. } => "stats",
-            Self::Gc => "gc",
+            Self::Gc { .. } => "gc",
+            Self::Clean { .. } => "clean",
             Self::Verify { .. } => "verify",
             Self::Repair { .. } => "repair",
             Self::Doctor { .. } => "doctor",
@@ -147,7 +164,8 @@ impl Command {
             | Self::Replay { .. }
             | Self::Du { .. }
             | Self::Stats { .. }
-            | Self::Gc
+            | Self::Gc { .. }
+            | Self::Clean { .. }
             | Self::Verify { .. }
             | Self::Repair { .. }
             | Self::Doctor { .. }
@@ -252,7 +270,14 @@ fn head_command(arg: &str) -> Result<Command, ParseError> {
             json: false,
         }),
         "stats" => Ok(Command::Stats { json: false }),
-        "gc" => Ok(Command::Gc),
+        "gc" => Ok(Command::Gc {
+            dry_run: false,
+            json: false,
+        }),
+        "clean" => Ok(Command::Clean {
+            dry_run: false,
+            json: false,
+        }),
         "verify" => Ok(Command::Verify { json: false }),
         "repair" => Ok(Command::Repair { json: false }),
         "doctor" => Ok(Command::Doctor { json: false }),
@@ -311,6 +336,34 @@ fn attach(command: Command, arg: String) -> Result<Command, ParseError> {
         }),
         Command::Replay { json: false } if arg == "--json" => Ok(Command::Replay { json: true }),
         Command::Stats { json: false } if arg == "--json" => Ok(Command::Stats { json: true }),
+        Command::Gc {
+            dry_run: false,
+            json,
+        } if arg == "--dry-run" => Ok(Command::Gc {
+            dry_run: true,
+            json,
+        }),
+        Command::Gc {
+            dry_run: true,
+            json: false,
+        } if arg == "--json" => Ok(Command::Gc {
+            dry_run: true,
+            json: true,
+        }),
+        Command::Clean {
+            dry_run: false,
+            json,
+        } if arg == "--dry-run" => Ok(Command::Clean {
+            dry_run: true,
+            json,
+        }),
+        Command::Clean {
+            dry_run,
+            json: false,
+        } if arg == "--json" => Ok(Command::Clean {
+            dry_run,
+            json: true,
+        }),
         Command::Verify { json: false } if arg == "--json" => Ok(Command::Verify { json: true }),
         Command::Repair { json: false } if arg == "--json" => Ok(Command::Repair { json: true }),
         Command::Doctor { json: false } if arg == "--json" => Ok(Command::Doctor { json: true }),
@@ -506,13 +559,6 @@ mod tests {
         // §2.1 names exactly three commands; everywhere else the flag is a
         // usage mistake (exit 2 at the edge), and a repeat is one too.
         assert_eq!(
-            parse(&argv(&["gc", "--json"])),
-            Err(ParseError::TooManyArguments {
-                command: "gc",
-                unexpected: "--json".to_owned()
-            })
-        );
-        assert_eq!(
             parse(&argv(&["run", "--json"])),
             Err(ParseError::TooManyArguments {
                 command: "run",
@@ -626,6 +672,66 @@ mod tests {
     }
 
     #[test]
+    fn gc_and_clean_take_dry_run_and_json() {
+        assert_eq!(
+            parse(&argv(&["gc"])),
+            Ok(Command::Gc {
+                dry_run: false,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["gc", "--dry-run"])),
+            Ok(Command::Gc {
+                dry_run: true,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["gc", "--dry-run", "--json"])),
+            Ok(Command::Gc {
+                dry_run: true,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["gc", "--json"])),
+            Err(ParseError::TooManyArguments {
+                command: "gc",
+                unexpected: "--json".to_owned()
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["gc", "--dry-run", "--dry-run"])),
+            Err(ParseError::TooManyArguments {
+                command: "gc",
+                unexpected: "--dry-run".to_owned()
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["clean"])),
+            Ok(Command::Clean {
+                dry_run: false,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["clean", "--dry-run", "--json"])),
+            Ok(Command::Clean {
+                dry_run: true,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["clean", "extra"])),
+            Err(ParseError::TooManyArguments {
+                command: "clean",
+                unexpected: "extra".to_owned()
+            })
+        );
+    }
+
+    #[test]
     fn roadmap_rows_match_the_4_2_table() {
         // §4.2: the M2 driver slice landed (`build`/`why` are real, like
         // `du` on M1), W20 landed the M3 run lifecycle (`run` is real
@@ -652,7 +758,22 @@ mod tests {
             None
         );
         assert_eq!(Command::Run.roadmap_row(), None);
-        assert_eq!(Command::Gc.roadmap_row(), None);
+        assert_eq!(
+            Command::Gc {
+                dry_run: false,
+                json: false,
+            }
+            .roadmap_row(),
+            None
+        );
+        assert_eq!(
+            Command::Clean {
+                dry_run: false,
+                json: false,
+            }
+            .roadmap_row(),
+            None
+        );
         assert_eq!(Command::Test.roadmap_row(), None);
         assert_eq!(Command::Watch.roadmap_row(), None);
     }

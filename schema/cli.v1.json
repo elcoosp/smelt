@@ -67,6 +67,38 @@
         {"name": "report_rebuilt", "type": "u64", "nullable": true}
       ]
     },
+    "clean": {
+      "fields": [
+        {"name": "command", "type": "string"},
+        {"name": "root", "type": "string"},
+        {"name": "dry_run", "type": "bool"},
+        {"name": "sections", "type": "array<object>", "item_fields": [
+          {"name": "name", "type": "string"},
+          {"name": "path", "type": "string"},
+          {"name": "present", "type": "bool"},
+          {"name": "files", "type": "u64"},
+          {"name": "bytes", "type": "u64"},
+          {"name": "removed", "type": "bool"}
+        ]}
+      ]
+    },
+    "gc": {
+      "fields": [
+        {"name": "command", "type": "string"},
+        {"name": "root", "type": "string"},
+        {"name": "dry_run", "type": "bool"},
+        {"name": "leases_live", "type": "u64"},
+        {"name": "leases_stale", "type": "u64"},
+        {"name": "leases_refused", "type": "u64"},
+        {"name": "roots", "type": "u64"},
+        {"name": "kept", "type": "u64"},
+        {"name": "collected", "type": "u64"},
+        {"name": "reclaimed", "type": "u64"},
+        {"name": "retired_unlinked", "type": "u64"},
+        {"name": "retired_pending", "type": "u64"},
+        {"name": "generation", "type": "u64"}
+      ]
+    },
     "verify": {
       "fields": [
         {"name": "command", "type": "string"},

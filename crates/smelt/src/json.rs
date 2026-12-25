@@ -45,8 +45,10 @@ use std::path::Path;
 use smelt_cas::{Group, Profile};
 use smelt_driver::{BuildReport, UnitOutcome, UnitWhy, WhySummary};
 
+use crate::clean::CleanOutcome;
 use crate::doctor::DoctorReport;
 use crate::du::DuReport;
+use crate::gc::GcReport;
 use crate::release::ReleaseExport;
 use crate::repair::RepairOutcome;
 use crate::stats::StatsReport;
@@ -862,6 +864,90 @@ pub fn stats_object(report: &StatsReport) -> JsonValue {
         ("report_units".to_owned(), optional(report.report_units)),
         ("report_reused".to_owned(), optional(report.report_reused)),
         ("report_rebuilt".to_owned(), optional(report.report_rebuilt)),
+    ])
+}
+
+/// The `clean` object: one row per artifact category under the
+/// checkout's `target/`, field-for-field what `CleanOutcome::render`
+/// prints.
+#[must_use]
+pub fn clean_object(outcome: &CleanOutcome) -> JsonValue {
+    let sections = outcome
+        .sections
+        .iter()
+        .map(|section| {
+            JsonValue::Object(vec![
+                ("name".to_owned(), JsonValue::Str(section.name.to_owned())),
+                (
+                    "path".to_owned(),
+                    JsonValue::Str(section.path.display().to_string()),
+                ),
+                ("present".to_owned(), JsonValue::Bool(section.present)),
+                ("files".to_owned(), JsonValue::Uint(section.files)),
+                ("bytes".to_owned(), JsonValue::Uint(section.bytes)),
+                ("removed".to_owned(), JsonValue::Bool(section.removed)),
+            ])
+        })
+        .collect();
+    JsonValue::Object(vec![
+        ("command".to_owned(), JsonValue::Str("clean".to_owned())),
+        (
+            "root".to_owned(),
+            JsonValue::Str(outcome.root.display().to_string()),
+        ),
+        ("dry_run".to_owned(), JsonValue::Bool(outcome.dry_run)),
+        ("sections".to_owned(), JsonValue::Array(sections)),
+    ])
+}
+
+/// The `gc` object: the collection's report numbers, with `dry_run`
+/// naming whether the numbers were computed without reaping.
+#[must_use]
+pub fn gc_object(root: &Path, report: &GcReport, dry_run: bool) -> JsonValue {
+    JsonValue::Object(vec![
+        ("command".to_owned(), JsonValue::Str("gc".to_owned())),
+        (
+            "root".to_owned(),
+            JsonValue::Str(root.display().to_string()),
+        ),
+        ("dry_run".to_owned(), JsonValue::Bool(dry_run)),
+        (
+            "leases_live".to_owned(),
+            JsonValue::Uint(u64::try_from(report.leases_live).unwrap_or(u64::MAX)),
+        ),
+        (
+            "leases_stale".to_owned(),
+            JsonValue::Uint(u64::try_from(report.leases_stale).unwrap_or(u64::MAX)),
+        ),
+        (
+            "leases_refused".to_owned(),
+            JsonValue::Uint(u64::try_from(report.leases_refused).unwrap_or(u64::MAX)),
+        ),
+        (
+            "roots".to_owned(),
+            JsonValue::Uint(u64::try_from(report.roots).unwrap_or(u64::MAX)),
+        ),
+        (
+            "kept".to_owned(),
+            JsonValue::Uint(u64::try_from(report.kept).unwrap_or(u64::MAX)),
+        ),
+        (
+            "collected".to_owned(),
+            JsonValue::Uint(u64::try_from(report.collected).unwrap_or(u64::MAX)),
+        ),
+        (
+            "reclaimed".to_owned(),
+            JsonValue::Uint(u64::try_from(report.reclaimed).unwrap_or(u64::MAX)),
+        ),
+        (
+            "retired_unlinked".to_owned(),
+            JsonValue::Uint(u64::try_from(report.retired_unlinked).unwrap_or(u64::MAX)),
+        ),
+        (
+            "retired_pending".to_owned(),
+            JsonValue::Uint(u64::try_from(report.retired_pending).unwrap_or(u64::MAX)),
+        ),
+        ("generation".to_owned(), JsonValue::Uint(report.generation)),
     ])
 }
 

@@ -22,6 +22,7 @@ use std::fmt;
 use std::fmt::Write as _;
 
 use smelt::build;
+use smelt::clean;
 use smelt::cli::{self, Command, ParseError};
 use smelt::doctor;
 use smelt::du::DuReport;
@@ -136,11 +137,8 @@ fn dispatch(argv: &[OsString]) -> i32 {
             }
         },
         Command::Run => exit_for(run::run(), false),
-        Command::Gc => {
-            let report = gc::run();
-            let corruption = report.as_ref().is_err_and(smelt::GcError::is_corruption);
-            exit_for(report, corruption)
-        }
+        Command::Gc { dry_run, json } => dispatch_gc(*dry_run, *json),
+        Command::Clean { dry_run, json } => dispatch_clean(*dry_run, *json),
         Command::Test => {
             let report = test::run();
             let corruption = report.as_ref().is_err_and(smelt::TestError::is_corruption);
@@ -152,6 +150,53 @@ fn dispatch(argv: &[OsString]) -> i32 {
             exit_for(report, corruption)
         }
         Command::Wrap { rustc, args } => wrap::run(rustc, args),
+    }
+}
+
+/// The `clean` dispatch: the artifact report's rendered answer and exit
+/// code (0 when clean, 1 on an I/O failure).
+fn dispatch_clean(dry_run: bool, json: bool) -> i32 {
+    match clean::run(dry_run, json) {
+        Ok(answer) => {
+            print!("{}", answer.output);
+            answer.code
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            1
+        }
+    }
+}
+
+/// The `gc` dispatch: the real collection or its `--dry-run` report,
+/// text or one schema'd JSON object; corruption still exits 3.
+fn dispatch_gc(dry_run: bool, json: bool) -> i32 {
+    let root = match std::env::current_dir() {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("error: the working directory is unreadable: {error}");
+            return 1;
+        }
+    };
+    let limits = gc::GcLimits::default();
+    let report = if dry_run {
+        gc::dry_run_with(&root, limits)
+    } else {
+        gc::run_with(&root, limits)
+    };
+    match report {
+        Ok(report) => {
+            if json {
+                println!("{}", smelt::json::gc_object(&root, &report, dry_run));
+            } else {
+                print!("{}", report.render(&root));
+            }
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            if error.is_corruption() { 3 } else { 1 }
+        }
     }
 }
 
@@ -227,11 +272,11 @@ fn help() -> String {
     let _ = writeln!(text, "smelt — SMELT-CORE CLI (docs/ARCHITECTURE.md §1.1)");
     let _ = writeln!(
         text,
-        "commands: build run test watch why replay du gc wrap stats verify repair doctor"
+        "commands: build run test watch why replay du gc clean wrap stats verify repair doctor"
     );
     let _ = writeln!(
         text,
-        "  --json (du, why, build, replay, stats, verify, repair, doctor)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)"
+        "  --json (du, why, build, replay, stats, gc, clean, verify, repair, doctor)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)"
     );
     let _ = writeln!(
         text,
@@ -263,7 +308,11 @@ fn help() -> String {
     );
     let _ = writeln!(
         text,
-        "  gc           collect the records store from live leases and the answer of record (real, M4 — §5 W24)"
+        "  gc [--dry-run] collect the records store from live leases and the answer of record; --dry-run reports what gc would reap without reaping (real, M4 — §5 W24; W86 adds --dry-run)"
+    );
+    let _ = writeln!(
+        text,
+        "  clean [--dry-run] remove this checkout's own smelt artifacts under target/: the records store arena, the wrap cache, and per-crate incremental session directories; --dry-run reports path, file count and bytes, removing nothing (real, W86)"
     );
     let _ = writeln!(
         text,
