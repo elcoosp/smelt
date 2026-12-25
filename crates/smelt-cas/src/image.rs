@@ -432,6 +432,21 @@ struct Placed {
     code_len: usize,
 }
 
+/// The bookkeeping a §2.5.5 relayout starts from (W78): the bindings, the
+/// writer cursors, and the publish-journal length a failed patch restores.
+struct RelayoutCheckpoint {
+    bound: BTreeMap<u64, Bound>,
+    cursors: (usize, usize, usize),
+    journal_len: usize,
+}
+
+/// A completed §2.5.5 relayout's undo record (W78): the checkpoint to
+/// restore and the `(symbol, old_offset, new_offset)` slots it moved.
+struct RelayoutUndo {
+    checkpoint: RelayoutCheckpoint,
+    moves: Vec<(u64, usize, usize)>,
+}
+
 /// The peregrine in-memory image: fixed `.text` slots, an append-only
 /// `.rodata` bump, an append-only GOT, and the dual-map publish order of
 /// §2.5.4.
@@ -663,6 +678,13 @@ impl Image {
     /// bytes are never mutated. A placement that exhausts the slots region
     /// triggers the §2.5.5 relayout.
     ///
+    /// A failed patch is atomic in observable state (W74, W78): when any
+    /// step fails — before or after a §2.5.5 relayout moved the live set —
+    /// the previous binding, its GOT entry, its compile identity, its
+    /// relocation table, the writer cursors, and the publish journal are
+    /// exactly as before the patch, and the previous version executes from
+    /// its original address.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Conflict`] when the symbol is unbound or the ingot
@@ -676,6 +698,16 @@ impl Image {
     /// relocated functions but skips their GOT re-publish — the planted
     /// control the soundness oracle must catch. Private; the public
     /// [`Image::hot_patch`] always re-publishes.
+    ///
+    /// W78: a failure after the §2.5.5 relayout has moved the live set is
+    /// rolled back rather than merely restoring the symbol's map entry. The
+    /// relayout moves each live function down (`new <= old`); the undo
+    /// moves every moved function back in descending old-offset order,
+    /// re-patches its retained relocation table against the restored slot,
+    /// cleans the icache, re-publishes the restored GOT entry, and restores
+    /// the pre-relayout bindings, cursors, and publish-journal length. That
+    /// makes the post-failure image observably identical to the pre-patch
+    /// image — the old version executes from its original address.
     fn hot_patch_with(
         &mut self,
         symbol: u64,
@@ -689,18 +721,18 @@ impl Image {
         if ingot.header().symbol != symbol {
             return Err(Error::Conflict);
         }
-        // W74: publish is atomic per patch. Snapshot the bookkeeping before
-        // placement so a failure after placement (an unencodable relocation,
-        // a missing target, a truncated site) restores the previous binding
-        // instead of leaving the symbol pointing at a half-patched slot.
+        // W74/W78: publish is atomic per patch. Snapshot the bookkeeping
+        // before placement so a failure after placement (an unencodable
+        // relocation, a missing target, a truncated site) restores the
+        // previous binding instead of leaving the symbol pointing at a
+        // half-patched slot; a placement that triggered the §2.5.5 relayout
+        // carries the undo record that also moves the live set back.
         let before_place = self.bound.clone();
         let before_cursors = (self.slot_cursor, self.rodata_cursor, self.unwind_cursor);
-        let placed = self.place_with(ingot, republish)?;
-        let after_place = self.bound.clone();
-        let after_cursors = (self.slot_cursor, self.rodata_cursor, self.unwind_cursor);
         let previous_key = self.bound_keys.get(&symbol).copied();
         let previous_relocs = self.live_relocs.get(&symbol).cloned();
         let previous_journal = self.publish_log.len();
+        let (placed, relayout) = self.place_with(ingot, republish)?;
         let binding = self.bind(symbol, &placed, got_entry);
         // The patched version carries its own compile identity: the map's
         // entry moves with it, so a subsequent link's idempotency check
@@ -708,17 +740,6 @@ impl Image {
         self.bound_keys.insert(symbol, ingot.header().key);
         self.live_relocs.insert(symbol, ingot.relocs().to_vec());
         if let Err(err) = self.emit(&binding, ingot, true, true) {
-            let relocated = after_place != before_place;
-            self.bound = after_place;
-            if relocated {
-                // The relayout's writer cursors name the live set's new
-                // compaction; keep them so later placements do not overlap.
-                (self.slot_cursor, self.rodata_cursor, self.unwind_cursor) = after_cursors;
-            } else {
-                // No relayout moved the live set: the failed placement's
-                // reserved cursors are dead space and are reclaimed too.
-                (self.slot_cursor, self.rodata_cursor, self.unwind_cursor) = before_cursors;
-            }
             match previous_key {
                 Some(key) => {
                     self.bound_keys.insert(symbol, key);
@@ -735,7 +756,18 @@ impl Image {
                     self.live_relocs.remove(&symbol);
                 }
             }
-            self.publish_log.truncate(previous_journal);
+            if let Some(undo) = relayout {
+                // W78: the relayout moved the live set; move it back and
+                // re-publish the restored bindings so the previous
+                // version executes from its original addresses.
+                self.restore_relayout(&undo.checkpoint, &undo.moves, republish)?;
+            } else {
+                // No relayout moved the live set: the failed placement's
+                // reserved cursors are dead space and are reclaimed too.
+                self.bound = before_place;
+                (self.slot_cursor, self.rodata_cursor, self.unwind_cursor) = before_cursors;
+                self.publish_log.truncate(previous_journal);
+            }
             return Err(err);
         }
         Ok(binding)
@@ -982,14 +1014,23 @@ impl Image {
     /// Allocate slot and rodata space for a new version (§2.5.5: every
     /// version, including a hot patch, lands in a fresh slot).
     fn place(&mut self, ingot: &Ingot) -> Result<Placed, Error> {
-        self.place_with(ingot, true)
+        self.place_with(ingot, true).map(|(placed, _)| placed)
     }
 
     /// The [`Image::place`] body with the §2.5.5 relayout's publication
     /// honesty as a lever: `republish = false` relocates the live functions
     /// but skips their GOT re-publish — the planted control the soundness
     /// oracle must catch. Private; the public placement always re-publishes.
-    fn place_with(&mut self, ingot: &Ingot, republish: bool) -> Result<Placed, Error> {
+    ///
+    /// Returns the undo record of a §2.5.5 relayout this placement
+    /// triggered (W78), so a caller whose later publish fails can move the
+    /// live set back. A failure of the placement itself after the relayout
+    /// is rolled back here before the error is returned.
+    fn place_with(
+        &mut self,
+        ingot: &Ingot,
+        republish: bool,
+    ) -> Result<(Placed, Option<RelayoutUndo>), Error> {
         let code_len = ingot.code().len();
         let rod_len = ingot.rodata().len();
         let unwind_len = ingot.unwind().len();
@@ -1004,17 +1045,29 @@ impl Image {
             // bindings; beyond relayout's reach this reports the honest
             // [`Error::Full`] — the handoff to the full peregrine release
             // link (§2.5.5).
-            self.relayout(republish)?;
+            let checkpoint = self.relayout_checkpoint();
+            let moves = self.relayout(republish)?;
+            let undo = RelayoutUndo { checkpoint, moves };
             let retry = align_up(self.slot_cursor, SLOT_GRANULE)?;
             if retry
                 .checked_add(code_len)
                 .is_none_or(|end| end > self.plan.slots)
             {
+                self.restore_relayout(&undo.checkpoint, &undo.moves, republish)?;
                 return Err(Error::Full);
             }
-            return self.finish_place(code_len, rod_len, unwind_len, stackmap_len, retry);
+            return match self.finish_place(code_len, rod_len, unwind_len, stackmap_len, retry) {
+                Ok(placed) => Ok((placed, Some(undo))),
+                Err(err) => {
+                    self.restore_relayout(&undo.checkpoint, &undo.moves, republish)?;
+                    Err(err)
+                }
+            };
         }
-        self.finish_place(code_len, rod_len, unwind_len, stackmap_len, slot_off)
+        Ok((
+            self.finish_place(code_len, rod_len, unwind_len, stackmap_len, slot_off)?,
+            None,
+        ))
     }
 
     /// Complete a placement whose slot offset is settled: bound-check the
@@ -1112,11 +1165,16 @@ impl Image {
     /// never re-used), so only `.text` slots move and every rodata address,
     /// GOT entry index, and unwind/stackmap registration stays valid.
     ///
+    /// W78: the relayout is undoable. It returns the `(symbol, old, new)`
+    /// slot moves, and a failure inside pass 3 restores the checkpoint and
+    /// moves the completed functions back before returning the error.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Full`] beyond relayout's reach and [`Error::Overflow`]
     /// when an offset does not fit.
-    fn relayout(&mut self, republish: bool) -> Result<(), Error> {
+    fn relayout(&mut self, republish: bool) -> Result<Vec<(u64, usize, usize)>, Error> {
+        let checkpoint = self.relayout_checkpoint();
         let mut live: Vec<(u64, usize, usize)> = self
             .bound
             .iter()
@@ -1160,6 +1218,7 @@ impl Image {
         }
 
         // Pass 3: move, re-patch, clean, sync, publish — per function.
+        let mut done: Vec<(u64, usize, usize)> = Vec::new();
         for &(symbol, old_off, new_off) in &moves {
             let bound = self
                 .bound
@@ -1173,30 +1232,106 @@ impl Image {
                 .checked_add(code_len)
                 .ok_or(Error::Overflow)?
                 - lo;
-            let rw = self.backing.rw_slice_mut(lo, span)?;
-            rw.copy_within(old_off - lo..old_off - lo + code_len, new_off - lo);
+            if let Err(err) = (|| -> Result<(), Error> {
+                let rw = self.backing.rw_slice_mut(lo, span)?;
+                rw.copy_within(old_off - lo..old_off - lo + code_len, new_off - lo);
+                Ok(())
+            })() {
+                self.restore_relayout(&checkpoint, &done, republish)?;
+                return Err(err);
+            }
+            done.push((symbol, old_off, new_off));
 
-            let slot_addr = TEXT_BASE + u64::try_from(new_off).map_err(|_| Error::Overflow)?;
+            if let Err(err) = (|| -> Result<(), Error> {
+                let slot_addr = TEXT_BASE + u64::try_from(new_off).map_err(|_| Error::Overflow)?;
+                let binding = Binding {
+                    symbol,
+                    slot_addr,
+                    got_entry,
+                    code_len,
+                };
+                let relocs = self.live_relocs.get(&symbol).cloned().unwrap_or_default();
+                for reloc in &relocs {
+                    self.patch(&binding, reloc)?;
+                }
+                clear_cache(self.rw_ptr_at(new_off)?, code_len);
+                // §2.5.4 order: write → icache clean → sync-core membarrier
+                // → one release store. The plant lever skips only the store.
+                let issued = sync_core_pipelines();
+                self.publish_log.push(issued);
+                if republish {
+                    self.publish(&binding);
+                }
+                Ok(())
+            })() {
+                self.restore_relayout(&checkpoint, &done, republish)?;
+                return Err(err);
+            }
+        }
+        self.slot_cursor = cursor;
+        Ok(moves)
+    }
+
+    /// Snapshot the bookkeeping a §2.5.5 relayout starts from (W78).
+    fn relayout_checkpoint(&self) -> RelayoutCheckpoint {
+        RelayoutCheckpoint {
+            bound: self.bound.clone(),
+            cursors: (self.slot_cursor, self.rodata_cursor, self.unwind_cursor),
+            journal_len: self.publish_log.len(),
+        }
+    }
+
+    /// Undo a §2.5.5 relayout (W78): restore the checkpoint's bindings,
+    /// cursors, and publish-journal length, then move every relocated
+    /// function back to its pre-relayout slot in descending old-offset
+    /// order, re-patch its retained relocation table against the restored
+    /// slot, clean the icache, and re-publish the restored GOT entry.
+    ///
+    /// The forward passes only move functions down, so descending order
+    /// moves the highest-address function first; its old slot is above
+    /// every remaining moved slot, and each restored old slot is disjoint
+    /// from the ones still waiting below it.
+    fn restore_relayout(
+        &mut self,
+        checkpoint: &RelayoutCheckpoint,
+        moves: &[(u64, usize, usize)],
+        republish: bool,
+    ) -> Result<(), Error> {
+        self.bound = checkpoint.bound.clone();
+        (self.slot_cursor, self.rodata_cursor, self.unwind_cursor) = checkpoint.cursors;
+        self.publish_log.truncate(checkpoint.journal_len);
+        let mut ordered = moves.to_vec();
+        ordered.sort_by_key(|&(_, old_off, _)| old_off);
+        for &(symbol, old_off, new_off) in ordered.iter().rev() {
+            let bound = *self.bound.get(&symbol).ok_or(Error::NotFound)?;
+            let code_len = bound.code_len;
+            let lo = old_off.min(new_off);
+            let span = old_off
+                .max(new_off)
+                .checked_add(code_len)
+                .ok_or(Error::Overflow)?
+                - lo;
+            let rw = self.backing.rw_slice_mut(lo, span)?;
+            rw.copy_within(new_off - lo..new_off - lo + code_len, old_off - lo);
             let binding = Binding {
                 symbol,
-                slot_addr,
-                got_entry,
+                slot_addr: TEXT_BASE + u64::try_from(old_off).map_err(|_| Error::Overflow)?,
+                got_entry: bound.got_entry,
                 code_len,
             };
             let relocs = self.live_relocs.get(&symbol).cloned().unwrap_or_default();
             for reloc in &relocs {
                 self.patch(&binding, reloc)?;
             }
-            clear_cache(self.rw_ptr_at(new_off)?, code_len);
-            // §2.5.4 order: write → icache clean → sync-core membarrier → one
-            // release store. The plant lever skips only the store.
-            let issued = sync_core_pipelines();
-            self.publish_log.push(issued);
+            clear_cache(self.rw_ptr_at(old_off)?, code_len);
+            // The rollback re-publishes the pre-patch entries; the journal
+            // was truncated to the checkpoint so a failed patch leaves its
+            // per-publish record exactly as before.
+            let _issued = sync_core_pipelines();
             if republish {
                 self.publish(&binding);
             }
         }
-        self.slot_cursor = cursor;
         Ok(())
     }
 
