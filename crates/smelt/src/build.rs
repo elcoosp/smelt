@@ -167,26 +167,7 @@ fn execute_at(root: &Path, no_plugin: bool) -> Result<(BuildReport, String), Dri
     // W37's decision (see the module doc): the plugin is attempted by
     // default through the same locator run/test drive; `--no-plugin`
     // disables the attempt; a locator miss is the recorded stock fallback.
-    let (plugin, plugin_note) = if no_plugin {
-        (
-            None,
-            "plugin: disabled (--no-plugin) — every unit compiles stock".to_owned(),
-        )
-    } else {
-        match crate::run::plugin_dylib() {
-            Ok(dylib) => (
-                Some(dylib.clone()),
-                format!(
-                    "plugin: attempted ({}) — lib units ride the §2.4.1 attempt",
-                    dylib.display()
-                ),
-            ),
-            Err(reason) => (
-                None,
-                format!("plugin: not locatable — the stock fallback is recorded: {reason}"),
-            ),
-        }
-    };
+    let (plugin, plugin_note) = plugin_choice(no_plugin);
     let request = BuildRequest {
         root: root.to_path_buf(),
         workers: worker_count(),
@@ -205,9 +186,35 @@ fn execute_at(root: &Path, no_plugin: bool) -> Result<(BuildReport, String), Dri
     Ok((report, plugin_note))
 }
 
+/// The W37 plugin decision both the build lifecycle and `smelt replay`
+/// share: the dylib the locator finds (or `--no-plugin`'s honest
+/// disable), plus the note the report renders.
+pub(crate) fn plugin_choice(no_plugin: bool) -> (Option<std::path::PathBuf>, String) {
+    if no_plugin {
+        (
+            None,
+            "plugin: disabled (--no-plugin) — every unit compiles stock".to_owned(),
+        )
+    } else {
+        match crate::run::plugin_dylib() {
+            Ok(dylib) => (
+                Some(dylib.clone()),
+                format!(
+                    "plugin: attempted ({}) — lib units ride the §2.4.1 attempt",
+                    dylib.display()
+                ),
+            ),
+            Err(reason) => (
+                None,
+                format!("plugin: not locatable — the stock fallback is recorded: {reason}"),
+            ),
+        }
+    }
+}
+
 /// The pool size: the machine's parallelism (§2.3.1 spawns N workers; the
 /// engine clamps to the unit count it actually schedules).
-fn worker_count() -> usize {
+pub(crate) fn worker_count() -> usize {
     std::thread::available_parallelism().map_or(2, std::num::NonZero::get)
 }
 

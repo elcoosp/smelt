@@ -31,7 +31,7 @@ cargo run -p smelt -- --help
 
 ```text
 smelt — SMELT-CORE CLI (docs/ARCHITECTURE.md §1.1)
-commands: build run test watch why du gc
+commands: build run test watch why du gc wrap
   --json (du, why, build)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)
   du [dir]     walk a directory tree; report logical vs on-disk bytes and dedup savings (real, M1)
   build        build the crate graph through the driver pool (real, M2 slice 1; W37: bin targets compile through the stock path, the plugin is attempted by default, --no-plugin escapes)
@@ -41,6 +41,7 @@ commands: build run test watch why du gc
   gc           collect the records store from live leases and the answer of record (real, M4 — §5 W24)
   test         select and run tests from CodeId postings through the fork-server (real, M5 — §5 W27)
   watch        the §1.4 watch lifecycle: speculate-on-save on an idle worker, warm hand-off, cancel (real, M6 — §5 W30)
+  wrap <rustc> <args...>  RUSTC_WRAPPER cache mode: content-addressed replay under target/smelt/wrap-cas (real, W61)
 ```
 
 The first real win is the filesystem accounting walk:
@@ -62,7 +63,7 @@ cargo run -p smelt -- build
 
 - **One storage primitive.** A single mapping holds the two-slot head, immutable segments, the chunk tier and every record the engine stores. A commit flips the inactive head slot only after the segment digest and CRC32C are in place, so a torn write is ignored and never served.
 - **A resident compiler driver.** Worker processes loop rustc's driver entrypoint over a CAS-backed `FileLoader` and `MetadataLoader` bridge, and a two-phase FE/CG scheduler gates a crate's front-end on its dependencies' metadata, never their codegen, so codegen overlaps the next front-end.
-- **A real codegen backend, with per-function backend mixing.** The `-Zcodegen-backend` plugin lowers covered MIR bodies into Forge SSA and emits ingot records; a body outside the covered subset is recorded per body and stays on the stock LLVM tier, and the mixed link routes the covered body's call into the LLVM-compiled body through the GOT — one crate, two backends, no silent wrong answer.
+- **A real codegen backend, with per-function backend mixing.** The `-Zcodegen-backend` plugin lowers covered MIR bodies into Forge SSA and emits ingot records; a body outside the covered subset is recorded per body and stays on the stock LLVM tier, and the mixed link routes the covered body's call into the LLVM-compiled body through the GOT — one crate, two backends, no silent wrong answer. A mixed unit in a build session links its covered ingots into the shared dev image and exports a `.ingot-link` artifact beside the stock rlib (W59), so the mixed hot tier is the build's own artifact.
 - **An in-memory execution image.** Dual-mapped W^X pages, a GOT release store, hot-patching while a process runs, and a deterministic release export that reopens and executes its own bytes.
 - **Tests selected by behaviour, not by name.** Per-body compile keys and entered code identities mean only tests whose code changed rerun; unchanged tests serve stored verdicts through a fork-server.
 - **Speculate on save.** The watcher maps a save to its crate, runs the front-end on an idle worker, and an arriving build either serves that record warm or cancels it when a newer save lands.
@@ -119,11 +120,11 @@ cargo run -p xtask -- bounds --check               # run the benches and record 
 
 | Crate | Role |
 | --- | --- |
-| `smelt` | CLI and coordinator: argv dispatch for the seven commands, the `--json` surface, and the build/run/test/watch/gc/why/du lifecycles. |
-| `smelt-cas` | The storage primitive and the sans-IO cores: store, chunking, GC, remote CAS, Cargo graph ingestion, FE/CG scheduler, VFS, metadata bridge, incremental sessions, Forge SSA and test selection. |
-| `smelt-driver` | The resident compile driver: worker pool, two-phase scheduler, and the build-script, proc-macro and native `cc` execution halves. |
-| `smelt-codegen` | The one codegen backend: the `-Zcodegen-backend` plugin dylib, MIR-to-Forge lowering, and the per-crate fallback record. |
-| `smelt-image` | The in-memory runtime: dual-map W^X image, ingot linking, GOT publish, hot-patch, release export and unwind registration. |
+| `smelt` | CLI and coordinator: argv dispatch for the seven commands plus the `wrap` cache mode, the `--json` surface, and the build/run/test/watch/gc/why/du lifecycles. |
+| `smelt-cas` | The storage primitive and the sans-IO cores: store, chunking, GC, remote CAS, Cargo graph ingestion, FE/CG scheduler, VFS, metadata bridge, incremental sessions, Forge SSA, the `MixedEmit` record and test selection. |
+| `smelt-driver` | The resident compile driver: worker pool, two-phase scheduler, the mixed hot-tier resolution, and the build-script, proc-macro and native `cc` execution halves. |
+| `smelt-codegen` | The one codegen backend: the `-Zcodegen-backend` plugin dylib, per-body MIR-to-Forge lowering, and the per-body refusal / mixed-emit records. |
+| `smelt-image` | The in-memory runtime: dual-map W^X image, ingot linking (covered and mixed), GOT publish, hot-patch, release export and unwind registration. |
 | `xtask` | Workspace task runner: corpus generation, the bounds harness, the gate harnesses and the reference measurement kit. |
 
 ## Status

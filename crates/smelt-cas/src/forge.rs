@@ -218,6 +218,21 @@ pub enum Op {
     /// RDX word after the same IDIV; the `AArch64` form rides MSUB over
     /// the quotient). Impure with the same two guarded edges.
     Rem = 24,
+    /// `dst = (a == b) as u64` — the W65 D-04 v7 comparison sub-order's
+    /// equality word (x86-64 CMP + SETE, `AArch64` SUBS + CSET EQ). Pure:
+    /// the 0/1 word is a function of the operands alone.
+    CmpEq = 25,
+    /// `dst = (a != b) as u64` beside [`Op::CmpEq`] (SETNE / CSET NE).
+    CmpNe = 26,
+    /// `dst = (a <= b) as u64` beside [`Op::CmpEq`] (signed SETLE /
+    /// CSET LE).
+    CmpLe = 27,
+    /// `dst = (a > b) as u64` beside [`Op::CmpEq`] (signed SETG /
+    /// CSET GT).
+    CmpGt = 28,
+    /// `dst = (a >= b) as u64` beside [`Op::CmpEq`] (signed SETGE /
+    /// CSET GE).
+    CmpGe = 29,
 }
 
 impl Op {
@@ -256,6 +271,11 @@ impl Op {
             22 => Some(Self::Or),
             23 => Some(Self::Div),
             24 => Some(Self::Rem),
+            25 => Some(Self::CmpEq),
+            26 => Some(Self::CmpNe),
+            27 => Some(Self::CmpLe),
+            28 => Some(Self::CmpGt),
+            29 => Some(Self::CmpGe),
             _ => None,
         }
     }
@@ -274,6 +294,11 @@ impl Op {
             | Self::Shl
             | Self::Shr
             | Self::CmpLt
+            | Self::CmpEq
+            | Self::CmpNe
+            | Self::CmpLe
+            | Self::CmpGt
+            | Self::CmpGe
             | Self::Load
             | Self::Store
             | Self::Check
@@ -309,6 +334,11 @@ impl Op {
             | Self::Shl
             | Self::Shr
             | Self::CmpLt
+            | Self::CmpEq
+            | Self::CmpNe
+            | Self::CmpLe
+            | Self::CmpGt
+            | Self::CmpGe
             | Self::Store
             | Self::Check
             | Self::Call
@@ -336,6 +366,11 @@ impl Op {
                 | Self::Shl
                 | Self::Shr
                 | Self::CmpLt
+                | Self::CmpEq
+                | Self::CmpNe
+                | Self::CmpLe
+                | Self::CmpGt
+                | Self::CmpGe
                 | Self::Load
                 | Self::Call
                 | Self::AddOv
@@ -606,6 +641,41 @@ impl Inst {
             b,
             aux: 0,
         }
+    }
+
+    /// A [`Op::CmpEq`] in `block` comparing `a`, `b`.
+    #[must_use]
+    pub const fn cmp_eq(block: u32, a: u32, b: u32) -> Self {
+        Self::cmp_lt(block, a, b).with_op(Op::CmpEq)
+    }
+
+    /// A [`Op::CmpNe`] in `block` comparing `a`, `b`.
+    #[must_use]
+    pub const fn cmp_ne(block: u32, a: u32, b: u32) -> Self {
+        Self::cmp_lt(block, a, b).with_op(Op::CmpNe)
+    }
+
+    /// A [`Op::CmpLe`] in `block` comparing `a`, `b`.
+    #[must_use]
+    pub const fn cmp_le(block: u32, a: u32, b: u32) -> Self {
+        Self::cmp_lt(block, a, b).with_op(Op::CmpLe)
+    }
+
+    /// A [`Op::CmpGt`] in `block` comparing `a`, `b`.
+    #[must_use]
+    pub const fn cmp_gt(block: u32, a: u32, b: u32) -> Self {
+        Self::cmp_lt(block, a, b).with_op(Op::CmpGt)
+    }
+
+    /// A [`Op::CmpGe`] in `block` comparing `a`, `b`.
+    #[must_use]
+    pub const fn cmp_ge(block: u32, a: u32, b: u32) -> Self {
+        Self::cmp_lt(block, a, b).with_op(Op::CmpGe)
+    }
+
+    const fn with_op(mut self, op: Op) -> Self {
+        self.op = op.code();
+        self
     }
 
     /// A [`Op::Load`] in `block` reading through pointer `addr`.
@@ -1252,7 +1322,16 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             // (the discarded-result form that still sets V) plus the CSET
             // VS; MulOv rides SMULH — MUL (dst), SMULH (x17), the SUBS
             // against the sign-extended low half, and the CSET — four words.
-            Op::CmpLt | Op::Ret | Op::AddOv | Op::SubOv | Op::Rem => 8,
+            Op::CmpLt
+            | Op::CmpEq
+            | Op::CmpNe
+            | Op::CmpLe
+            | Op::CmpGt
+            | Op::CmpGe
+            | Op::Ret
+            | Op::AddOv
+            | Op::SubOv
+            | Op::Rem => 8,
             Op::MulOv => 16,
             Op::Const => {
                 // MOVZ plus a MOVK for every non-zero half above the first.
@@ -1300,7 +1379,16 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             // dividend move into RAX (3), the divisor move into RCX (3),
             // CQO (2), IDIV (3), and the result move out of RAX (Div) or
             // RDX (Rem) (3) — the fixed-register IDIV form.
-            Op::CmpLt | Op::AddOv | Op::SubOv | Op::Div | Op::Rem => 14,
+            Op::CmpLt
+            | Op::CmpEq
+            | Op::CmpNe
+            | Op::CmpLe
+            | Op::CmpGt
+            | Op::CmpGe
+            | Op::AddOv
+            | Op::SubOv
+            | Op::Div
+            | Op::Rem => 14,
             Op::MulOv => 15,
             // Call: the alignment push (1), the two arg moves into the
             // SysV argument registers (3 + 3), the W55 clobber-set saves
@@ -1317,19 +1405,28 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
     }
 }
 
-/// The W51 `CmpLt` pair: the discarded-result `SUBS XZR, a, b` (the CMP
-/// form) and the CSET folding the LT condition into the flag word (the
-/// `CSINC Xd, XZR, XZR, GE` shape).
-fn encode_aarch64_cmp_lt(out: &mut Vec<u32>, a: u32, b: u32, dst: u32) {
+/// The W51/W65 comparison pair: the discarded-result `SUBS XZR, a, b` (the
+/// CMP form) and the CSET folding the inverted condition `inv_cond` into
+/// the flag word (the `CSINC Xd, XZR, XZR, <inverted>` shape: LT rides
+/// 0xA = GE, EQ rides 0x1 = NE, and so on).
+fn encode_aarch64_cmp(out: &mut Vec<u32>, a: u32, b: u32, dst: u32, inv_cond: u32) {
     out.push(0xEB00_0000 | (b << 16) | (a << 5) | 31);
-    out.push(
-        0x9A80_0000
-            | (31 << 16)
-            | (0xA << 12) // CSET Xd, LT = CSINC Xd, XZR, XZR, GE
-            | (1 << 10)
-            | (31 << 5)
-            | dst,
-    );
+    out.push(0x9A80_0000 | (31 << 16) | (inv_cond << 12) | (1 << 10) | (31 << 5) | dst);
+}
+
+/// The CSET-inverted condition for each comparison op (`Op::CmpLt` = GE
+/// 0xA, `Op::CmpEq` = NE 0x1, `Op::CmpNe` = EQ 0x0, `Op::CmpLe` = GT 0xC,
+/// `Op::CmpGt` = LE 0xD, `Op::CmpGe` = LT 0xB).
+const fn aarch64_cmp_cond(op: Op) -> Option<u32> {
+    match op {
+        Op::CmpLt => Some(0xA),
+        Op::CmpEq => Some(0x1),
+        Op::CmpNe => Some(0x0),
+        Op::CmpLe => Some(0xC),
+        Op::CmpGt => Some(0xD),
+        Op::CmpGe => Some(0xB),
+        _ => None,
+    }
 }
 
 /// The W56 variable-shift word: `LSLV|LSRV Xd, Xn, Xm` — the LLVM-pinned
@@ -1469,8 +1566,9 @@ fn encode_aarch64_inst(
             out.push(cset_vs(reg(inst.dst)));
             Ok(None)
         }
-        Op::CmpLt => {
-            encode_aarch64_cmp_lt(out, reg(inst.a), reg(inst.b), reg(inst.dst));
+        Op::CmpLt | Op::CmpEq | Op::CmpNe | Op::CmpLe | Op::CmpGt | Op::CmpGe => {
+            let inv_cond = aarch64_cmp_cond(op).ok_or(Error::Integrity)?;
+            encode_aarch64_cmp(out, reg(inst.a), reg(inst.b), reg(inst.dst), inv_cond);
             Ok(None)
         }
         Op::Load => {
@@ -1735,6 +1833,20 @@ fn encode_x86_64_div(out: &mut Vec<u8>, dst: u8, a: u8, b: u8, remainder: bool) 
     out.push(mod_rm(result, dst));
 }
 
+/// The x86-64 `SETcc` low-byte opcode for each comparison op: signed
+/// SETL/SETE/SETNE/SETLE/SETG/SETGE over the CMP a - b flags.
+const fn x86_64_setcc(op: Op) -> Option<u8> {
+    match op {
+        Op::CmpLt => Some(0x9C),
+        Op::CmpEq => Some(0x94),
+        Op::CmpNe => Some(0x95),
+        Op::CmpLe => Some(0x9E),
+        Op::CmpGt => Some(0x9F),
+        Op::CmpGe => Some(0x9D),
+        _ => None,
+    }
+}
+
 fn encode_x86_64_inst(
     inst: &Inst,
     alloc: &Alloc,
@@ -1825,22 +1937,23 @@ fn encode_x86_64_inst(
             encode_x86_64_mul(out, dst, a, b);
             Ok(None)
         }
-        Op::CmpLt => {
+        Op::CmpLt | Op::CmpEq | Op::CmpNe | Op::CmpLe | Op::CmpGt | Op::CmpGe => {
             let dst = reg(inst.dst);
-            // Zero the destination, compare, SETL the low byte.
+            let setcc = x86_64_setcc(op).ok_or(Error::Integrity)?;
+            // Zero the destination, compare, SETcc the low byte.
             out.push(rex(true, false, dst >= 8));
             out.push(0xC7); // MOV r/m64, imm32 (sign-extended)
             out.push(mod_rm(0, dst));
             out.extend_from_slice(&0_u32.to_le_bytes());
             let (dst_cmp, src_cmp) = (reg(inst.a), reg(inst.b));
             out.push(rex(true, src_cmp >= 8, dst_cmp >= 8));
-            out.push(0x39); // CMP r/m64(a), r64(b) — SETL reads a < b (the
+            out.push(0x39); // CMP r/m64(a), r64(b) — SETcc reads a ⋆ b (the
             // 0x3B the encoding used read b - a, inverting
             // the comparison; the W51 probe caught it)
             out.push(mod_rm(src_cmp, dst_cmp));
             out.push(rex(true, false, dst >= 8));
             out.push(0x0F);
-            out.push(0x9C); // SETL r/m8
+            out.push(setcc);
             out.push(mod_rm(0, dst));
             Ok(None)
         }

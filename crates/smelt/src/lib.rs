@@ -49,6 +49,7 @@ pub mod fork_server;
 pub mod gc;
 pub mod json;
 pub mod release;
+pub mod replay;
 pub mod run;
 pub mod test;
 pub mod watch;

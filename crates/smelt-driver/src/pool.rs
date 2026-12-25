@@ -512,6 +512,28 @@ pub fn generation_certificate(root: &Path) -> Result<Option<Certificate>, Driver
     load_certificate(&mut records, &generation_certificate_key(root))
 }
 
+/// The latest committed generation record for a root, if the root has one:
+/// every recorded unit's key, read-list, and output keys. This is the same
+/// record `smelt why` diffs, exposed whole for `smelt replay` (W63).
+///
+/// # Errors
+///
+/// Returns [`DriverError::Io`] when the records store cannot open or the
+/// certificate chain is broken.
+pub fn latest_generation_record(root: &Path) -> Result<Option<GenerationRecord>, DriverError> {
+    let smelt_dir = root.join("target/smelt");
+    let records_path = smelt_dir.join("records.cas");
+    if !records_path.exists() {
+        return Ok(None);
+    }
+    let mut records = open_records(&records_path)?;
+    let Some(certificate) = load_certificate(&mut records, &generation_certificate_key(root))?
+    else {
+        return Ok(None);
+    };
+    load_record(&mut records, Some(certificate.latest))
+}
+
 /// One committed generation: every unit's record.
 #[derive(Clone, Debug, Default)]
 pub struct GenerationRecord {

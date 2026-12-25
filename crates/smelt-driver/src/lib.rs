@@ -88,7 +88,7 @@ pub use native::{
 pub use pool::{
     BuildReport, BuildRequest, BuildSession, Certificate, DriverError, GenerationRecord, Pool,
     UnitOutcome, UnitRecord, UnitWhy, WhySummary, generation_certificate,
-    generation_certificate_key, incremental_root, run_build, run_why,
+    generation_certificate_key, incremental_root, latest_generation_record, run_build, run_why,
 };
 pub use proc_macro::{
     ClosureLedger, ClosureMemberRun, MacroDepPlan, MacroDepPrior, ProcMacroOutcome, ProcMacroPlan,
