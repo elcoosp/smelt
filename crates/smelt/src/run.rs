@@ -962,6 +962,17 @@ pub(crate) fn host_answer(handle: &EntryHandle) -> Option<u32> {
 /// when fresh, and a stale binary would handshake with an old protocol
 /// version — the W16 acceptance's own rule).
 pub(crate) fn driver_binary() -> Result<PathBuf, RunError> {
+    if let Some(driver) = std::env::var_os("SMELT_DRIVER_BINARY") {
+        let driver = PathBuf::from(driver);
+        return if driver.is_file() {
+            Ok(driver)
+        } else {
+            Err(RunError::Io(format!(
+                "the driver binary named by SMELT_DRIVER_BINARY is missing: {}",
+                driver.display()
+            )))
+        };
+    }
     let target = workspace_target();
     let driver = target.join("smelt-driver");
     build_workspace_member(&["-p", "smelt-driver", "--bin", "smelt-driver"])?;

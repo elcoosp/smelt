@@ -3200,6 +3200,9 @@ pub(crate) fn plugin_beside(driver: &Path) -> Option<PathBuf> {
 /// `target/debug/deps`, and this workspace's cargo lays tests out under
 /// `target/<profile>/build/<pkg>/<hash>/out`), then on `PATH`.
 pub(crate) fn driver_binary() -> PathBuf {
+    if let Some(driver) = std::env::var_os("SMELT_DRIVER_BINARY") {
+        return PathBuf::from(driver);
+    }
     if let Ok(exe) = std::env::current_exe() {
         for dir in exe.ancestors().skip(1).take(8) {
             let candidate = dir.join("smelt-driver");
