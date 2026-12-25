@@ -44,8 +44,19 @@
 //! and drops the bad entry so the next compile records a fresh one. The
 //! bytes written to the destination are the exact verified bytes.
 //!
+//! # Cache byte budget
+//!
+//! When `SMELT_WRAP_MAX_BYTES` names a positive integer, a successful miss
+//! that stores its entry also checks the total byte size of the cache. While
+//! that total exceeds the budget, whole `<key>` entry directories are removed
+//! oldest-first by modification time. The entry written by the current
+//! invocation is never evicted. An absent, unparsable or zero
+//! `SMELT_WRAP_MAX_BYTES` disables eviction, and an eviction failure never
+//! fails the wrapped compile.
+//!
 //! With `SMELT_WRAP_DEBUG=1` the wrapper prints `smelt-wrap: hit <key>` or
-//! `smelt-wrap: miss <key>` to stderr for each cacheable invocation.
+//! `smelt-wrap: miss <key>` to stderr for each cacheable invocation, and
+//! `smelt-wrap: evict <key>` once per evicted entry.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -350,10 +361,83 @@ impl Plan {
             ok = fs::write(tmp.join("manifest"), manifest).is_ok();
         }
         if ok && fs::rename(&tmp, &self.cache_dir).is_ok() {
+            self.evict();
             return;
         }
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    /// Enforce `SMELT_WRAP_MAX_BYTES` by removing whole entry directories,
+    /// oldest by modification time first, never the entry just written.
+    fn evict(&self) {
+        let Some(budget) = wrap_max_bytes() else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(&self.cas_dir) else {
+            return;
+        };
+        let mut total = 0_u64;
+        let mut candidates = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let size = dir_size(&path);
+            total = total.saturating_add(size);
+            if name == self.key {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|metadata| metadata.modified().ok());
+            candidates.push((modified, name, path, size));
+        }
+        if total <= budget {
+            return;
+        }
+        candidates.sort_by_key(|(modified, ..)| *modified);
+        for (_, name, path, size) in candidates {
+            if total <= budget {
+                break;
+            }
+            if fs::remove_dir_all(&path).is_ok() {
+                total = total.saturating_sub(size);
+                debug_marker("evict", &name);
+            }
+        }
+    }
+}
+
+/// The configured `SMELT_WRAP_MAX_BYTES` budget, or `None` when it is absent,
+/// unparsable or zero.
+fn wrap_max_bytes() -> Option<u64> {
+    let value = std::env::var_os("SMELT_WRAP_MAX_BYTES")?;
+    let budget = value.to_str()?.trim().parse::<u64>().ok()?;
+    (budget > 0).then_some(budget)
+}
+
+/// Total size in bytes of every regular file below `dir`.
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0_u64;
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            total = total.saturating_add(dir_size(&entry.path()));
+        } else if entry.file_type().is_ok_and(|kind| kind.is_file())
+            && let Ok(metadata) = entry.metadata()
+        {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    total
 }
 
 /// Run rustc directly with inherited streams.

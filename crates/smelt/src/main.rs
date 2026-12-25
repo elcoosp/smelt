@@ -28,6 +28,7 @@ use smelt::gc;
 use smelt::release;
 use smelt::replay;
 use smelt::run;
+use smelt::stats;
 use smelt::test;
 use smelt::watch;
 use smelt::why;
@@ -96,6 +97,10 @@ fn dispatch(argv: &[OsString]) -> i32 {
             let report = why::run_json(package.as_deref());
             let corruption = report.as_ref().is_err_and(DriverError::is_corruption);
             exit_for(report, corruption)
+        }
+        Command::Stats { json } => {
+            print!("{}", stats::run(*json));
+            0
         }
         Command::Replay { json } => match replay::run(*json) {
             Ok(answer) => {
@@ -187,10 +192,13 @@ fn refuse(error: &ParseError) {
 fn help() -> String {
     let mut text = String::new();
     let _ = writeln!(text, "smelt — SMELT-CORE CLI (docs/ARCHITECTURE.md §1.1)");
-    let _ = writeln!(text, "commands: build run test watch why replay du gc wrap");
     let _ = writeln!(
         text,
-        "  --json (du, why, build, replay)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)"
+        "commands: build run test watch why replay du gc wrap stats"
+    );
+    let _ = writeln!(
+        text,
+        "  --json (du, why, build, replay, stats)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)"
     );
     let _ = writeln!(
         text,
@@ -215,6 +223,10 @@ fn help() -> String {
     let _ = writeln!(
         text,
         "  run          the §1.4 run lifecycle: build, execute — a bin workspace spawns the real binary cold (observed stdout + exit status); an image workspace links the ingots and hot-reloads per save (real, M3 — §5 W20; W37 adds the bin cold path)"
+    );
+    let _ = writeln!(
+        text,
+        "  stats        cumulative usage report over the checkout's smelt artifacts: wrap cache, records store, latest build report (real, W69)"
     );
     let _ = writeln!(
         text,

@@ -88,6 +88,9 @@ over synthetic reports, including the planted over-tolerance control.
 | `du-walk` | ms | wall time of `smelt du crates/smelt-cas/benches` (includes spawn) |
 | `build-noop` | ms | warm no-op `smelt build` in a fresh copy of `crates/smelt/fixtures/two_crate` |
 | `bounds:no-op-rebuild` | us | the `no-op rebuild` measurement of an `xtask bounds` report |
+| `replay` | ms | `smelt replay` over a recorded build of the fresh two-crate copy |
+| `test-noop` | ms | warm no-op `smelt test` over the two-crate fixture's three stored verdicts |
+| `wrap-hit` | ms | a `smelt wrap <rustc> …` cache hit over a one-file library compile |
 
 Rows not listed here (the long-corpus warm-edit, cascade, 300-crate legs)
 are deliberately not pinned on a DEV host: the ratchet prints them as

@@ -7,9 +7,11 @@
 //! covered two-crate fixture and records, per INV-12, the phase walls the
 //! three cycles cost: the cold covered cycle (the FE attempts + the gate's
 //! image link), the warm no-op (the reuse gate's own cost), and the
-//! edited warm cycle (the FE window against the loaded dep-graph — the
-//! §8 decode floor, R4's ~700 µs `CStore` decode, the honest residual
-//! inside stock rustc).
+//! edited warm cycle (the FE session wall against the loaded dep-graph —
+//! the §8 decode floor, R4's ~700 µs `CStore` decode, the honest residual
+//! inside stock rustc). The reuse gate reads the deterministic evidence
+//! counts (edited bodies derived vs cold); the wall rows print as
+//! dev-class context (W72).
 //!
 //! Run with `cargo bench -p smelt-driver --bench covered_unit` or
 //! `cargo test --benches`. Development-class numbers gate nothing
@@ -125,6 +127,22 @@ fn fe_window_us(report: &BuildReport, unit_name: &str) -> u64 {
     run.commit_us.saturating_sub(run.start_us)
 }
 
+/// The unit's OWN session wall (the worker-reported `compiler_entrypoint`
+/// call): the row that isolates the red-green signal from the pool
+/// pickup/pipe/respawn terms the dispatch→commit window carries. Both
+/// wall rows print as dev-class context; W72's gate is the deterministic
+/// evidence-count row (the wall ordering alternated on the runners).
+fn fe_session_wall_us(report: &BuildReport, unit_name: &str) -> u64 {
+    let run = report
+        .trace
+        .runs
+        .iter()
+        .find(|run| run.phase == Phase::Fe && run.dispatched && run.name == unit_name)
+        .expect("the cycle dispatched the unit's FE attempt");
+    run.session_wall_us
+        .expect("the dispatched FE node reports its own session wall")
+}
+
 fn plugin_dylib() -> PathBuf {
     let target = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -147,14 +165,68 @@ fn plugin_dylib() -> PathBuf {
     plugin
 }
 
-/// The median of one arm's samples: the detector compares arm MEDIANS, not
-/// single pairs — a one-sample window sits below this host's noise floor
-/// (±15 ms: scheduler steal, arena re-grow, the design-legal fallback
-/// respawn's re-map), and the reuse margins must not flip on it. Every
-/// sample stays printed (INV-12/R6); the median is the arm's number.
+/// The median of one arm's samples: the wall rows print beside the gate as
+/// dev-class context (INV-12/R6). W72: the wall ordering gated this bench
+/// and alternated on the runners — 23 484 vs 23 392 µs dispatch→commit on
+/// Linux, and on a loaded host the session-wall medians flipped too
+/// (edited 48 545 vs cold 41 580 µs). The gate is the deterministic
+/// evidence-count row (edited arm derives only the edited bodies and
+/// retains the rest); the walls never gate.
 fn median_of(mut samples: [u64; 3]) -> u64 {
     samples.sort_unstable();
     samples[1]
+}
+
+/// One breakdown row's value (a count row rides the `us` slot, the W50
+/// session-clock convention; `0` when no session reported the row).
+fn row_us(report: &BuildReport, name: &str) -> u64 {
+    report
+        .phases
+        .iter()
+        .find(|row| row.phase == name)
+        .map_or(0, |row| row.us)
+}
+
+/// The W72 structural gate: the edited arm derives only the edited bodies
+/// and retains the rest, with full coverage preserved. Returns the four
+/// counts so the caller keeps them in its INV-12 print.
+fn reuse_counts(cold: &BuildReport, edited: &BuildReport) -> (u64, u64, u64, u64) {
+    let counts = (
+        row_us(cold, "evidence_derived"),
+        row_us(cold, "evidence_retained"),
+        row_us(edited, "evidence_derived"),
+        row_us(edited, "evidence_retained"),
+    );
+    let (cold_derived, cold_retained, edited_derived, edited_retained) = counts;
+    assert!(
+        edited_derived < cold_derived && edited_retained > cold_retained,
+        "the edited arm re-derives only the edited bodies and retains the rest \
+         (cold derived {cold_derived} / retained {cold_retained}; edited derived \
+         {edited_derived} / retained {edited_retained})"
+    );
+    assert_eq!(
+        edited_derived + edited_retained,
+        cold_derived + cold_retained,
+        "full coverage preserved: edited derived {edited_derived} + retained \
+         {edited_retained} equals the cold total"
+    );
+    counts
+}
+
+/// Move the anchor body's constant one step (the one-body edit).
+fn edit_anchor(root: &Path) {
+    let path = root.join("liba/src/lib.rs");
+    let source = fs::read_to_string(&path).expect("the liba source reads");
+    let marker = "pub fn anchor() -> i32 {\n    ";
+    let start = source.find(marker).expect("the anchor body's shape holds") + marker.len();
+    let digits = source[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>();
+    let current: u64 = digits.parse().expect("the anchor constant parses");
+    let from = format!("{marker}{digits}\n}}");
+    let replacement = format!("{marker}{next}\n}}", next = current + 1);
+    fs::write(&path, source.replacen(&from, &replacement, 1)).expect("the edit writes");
 }
 
 fn main() {
@@ -210,13 +282,17 @@ fn main() {
     );
 
     // Cycle 3 — the edited warm cycle: the red-green reuse against the
-    // loaded dep-graph. BOTH arms sample three times and the detector
-    // compares medians; each sample rides its OWN lineage (a fresh root:
-    // cold cycle [the cold sample] → edit → edited cycle [the reuse
-    // sample]) — the W46 acceptance's shape. Successive edits on ONE
-    // session accumulate the incremental state (each cycle re-saves a
-    // grown query cache the next loads), so a lineage-per-sample arm is
-    // the honest measurement.
+    // loaded dep-graph. BOTH arms sample three times and each sample rides
+    // its OWN lineage (a fresh root: cold cycle [the cold sample] → edit →
+    // edited cycle [the reuse sample]) — the W46 acceptance's shape.
+    // Successive edits on ONE session accumulate the incremental state
+    // (each cycle re-saves a grown query cache the next loads), so a
+    // lineage-per-sample arm is the honest measurement. The gate is the
+    // deterministic evidence-count row (W72 — the dispatch→commit window's
+    // medians measured 23 484 vs 23 392 µs on a Linux runner and the
+    // session-wall medians flipped on a loaded host: edited 48 545 vs cold
+    // 41 580 µs): the edited arm derives only the edited bodies and retains
+    // the rest with full coverage held. The wall rows print as context.
     let mut cold_samples = [0_u64; 3];
     let mut edited_samples = [0_u64; 3];
     for (index, (cold, edited)) in cold_samples
@@ -231,44 +307,34 @@ fn main() {
         let cold_cycle = lineage
             .build(&request(&root, &plugin))
             .expect("the sample's cold cycle");
-        *cold = fe_window_us(&cold_cycle, "liba");
+        *cold = fe_session_wall_us(&cold_cycle, "liba");
+        let cold_window = fe_window_us(&cold_cycle, "liba");
         println!(
-            "W46 covered bench — cold arm sample {index}: liba FE window {cold} µs (the \
-             full re-typeck arm) | {inv12}"
+            "W46 covered bench — cold arm sample {index}: liba session wall {cold} µs \
+             (window {cold_window} µs; the full re-typeck arm) | {inv12}"
         );
-        let path = root.join("liba/src/lib.rs");
-        let source = fs::read_to_string(&path).expect("the liba source reads");
-        let marker = "pub fn anchor() -> i32 {\n    ";
-        let start = source.find(marker).expect("the anchor body's shape holds") + marker.len();
-        let digits = source[start..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect::<String>();
-        let current: u64 = digits.parse().expect("the anchor constant parses");
-        let from = format!("{marker}{digits}\n}}");
-        let replacement = format!("{marker}{next}\n}}", next = current + 1);
-        fs::write(&path, source.replacen(&from, &replacement, 1)).expect("the edit writes");
+        edit_anchor(&root);
         let edited_cycle = lineage
             .build(&request(&root, &plugin))
             .expect("the sample's edited cycle");
-        *edited = fe_window_us(&edited_cycle, "liba");
+        *edited = fe_session_wall_us(&edited_cycle, "liba");
+        let edited_window = fe_window_us(&edited_cycle, "liba");
+        let (cold_derived, cold_retained, edited_derived, edited_retained) =
+            reuse_counts(&cold_cycle, &edited_cycle);
         println!(
-            "W46 covered bench — edited arm sample {index}: liba FE window {edited} µs \
-             (the red-green reuse) | {inv12}"
+            "W46 covered bench — edited arm sample {index}: liba session wall {edited} µs \
+             (window {edited_window} µs; the red-green reuse; derived {edited_derived} / \
+             retained {edited_retained} bodies vs the cold arm's {cold_derived} / \
+             {cold_retained}) | {inv12}"
         );
         lineage.shutdown().expect("the sample's session shuts down");
         let _ = fs::remove_dir_all(&root);
     }
-    let (cold_window, edited_window) = (median_of(cold_samples), median_of(edited_samples));
-    assert!(
-        edited_window < cold_window,
-        "the red-green reuse drops the FE window (medians of 3): {edited_window} µs vs \
-         {cold_window} µs (cold samples {cold_samples:?}, edited samples \
-         {edited_samples:?})"
-    );
+    let (cold_wall, edited_wall) = (median_of(cold_samples), median_of(edited_samples));
     println!(
-        "W46 covered bench — edited warm cycle: liba FE window median {edited_window} µs \
-         vs the cold arm's median {cold_window} µs (the red-green reuse) | {inv12}"
+        "W46 covered bench — edited warm cycle: liba session-wall median {edited_wall} µs \
+         vs the cold arm's median {cold_wall} µs (the red-green reuse — dev-class \
+         context, gates nothing) | {inv12}"
     );
 
     session.shutdown().expect("the session shuts down");

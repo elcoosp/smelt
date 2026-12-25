@@ -64,6 +64,13 @@ pub enum Command {
         /// instead of the text report (§2.1's CLI contract).
         json: bool,
     },
+    /// `smelt stats` — report cumulative usage over the checkout's smelt
+    /// artifacts (W69).
+    Stats {
+        /// `--json` was given: the answer is one schema'd JSON object
+        /// instead of the text report (§2.1's CLI contract).
+        json: bool,
+    },
     /// `smelt gc` — collect the records store from live roots (M4, real
     /// since W24).
     Gc,
@@ -94,6 +101,7 @@ impl Command {
             Self::Why { .. } => "why",
             Self::Replay { .. } => "replay",
             Self::Du { .. } => "du",
+            Self::Stats { .. } => "stats",
             Self::Gc => "gc",
             Self::Wrap { .. } => "wrap",
             Self::Help => "help",
@@ -113,6 +121,7 @@ impl Command {
             | Self::Why { .. }
             | Self::Replay { .. }
             | Self::Du { .. }
+            | Self::Stats { .. }
             | Self::Gc
             | Self::Wrap { .. }
             | Self::Help => None,
@@ -214,6 +223,7 @@ fn head_command(arg: &str) -> Result<Command, ParseError> {
             dir: PathBuf::from("."),
             json: false,
         }),
+        "stats" => Ok(Command::Stats { json: false }),
         "gc" => Ok(Command::Gc),
         other => Err(ParseError::UnknownCommand(other.to_owned())),
     }
@@ -269,6 +279,7 @@ fn attach(command: Command, arg: String) -> Result<Command, ParseError> {
             json: true,
         }),
         Command::Replay { json: false } if arg == "--json" => Ok(Command::Replay { json: true }),
+        Command::Stats { json: false } if arg == "--json" => Ok(Command::Stats { json: true }),
         Command::Du { dir, json } if dir.as_os_str() == "." && !arg.starts_with('-') => {
             Ok(Command::Du {
                 dir: PathBuf::from(arg),
@@ -511,6 +522,29 @@ mod tests {
             parse(&argv(&["replay", "extra"])),
             Err(ParseError::TooManyArguments {
                 command: "replay",
+                unexpected: "extra".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn stats_takes_the_optional_json_flag() {
+        assert_eq!(parse(&argv(&["stats"])), Ok(Command::Stats { json: false }));
+        assert_eq!(
+            parse(&argv(&["stats", "--json"])),
+            Ok(Command::Stats { json: true })
+        );
+        assert_eq!(
+            parse(&argv(&["stats", "--json", "--json"])),
+            Err(ParseError::TooManyArguments {
+                command: "stats",
+                unexpected: "--json".to_owned()
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["stats", "extra"])),
+            Err(ParseError::TooManyArguments {
+                command: "stats",
                 unexpected: "extra".to_owned()
             })
         );

@@ -31,7 +31,7 @@ cargo run -p smelt -- --help
 
 ```text
 smelt — SMELT-CORE CLI (docs/ARCHITECTURE.md §1.1)
-commands: build run test watch why du gc wrap
+commands: build run test watch why du gc wrap replay stats
   --json (du, why, build)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)
   du [dir]     walk a directory tree; report logical vs on-disk bytes and dedup savings (real, M1)
   build        build the crate graph through the driver pool (real, M2 slice 1; W37: bin targets compile through the stock path, the plugin is attempted by default, --no-plugin escapes)
@@ -41,7 +41,9 @@ commands: build run test watch why du gc wrap
   gc           collect the records store from live leases and the answer of record (real, M4 — §5 W24)
   test         select and run tests from CodeId postings through the fork-server (real, M5 — §5 W27)
   watch        the §1.4 watch lifecycle: speculate-on-save on an idle worker, warm hand-off, cancel (real, M6 — §5 W30)
-  wrap <rustc> <args...>  RUSTC_WRAPPER cache mode: content-addressed replay under target/smelt/wrap-cas (real, W61)
+  wrap <rustc> <args...>  RUSTC_WRAPPER cache mode: content-addressed replay under target/smelt/wrap-cas (real, W61; SMELT_WRAP_MAX_BYTES keeps a byte budget, W70)
+  replay       re-run a recorded generation from its recorded reads and print a receipt (real, W63)
+  stats        cumulative usage snapshot: wrap cache, records store, last generation's reuse counts (real, W69; --json)
 ```
 
 The first real win is the filesystem accounting walk:
@@ -103,9 +105,11 @@ Every concurrent or durable seam is split the same way: a sans-IO decision core,
 | `smelt why [crate]` | Explains a rerun from recorded reads, group by group. |
 | `smelt du [dir]` | Logical vs on-disk bytes and dedup savings for a tree. |
 | `smelt gc` | Collects the records store down to live leases and the answer of record, reaping stale leases. |
-| `smelt wrap <rustc> <args...>` | `RUSTC_WRAPPER` cache mode: content-addressed replay of rustc outputs under `target/smelt/wrap-cas`. |
+| `smelt wrap <rustc> <args...>` | `RUSTC_WRAPPER` cache mode: content-addressed replay of rustc outputs under `target/smelt/wrap-cas`. `SMELT_WRAP_MAX_BYTES` caps the cache with oldest-first eviction. |
+| `smelt replay` | Re-runs a recorded generation from its recorded reads and prints a receipt. |
+| `smelt stats` | Cumulative usage: wrap cache entries/bytes, records store bytes/records, and the last generation's reused/rebuilt counts (`--json`). |
 
-`--json` turns `du`, `why` and `build` into one schema'd JSON object (`schema/cli.v1.json`). Exit codes: `0` success, `1` build failure, `2` usage error, `3` store corruption.
+`--json` turns `du`, `why`, `build`, `replay` and `stats` into one schema'd JSON object (`schema/cli.v1.json`). Exit codes: `0` success, `1` build failure, `2` usage error, `3` store corruption.
 
 More than 80 runnable demos live under each crate's `examples/` directory, one per seam:
 
@@ -130,7 +134,7 @@ cargo run -p xtask -- bounds --check               # run the benches and record 
 ## Status
 
 > [!NOTE]
-> Experimental and unreleased. The workspace is version `1.0.0` with `publish = false`, and the repository has no tagged release yet. Every authored work order (`W00`–`W62`) is closed; what remains is measurement and rider rows tracked in `docs/STATUS.md`, and the next order needs maintainer authoring.
+> Experimental and unreleased. The workspace is version `1.0.0` with `publish = false`, and the repository has no tagged release yet. Every authored work order (`W00`–`W74`) is closed; what remains is measurement and rider rows tracked in `docs/STATUS.md`, and the next order needs maintainer authoring.
 
 - CI runs `fmt`, `clippy` (pedantic, denied), tests and benches on `ubuntu-latest` and `macos-14` (arm64).
 - Measured performance rows are recorded with their INV-12 tuple (commit, runner class, corpus, command); reference-Mac numbers stay pending until the maintainer runs the kit.

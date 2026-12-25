@@ -47,6 +47,7 @@ use smelt_driver::{BuildReport, UnitOutcome, UnitWhy, WhySummary};
 
 use crate::du::DuReport;
 use crate::release::ReleaseExport;
+use crate::stats::StatsReport;
 use crate::why::group_name;
 
 /// The embedded `schema/cli.v1.json`: the schema the contract names, and
@@ -818,6 +819,46 @@ pub fn du_object(report: &DuReport) -> JsonValue {
             "savings_tenths".to_owned(),
             JsonValue::Uint(report.savings_tenths()),
         ),
+    ])
+}
+
+/// The `stats` object: the cumulative usage snapshot's three sections —
+/// wrap cache, records store, latest build report — with absent artifacts
+/// as zero counts and `null` report rows.
+#[must_use]
+pub fn stats_object(report: &StatsReport) -> JsonValue {
+    let optional = |value: Option<u64>| value.map_or(JsonValue::Null, JsonValue::Uint);
+    JsonValue::Object(vec![
+        ("command".to_owned(), JsonValue::Str("stats".to_owned())),
+        (
+            "root".to_owned(),
+            JsonValue::Str(report.root.display().to_string()),
+        ),
+        (
+            "wrap_entries".to_owned(),
+            JsonValue::Uint(report.wrap_entries),
+        ),
+        ("wrap_bytes".to_owned(), JsonValue::Uint(report.wrap_bytes)),
+        (
+            "store_present".to_owned(),
+            JsonValue::Bool(report.store_present),
+        ),
+        (
+            "store_bytes".to_owned(),
+            JsonValue::Uint(report.store_bytes),
+        ),
+        ("store_records".to_owned(), optional(report.store_records)),
+        (
+            "store_arena_records".to_owned(),
+            optional(report.store_arena_records),
+        ),
+        (
+            "report_present".to_owned(),
+            JsonValue::Bool(report.report_present),
+        ),
+        ("report_units".to_owned(), optional(report.report_units)),
+        ("report_reused".to_owned(), optional(report.report_reused)),
+        ("report_rebuilt".to_owned(), optional(report.report_rebuilt)),
     ])
 }
 

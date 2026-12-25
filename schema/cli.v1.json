@@ -51,6 +51,22 @@
         ]}
       ]
     },
+    "stats": {
+      "fields": [
+        {"name": "command", "type": "string"},
+        {"name": "root", "type": "string"},
+        {"name": "wrap_entries", "type": "u64"},
+        {"name": "wrap_bytes", "type": "u64"},
+        {"name": "store_present", "type": "bool"},
+        {"name": "store_bytes", "type": "u64"},
+        {"name": "store_records", "type": "u64", "nullable": true},
+        {"name": "store_arena_records", "type": "u64", "nullable": true},
+        {"name": "report_present", "type": "bool"},
+        {"name": "report_units", "type": "u64", "nullable": true},
+        {"name": "report_reused", "type": "u64", "nullable": true},
+        {"name": "report_rebuilt", "type": "u64", "nullable": true}
+      ]
+    },
     "build": {
       "fields": [
         {"name": "command", "type": "string"},
