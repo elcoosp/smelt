@@ -51,6 +51,8 @@ pub enum Error {
     /// pieces did not resolve into a unit graph (§2.1). The string names the
     /// package or field that could not be resolved.
     Ingest(String),
+    /// The store verified clean, so repair refused without writing.
+    Clean,
     /// A Forge SSA body failed verification (§2.4.3): a handle was assigned
     /// twice, an operand dangles or reads before its definition, or a block
     /// lost its terminator.
@@ -85,6 +87,7 @@ impl fmt::Display for Error {
             Self::NotFound => formatter.write_str("CAS key is not committed"),
             Self::Conflict => formatter.write_str("CAS record conflict"),
             Self::Ingest(message) => write!(formatter, "cargo graph: {message}"),
+            Self::Clean => formatter.write_str("store verified clean; repair refused"),
             Self::Ssa => formatter.write_str("forge body fails SSA verification"),
             Self::Pressure => formatter.write_str("forge body exceeds the allocatable registers"),
         }
@@ -159,6 +162,7 @@ mod tests {
             Error::Pressure,
             Error::Io("disk full".to_owned()),
             Error::Ingest("no [package]".to_owned()),
+            Error::Clean,
         ] {
             assert!(!error.is_corruption(), "{error} must not be corruption");
         }

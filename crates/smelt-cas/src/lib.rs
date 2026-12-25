@@ -252,7 +252,9 @@ pub use speculate::{
     speculation_key,
 };
 pub use testsel::{CodeId, Postings, Select, select};
-pub use verify::{VerifyFinding, VerifyKind, VerifyReport, verify_store};
+pub use verify::{
+    RepairReport, VerifyFinding, VerifyKind, VerifyReport, repair_store, verify_store,
+};
 pub use vfs::{CasFileLoader, FileLoader};
 pub use watch::{
     Certificate, EV_ADD, EV_CLEAR, EV_ENABLE, EV_ERROR, EVFILT_VNODE, KqueueDecision,

@@ -11,6 +11,7 @@ use std::mem::size_of;
 use std::path::Path;
 
 use crate::crc::crc32c;
+use crate::engine::Engine;
 use crate::error::Error;
 use crate::format::{
     ARENA_OFF, IndexEntry, Key, SLOT_LEN, SLOT0_OFF, SLOT1_OFF, SegHeader, Slot, Tag, unpack_place,
@@ -70,6 +71,96 @@ impl VerifyReport {
     pub fn is_clean(&self) -> bool {
         self.findings.is_empty()
     }
+}
+
+/// What [`repair_store`] did, and what damage remains.
+#[derive(Clone, Debug)]
+pub struct RepairReport {
+    /// Bytes removed from a torn tail, zero when no tail was trimmed.
+    pub trimmed_bytes: usize,
+    /// Whether a head slot that failed its CRC or decoder was reset.
+    pub head_reset: bool,
+    /// Problems the verify walk still finds after the repair.
+    pub findings: Vec<VerifyFinding>,
+}
+
+impl RepairReport {
+    /// True when no damage remains after the repair.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.findings.is_empty()
+    }
+}
+
+/// Repair the torn tail and corrupt head slots of a damaged store file.
+///
+/// A torn tail is trimmed back to the last walkable segment boundary using
+/// the engine's own walk and rollback. A head slot whose CRC or decoder
+/// fails is reset to the other slot when that slot decodes, else to an
+/// empty head. A record whose CRC or content address fails is left in the
+/// file and reported in [`RepairReport::findings`] so the caller decides.
+///
+/// # Errors
+///
+/// Returns [`Error::Clean`] without writing when the store verifies clean,
+/// and [`Error::Io`] when the file cannot be read or written.
+pub fn repair_store(path: &Path) -> Result<RepairReport, Error> {
+    let initial = verify_store(path)?;
+    if initial.is_clean() {
+        return Err(Error::Clean);
+    }
+    let original = std::fs::read(path)?;
+    let mut bytes = original;
+    let mut head_reset = false;
+    for slot_off in [SLOT0_OFF, SLOT1_OFF] {
+        let Some(raw) = bytes.get(slot_off..slot_off + SLOT_LEN) else {
+            continue;
+        };
+        if raw.iter().all(|byte| *byte == 0) {
+            continue;
+        }
+        if Slot::decode(raw, false).is_ok() {
+            continue;
+        }
+        let other_off = if slot_off == SLOT0_OFF {
+            SLOT1_OFF
+        } else {
+            SLOT0_OFF
+        };
+        let replacement = bytes
+            .get(other_off..other_off + SLOT_LEN)
+            .filter(|other| Slot::decode(other, false).is_ok())
+            .map_or_else(|| vec![0_u8; SLOT_LEN], <[u8]>::to_vec);
+        if let Some(slot) = bytes.get_mut(slot_off..slot_off + SLOT_LEN) {
+            slot.copy_from_slice(&replacement);
+        }
+        head_reset = true;
+    }
+    let mut trimmed_bytes = 0_usize;
+    if bytes.len() >= ARENA_OFF {
+        let mut scratch = bytes.clone();
+        if let Some(head) = scratch.get_mut(..ARENA_OFF) {
+            head.fill(0);
+        }
+        let mut engine = Engine::from_bytes(scratch, true)?;
+        if engine.trim_torn_tail()? {
+            let mut trimmed = engine.into_arena();
+            trimmed_bytes = bytes.len().saturating_sub(trimmed.len());
+            if let (Some(dst), Some(src)) = (trimmed.get_mut(..ARENA_OFF), bytes.get(..ARENA_OFF)) {
+                dst.copy_from_slice(src);
+            }
+            bytes = trimmed;
+        }
+    }
+    if head_reset || trimmed_bytes > 0 {
+        std::fs::write(path, &bytes)?;
+    }
+    let report = verify_store(path)?;
+    Ok(RepairReport {
+        trimmed_bytes,
+        head_reset,
+        findings: report.findings,
+    })
 }
 
 /// One structurally parsed segment: where it lives, its claimed CRC, and
