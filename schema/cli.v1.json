@@ -67,6 +67,33 @@
         {"name": "report_rebuilt", "type": "u64", "nullable": true}
       ]
     },
+    "verify": {
+      "fields": [
+        {"name": "command", "type": "string"},
+        {"name": "path", "type": "string"},
+        {"name": "present", "type": "bool"},
+        {"name": "clean", "type": "bool"},
+        {"name": "generation", "type": "u64"},
+        {"name": "segments_walked", "type": "u64"},
+        {"name": "records_checked", "type": "u64"},
+        {"name": "findings", "type": "array<object>", "item_fields": [
+          {"name": "kind", "type": "string"},
+          {"name": "offset", "type": "u64"}
+        ]}
+      ]
+    },
+    "doctor": {
+      "fields": [
+        {"name": "command", "type": "string"},
+        {"name": "root", "type": "string"},
+        {"name": "ready", "type": "bool"},
+        {"name": "rows", "type": "array<object>", "item_fields": [
+          {"name": "name", "type": "string"},
+          {"name": "status", "type": "string"},
+          {"name": "reason", "type": "string"}
+        ]}
+      ]
+    },
     "build": {
       "fields": [
         {"name": "command", "type": "string"},

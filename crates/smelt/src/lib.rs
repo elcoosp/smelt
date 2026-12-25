@@ -44,6 +44,7 @@ extern crate rustc_target;
 
 pub mod build;
 pub mod cli;
+pub mod doctor;
 pub mod du;
 pub mod fork_server;
 pub mod gc;
@@ -53,6 +54,7 @@ pub mod replay;
 pub mod run;
 pub mod stats;
 pub mod test;
+pub mod verify;
 pub mod watch;
 pub mod why;
 pub mod wrap;

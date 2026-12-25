@@ -74,6 +74,20 @@ pub enum Command {
     /// `smelt gc` — collect the records store from live roots (M4, real
     /// since W24).
     Gc,
+    /// `smelt verify [--json]` — walk the records store arena read-only and
+    /// report integrity findings (W75).
+    Verify {
+        /// `--json` was given: the answer is one schema'd JSON object
+        /// instead of the text report (§2.1's CLI contract).
+        json: bool,
+    },
+    /// `smelt doctor [--json]` — a read-only environment readiness report
+    /// (W75).
+    Doctor {
+        /// `--json` was given: the answer is one schema'd JSON object
+        /// instead of the text report (§2.1's CLI contract).
+        json: bool,
+    },
     /// `smelt wrap <rustc> <rustc-args...>` — the `RUSTC_WRAPPER` cache
     /// mode (W61): Cargo calls a wrapper with the rustc path followed by
     /// the compile arguments, so `wrap` captures the rest of argv verbatim
@@ -103,6 +117,8 @@ impl Command {
             Self::Du { .. } => "du",
             Self::Stats { .. } => "stats",
             Self::Gc => "gc",
+            Self::Verify { .. } => "verify",
+            Self::Doctor { .. } => "doctor",
             Self::Wrap { .. } => "wrap",
             Self::Help => "help",
         }
@@ -123,6 +139,8 @@ impl Command {
             | Self::Du { .. }
             | Self::Stats { .. }
             | Self::Gc
+            | Self::Verify { .. }
+            | Self::Doctor { .. }
             | Self::Wrap { .. }
             | Self::Help => None,
         }
@@ -225,6 +243,8 @@ fn head_command(arg: &str) -> Result<Command, ParseError> {
         }),
         "stats" => Ok(Command::Stats { json: false }),
         "gc" => Ok(Command::Gc),
+        "verify" => Ok(Command::Verify { json: false }),
+        "doctor" => Ok(Command::Doctor { json: false }),
         other => Err(ParseError::UnknownCommand(other.to_owned())),
     }
 }
@@ -280,6 +300,8 @@ fn attach(command: Command, arg: String) -> Result<Command, ParseError> {
         }),
         Command::Replay { json: false } if arg == "--json" => Ok(Command::Replay { json: true }),
         Command::Stats { json: false } if arg == "--json" => Ok(Command::Stats { json: true }),
+        Command::Verify { json: false } if arg == "--json" => Ok(Command::Verify { json: true }),
+        Command::Doctor { json: false } if arg == "--json" => Ok(Command::Doctor { json: true }),
         Command::Du { dir, json } if dir.as_os_str() == "." && !arg.starts_with('-') => {
             Ok(Command::Du {
                 dir: PathBuf::from(arg),
@@ -545,6 +567,47 @@ mod tests {
             parse(&argv(&["stats", "extra"])),
             Err(ParseError::TooManyArguments {
                 command: "stats",
+                unexpected: "extra".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn verify_and_doctor_take_the_optional_json_flag() {
+        assert_eq!(
+            parse(&argv(&["verify"])),
+            Ok(Command::Verify { json: false })
+        );
+        assert_eq!(
+            parse(&argv(&["verify", "--json"])),
+            Ok(Command::Verify { json: true })
+        );
+        assert_eq!(
+            parse(&argv(&["verify", "--json", "--json"])),
+            Err(ParseError::TooManyArguments {
+                command: "verify",
+                unexpected: "--json".to_owned()
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["verify", "extra"])),
+            Err(ParseError::TooManyArguments {
+                command: "verify",
+                unexpected: "extra".to_owned()
+            })
+        );
+        assert_eq!(
+            parse(&argv(&["doctor"])),
+            Ok(Command::Doctor { json: false })
+        );
+        assert_eq!(
+            parse(&argv(&["doctor", "--json"])),
+            Ok(Command::Doctor { json: true })
+        );
+        assert_eq!(
+            parse(&argv(&["doctor", "extra"])),
+            Err(ParseError::TooManyArguments {
+                command: "doctor",
                 unexpected: "extra".to_owned()
             })
         );
