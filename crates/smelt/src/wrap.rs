@@ -16,6 +16,11 @@
 //!   directory and its content hash;
 //! * every `--extern` path: its path plus the content hash of the file it
 //!   names (or a missing marker);
+//! * every `-L` search directory: the name plus content hash of each regular
+//!   linkable library file directly inside it (or a missing marker when the
+//!   directory does not exist), keyed without the directory's absolute path;
+//! * the values of `--cfg` and `--check-cfg`, sorted and tagged, so a cfg
+//!   change misses even though no source byte changed;
 //! * the environment variables `CARGO_*`, `OUT_DIR`, `RUSTC_BOOTSTRAP`,
 //!   `RUSTFLAGS` and `SOURCE_DATE_EPOCH`.
 //!
@@ -24,8 +29,8 @@
 //! * files read by `include_str!`/`include!`/`include_bytes!` that are not
 //!   `.rs` files inside the crate root's directory tree;
 //! * modules reached through `#[path = ...]` outside that tree;
-//! * libraries resolved through `-L` search paths that are not also named by
-//!   `--extern`;
+//! * non-library files inside `-L` directories, and library files in
+//!   subdirectories of a `-L` directory;
 //! * `-C incremental` state or any other state outside the keyed inputs;
 //! * environment variables outside the list above (for example `PATH`,
 //!   `HOME`, locale settings).
@@ -69,7 +74,7 @@ use std::thread;
 use std::time::SystemTime;
 
 /// Bumped whenever the key composition changes.
-const KEY_FORMAT: &[u8] = b"smelt-wrap-cache-v1";
+const KEY_FORMAT: &[u8] = b"smelt-wrap-cache-v2";
 
 /// The manifest entry standing for the `-o <file>` destination.
 const OUTPUT_ENTRY: &str = "__output__";
@@ -564,6 +569,8 @@ fn compute_key(rustc: &OsStr, args: &[OsString]) -> Option<String> {
             Err(_) => feed(&mut hasher, b"missing"),
         }
     }
+    feed_library_paths(&mut hasher, args);
+    feed_cfg_values(&mut hasher, args);
     feed_env(&mut hasher);
     Some(hasher.finalize().to_hex().to_string())
 }
@@ -624,6 +631,97 @@ fn extern_paths(args: &[OsString]) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Hash the linkable library files directly inside each `-L` search
+/// directory. Directories that do not exist or cannot be read contribute a
+/// marker instead of failing, and no absolute directory path enters the key.
+fn feed_library_paths(hasher: &mut blake3::Hasher, args: &[OsString]) {
+    for dir in search_paths(args) {
+        feed(hasher, b"libdir");
+        match fs::read_dir(&dir) {
+            Ok(entries) => {
+                let mut files: Vec<(OsString, PathBuf)> = entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        (path.is_file() && is_library_file(&path))
+                            .then_some((entry.file_name(), path))
+                    })
+                    .collect();
+                files.sort();
+                feed(hasher, b"present");
+                for (name, path) in files {
+                    feed(hasher, name.as_encoded_bytes());
+                    match fs::read(&path) {
+                        Ok(bytes) => feed(hasher, blake3::hash(&bytes).as_bytes()),
+                        Err(_) => feed(hasher, b"unreadable"),
+                    }
+                }
+            }
+            Err(_) => feed(hasher, b"missing"),
+        }
+    }
+}
+
+/// The directories named by `-L [kind=]path` arguments.
+fn search_paths(args: &[OsString]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let text = arg.to_string_lossy();
+        let value = if text == "-L" {
+            iter.next().map(OsString::from)
+        } else {
+            text.strip_prefix("-L")
+                .filter(|value| !value.is_empty())
+                .map(OsString::from)
+        };
+        if let Some(value) = value {
+            let value = value.to_string_lossy();
+            let path = match value.split_once('=') {
+                Some(("dependency" | "crate" | "native" | "framework" | "all", path)) => path,
+                _ => value.as_ref(),
+            };
+            out.push(PathBuf::from(path));
+        }
+    }
+    out
+}
+
+/// Whether a regular file in a `-L` directory could be linked by rustc.
+fn is_library_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    ["rlib", "rmeta", "so", "dylib", "dll", "a", "lib", "tbd"]
+        .iter()
+        .any(|ext| name.ends_with(&format!(".{ext}")) || name.contains(&format!(".{ext}.")))
+}
+
+/// Hash the `--cfg` and `--check-cfg` values in sorted order, tagged so a
+/// value change misses even when no source byte changes.
+fn feed_cfg_values(hasher: &mut blake3::Hasher, args: &[OsString]) {
+    let mut values = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let text = arg.to_string_lossy();
+        if text == "--cfg" || text == "--check-cfg" {
+            if let Some(value) = iter.next() {
+                values.push(format!("{text}={}", value.to_string_lossy()));
+            }
+        } else if let Some(value) = text.strip_prefix("--cfg=") {
+            values.push(format!("--cfg={value}"));
+        } else if let Some(value) = text.strip_prefix("--check-cfg=") {
+            values.push(format!("--check-cfg={value}"));
+        }
+    }
+    values.sort();
+    for value in values {
+        feed(hasher, b"cfg");
+        feed(hasher, value.as_bytes());
+    }
 }
 
 /// Hash the tracked environment variables in sorted order.
