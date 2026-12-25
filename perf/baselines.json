@@ -3,7 +3,7 @@
   "runner_class": "DEV",
   "runner_class_notes": "DEV: a developer laptop-class host (see each row's `host`), not the REF-MAC reference runner. Numbers here are a regression ratchet on one machine, not a launch claim (§4.3). Tolerances are wide because a DEV host is shared and noisy; `floor_max` is the absolute cap a row must never cross.",
   "host": "mac-mini-m4-macos-arm64",
-  "commit": "6cedc12f3b6b44a738e492032f19b39490707952",
+  "commit": "f426ff353b44cdd227d30267e20c659e8822fd41",
   "protocol": "p50 over 21 measured samples after 3 discarded warmups (§4.3 shape, see scripts/perf-measure.py)",
   "rows": [
     {
@@ -38,6 +38,39 @@
       "floor_max": 200,
       "host": "mac-mini-m4-macos-arm64",
       "notes": "the xtask bounds report's `measurements[].metric == \"no-op rebuild\"` p50 (the §2.1 no-op seam, §4.3 3+20 protocol); integer microseconds, so the tolerance is wide; floor_max is the §4.1 200 us budget"
+    },
+    {
+      "id": "replay",
+      "command": "python3 scripts/perf-measure.py --only replay --out -",
+      "commit": "f426ff353b44cdd227d30267e20c659e8822fd41",
+      "unit": "ms",
+      "baseline_p50": 216.925,
+      "tolerance_pct": 150,
+      "floor_max": 1500,
+      "host": "mac-mini-m4-macos-arm64",
+      "notes": "wall time of `target/debug/smelt replay` over a recorded fresh copy of crates/smelt/fixtures/two_crate (a no-op rebuild + receipt compare, includes process spawn); measured on a shared dev machine while siblings were compiling (load avg ~65-75), so this is the quietest credible 21-sample p50 and floor_max carries margin over the observed max 472 ms"
+    },
+    {
+      "id": "test-noop",
+      "command": "python3 scripts/perf-measure.py --only test-noop --out -",
+      "commit": "f426ff353b44cdd227d30267e20c659e8822fd41",
+      "unit": "ms",
+      "baseline_p50": 1376.837,
+      "tolerance_pct": 150,
+      "floor_max": 8000,
+      "host": "mac-mini-m4-macos-arm64",
+      "notes": "wall time of a warm no-op `target/debug/smelt test` over the fresh two-crate fixture carrying three stored verdicts (selection 0 of 3); measured on a shared dev machine while siblings were compiling (load avg ~65-75), so this is the quietest credible 21-sample p50 and floor_max carries margin over the observed max 3578 ms"
+    },
+    {
+      "id": "wrap-hit",
+      "command": "python3 scripts/perf-measure.py --only wrap-hit --out -",
+      "commit": "f426ff353b44cdd227d30267e20c659e8822fd41",
+      "unit": "ms",
+      "baseline_p50": 47.841,
+      "tolerance_pct": 150,
+      "floor_max": 600,
+      "host": "mac-mini-m4-macos-arm64",
+      "notes": "wall time of a `target/debug/smelt wrap <rustc> --crate-type lib --out-dir … src/lib.rs` cache hit after the first call seeded the cache; measured on a shared dev machine while siblings were compiling (load avg ~65-75), so this is the quietest credible 21-sample p50 and floor_max carries margin over the observed max 173 ms"
     }
   ]
 }
