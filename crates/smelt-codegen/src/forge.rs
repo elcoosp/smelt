@@ -96,7 +96,8 @@ use std::collections::BTreeMap;
 use rustc_middle::mir;
 use rustc_middle::ty::TyCtxt;
 use smelt_cas::{
-    Body, Ingot, Inst, Key, MAX_ARGS, Op, Tier, bce, cse, emit, inline, licm, mem2reg,
+    Body, Ingot, Inst, Key, MAX_ARGS, Op, Pass, Tier, bce, cse, emit, fold_consts, inline, licm,
+    mem2reg,
 };
 use smelt_cas::{Reloc, RelocKind};
 
@@ -357,17 +358,21 @@ pub fn crate_emit_with(
         .iter()
         .map(|(_, ssa, symbol, _)| (*symbol, ssa.clone()))
         .collect();
+    let mut pass_counts = [0_u64; Pass::ORDER.len()];
     for (compile_id, mut ssa, symbol, key) in lowered {
         // §2.4.3 (W13): the release tier runs the plan's pass pipeline
         // over the same SSA, in the plan's order, before the emit; the
         // dev tier emits as lowered. A pipeline pass that broke SSA is an
         // honest error, never silent bytes.
         if tier == Tier::Release {
-            run_pass_pipeline(&mut ssa, &callees)?;
+            run_pass_pipeline(&mut ssa, &callees, &mut pass_counts)?;
         }
         let ingot = emit(&ssa, &compile_id, tier, symbol, target, panic, producer)
             .map_err(|error| format!("the emit refused the body {symbol:#x}: {error}"))?;
         ingots.push((key, ingot));
+    }
+    for (pass, count) in Pass::ORDER.into_iter().zip(pass_counts) {
+        smelt_cas::session_clock::note_count(pass_row(pass), count);
     }
     refused.sort_by_key(|body| body.symbol);
     refused.dedup_by_key(|body| body.symbol);
@@ -379,11 +384,24 @@ pub fn crate_emit_with(
     })
 }
 
-/// The §2.4.3 `-O2` pipeline over one lowered body: the five plan-named
+/// The session-clock row a pass's site count rides: the plugin's report
+/// counts every pass in [`Pass::ORDER`] the same way, W88's constant
+/// folding included.
+const fn pass_row(pass: Pass) -> &'static str {
+    match pass {
+        Pass::Inline => "pass_inline",
+        Pass::Mem2Reg => "pass_mem2reg",
+        Pass::FoldConsts => "pass_fold_consts",
+        Pass::Cse => "pass_cse",
+        Pass::Licm => "pass_licm",
+        Pass::Bce => "pass_bce",
+    }
+}
+
+/// The §2.4.3 `-O2` pipeline over one lowered body: the six plan-named
 /// passes in the plan's order ([`Pass::ORDER`]), then the SSA verifier's
-/// clean bill. The counts are not recorded here — the cas pipeline bench
-/// and the planted controls own the pass contracts; this is the wiring
-/// that runs them over real MIR.
+/// clean bill. Each pass's site count accumulates into `counts` so the
+/// session clock reports every pass alike.
 ///
 /// # Errors
 ///
@@ -392,12 +410,19 @@ pub fn crate_emit_with(
 fn run_pass_pipeline(
     body: &mut Body,
     callees: &std::collections::BTreeMap<u64, Body>,
+    counts: &mut [u64; Pass::ORDER.len()],
 ) -> Result<(), String> {
-    inline(body, callees);
-    mem2reg(body);
-    cse(body);
-    licm(body);
-    bce(body);
+    for (index, pass) in Pass::ORDER.into_iter().enumerate() {
+        let sites = match pass {
+            Pass::Inline => inline(body, callees),
+            Pass::Mem2Reg => mem2reg(body),
+            Pass::FoldConsts => fold_consts(body),
+            Pass::Cse => cse(body),
+            Pass::Licm => licm(body),
+            Pass::Bce => bce(body),
+        };
+        counts[index] += u64::try_from(sites).unwrap_or(u64::MAX);
+    }
     let violations = smelt_cas::verify(body);
     if violations.is_empty() {
         Ok(())
