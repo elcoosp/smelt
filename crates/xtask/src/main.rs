@@ -4,7 +4,9 @@
 //! and records `perf/bounds.json` with the INV-12 tuple, the measured µs
 //! rows, the §4.3 launch verdict, and the W31 checklist; `gate g2`,
 //! `gate g3`, and `gate g4` run the row-M2 (§5 W15), row-M3 (§5 W20), and
-//! row-M4 (§5 W25) gate harnesses and answer the plan's acceptances. All
+//! row-M4 (§5 W25) gate harnesses and answer the plan's acceptances;
+//! `gate` with no row action runs the CI gates locally (fmt, clippy, the
+//! allow-attribute scan, tests) and prints a summary (§5 W93). All
 //! logic lives in the `xtask` library so the acceptance tests drive the
 //! same surface both ways.
 //!
@@ -1055,11 +1057,153 @@ fn run_corpus_tier(
     Ok(corpus_probe)
 }
 
+/// One CI gate the local `xtask gate` runner executes: its name, the shell
+/// command from `.github/workflows/ci.yml`, and whether the tests leg needs
+/// the single-threaded harness env.
+struct CiGate {
+    name: &'static str,
+    command: &'static str,
+    test_threads: bool,
+}
+
+impl CiGate {
+    /// The exact command as a shell line, env prefix included.
+    fn display(&self) -> String {
+        if self.test_threads {
+            format!("RUST_TEST_THREADS=1 {}", self.command)
+        } else {
+            self.command.to_owned()
+        }
+    }
+}
+
+/// The CI gates in the workflow's order (`.github/workflows/ci.yml`): fmt,
+/// clippy pedantic, the allow-attribute scan, then the workspace tests.
+const CI_GATES: [CiGate; 4] = [
+    CiGate {
+        name: "fmt",
+        command: "cargo fmt --all -- --check",
+        test_threads: false,
+    },
+    CiGate {
+        name: "clippy",
+        command: "cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::pedantic",
+        test_threads: false,
+    },
+    CiGate {
+        name: "scan",
+        command: "grep -rnE '#!?\\[(allow|expect)\\(|cfg_attr\\([^)]*_allow\\(' src/ crates/ tests/ benches/ examples/ build.rs 2>/dev/null && exit 1 || true",
+        test_threads: false,
+    },
+    CiGate {
+        name: "tests",
+        command: "cargo test --workspace --all-features",
+        test_threads: true,
+    },
+];
+
+/// `xtask gate [--skip GATE]... [--keep-going] [--list]`: run the CI gates
+/// locally in the workflow's order, printing each gate's heading, command,
+/// and exit status; stop at the first failure unless `--keep-going`; exit
+/// nonzero naming the failed gates. `--list` prints the gate names and
+/// exact commands and exits 0.
+fn run_ci_gates(args: &[&str]) -> Result<(), Failure> {
+    let mut skip: Vec<&str> = Vec::new();
+    let mut list = false;
+    let mut keep_going = false;
+    let mut flags = args.iter();
+    while let Some(flag) = flags.next() {
+        match *flag {
+            "--list" => list = true,
+            "--keep-going" => keep_going = true,
+            "--skip" => {
+                let name = flags
+                    .next()
+                    .copied()
+                    .ok_or_else(|| Failure::Usage("`--skip` needs a gate name".to_owned()))?;
+                if !CI_GATES.iter().any(|gate| gate.name == name) {
+                    return Err(Failure::Usage(format!("unknown gate `{name}`")));
+                }
+                skip.push(name);
+            }
+            other if other.starts_with('-') => {
+                return Err(Failure::Usage(format!("unknown gate flag `{other}`")));
+            }
+            other => return Err(Failure::Usage(format!("unknown gate `{other}`"))),
+        }
+    }
+    if list {
+        println!("CI gates, in order:");
+        for gate in &CI_GATES {
+            println!("  {}: {}", gate.name, gate.display());
+        }
+        return Ok(());
+    }
+    let root = workspace_root();
+    let mut failed: Vec<&str> = Vec::new();
+    for gate in &CI_GATES {
+        if skip.contains(&gate.name) {
+            continue;
+        }
+        println!("=== gate {} ===", gate.name);
+        println!("$ {}", gate.display());
+        let output = run_ci_gate(gate, &root)?;
+        if output.status.success() {
+            println!(
+                "gate {}: ok (exit {})",
+                gate.name,
+                output.status.code().unwrap_or(0)
+            );
+            continue;
+        }
+        let code = output.status.code().unwrap_or(1);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !stdout.trim().is_empty() {
+            println!("{}", stdout.trim_end());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.trim().is_empty() {
+            eprintln!("{}", stderr.trim_end());
+        }
+        println!("gate {}: FAILED (exit {code})", gate.name);
+        failed.push(gate.name);
+        if !keep_going {
+            break;
+        }
+    }
+    if !failed.is_empty() {
+        return Err(Failure::Run(format!("gates failed: {}", failed.join(", "))));
+    }
+    println!(
+        "gate: green — {} gate(s) passed",
+        CI_GATES.len() - skip.len()
+    );
+    Ok(())
+}
+
+/// Run one gate from the workspace root through `sh -c`, so the exact
+/// workflow command (including the scan's pipeline) is what executes.
+fn run_ci_gate(gate: &CiGate, root: &Path) -> Result<std::process::Output, Failure> {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(gate.command).current_dir(root);
+    if gate.test_threads {
+        command.env("RUST_TEST_THREADS", "1");
+    }
+    command
+        .output()
+        .map_err(|error| Failure::Run(format!("gate {}: could not start `sh`: {error}", gate.name)))
+}
+
 /// `xtask gate g2|g3|g4`: run the named gate harness — audit the stage
 /// registry against the plan's deliverables (§5 W15's three row-M2
 /// stages, §5 W20's two row-M3 stages, §5 W25's two row-M4 stages), run
 /// each stage's real `cargo test` edge, and answer the plan's acceptance.
+/// Any other invocation (`--skip`, `--keep-going`, `--list`, no action)
+/// runs the local CI gates.
 fn gate_command(args: &[&str]) -> Result<(), Failure> {
+    if !matches!(args.first().copied(), Some("g2" | "g3" | "g4")) {
+        return run_ci_gates(args);
+    }
     let Some(action) = args.first() else {
         return Err(Failure::Usage(
             "`xtask gate` needs an action: g2, g3, or g4".to_owned(),
@@ -1144,7 +1288,7 @@ fn usage() -> String {
     );
     let _ = writeln!(
         text,
-        "commands: corpus gen|rg, bounds [--check] [--plugin], gate g2|g3|g4, ref-kit, perf"
+        "commands: corpus gen|rg, bounds [--check] [--plugin], gate [--skip GATE]... [--keep-going] [--list] | gate g2|g3|g4, ref-kit, perf"
     );
     let _ = writeln!(
         text,
@@ -1187,6 +1331,14 @@ fn usage() -> String {
     let _ = writeln!(
         text,
         "      the one-command measurement kit (§5 W39): the full §4.3 battery — benches, no-op probe, warm-edit both variants on the plan's corpus, cascade, gate g4, the FE-boundary poll row — the runner class detected (REF-MAC only on the reference macOS arm64 host), the bundle at perf/ref-kit.json with the INV-12 tuple per leg; on a Mac run it plain: cargo run -p xtask -- ref-kit --out perf"
+    );
+    let _ = writeln!(
+        text,
+        "  gate [--skip fmt|clippy|scan|tests]... [--keep-going] [--list]"
+    );
+    let _ = writeln!(
+        text,
+        "      run the CI gates locally in workflow order (fmt, clippy, the allow-attribute scan, tests with RUST_TEST_THREADS=1), printing each heading, command, and exit status; stops at the first failure unless --keep-going, then exits nonzero naming the failed gates; --list prints the gate names and exact commands"
     );
     let _ = writeln!(text, "  gate g2 | gate g3 | gate g4");
     let _ = writeln!(
