@@ -24,6 +24,11 @@
 //!   Nop and its uses read the first definition. Impure instructions —
 //!   loads, stores, calls, checks — are never merged, however identical
 //!   they look: merging them changes how many times an effect runs.
+//! * **[`fold_consts`]** folds an instruction whose operands are all known
+//!   [`Op::Const`] immediates — the pure comparisons, [`Op::Not`], and the
+//!   pure bitwise/shift ops — into the constant result. A shift amount at
+//!   or above the 64-bit word width is not well defined and is left alone;
+//!   the impure ops (`Div`, `Rem`, the `*Ov` checks) are never folded.
 //! * **[`licm`]** hoists loop-invariant pure instructions out of a
 //!   back-edge loop to the top of the loop header. A pure instruction whose
 //!   operands are all defined before the loop computes the same value on
@@ -62,6 +67,8 @@ pub enum Pass {
     Inline,
     /// Forward stored values to the loads that read them back.
     Mem2Reg,
+    /// Fold constant-operand pure instructions into their constant result.
+    FoldConsts,
     /// Merge duplicate pure instructions (CSE / global value numbering).
     Cse,
     /// Hoist loop-invariant pure instructions to the loop header.
@@ -71,10 +78,13 @@ pub enum Pass {
 }
 
 impl Pass {
-    /// The plan's pass order, verbatim from §2.4.3.
-    pub const ORDER: [Pass; 5] = [
+    /// The plan's pass order, verbatim from §2.4.3, with the W88 constant
+    /// folding pass after `mem2reg` (which exposes constants) and before
+    /// CSE/BCE (which consume them).
+    pub const ORDER: [Pass; 6] = [
         Pass::Inline,
         Pass::Mem2Reg,
+        Pass::FoldConsts,
         Pass::Cse,
         Pass::Licm,
         Pass::Bce,
@@ -86,6 +96,7 @@ impl Pass {
         match self {
             Self::Inline => "inline",
             Self::Mem2Reg => "mem2reg",
+            Self::FoldConsts => "fold-consts",
             Self::Cse => "CSE/GVN",
             Self::Licm => "LICM",
             Self::Bce => "BCE",
@@ -324,6 +335,86 @@ fn reaching_store(body: &Body, position: usize, addr: u32) -> Option<(usize, u32
     reaching
 }
 
+/// The Forge word width: shift amounts at or above this are undefined.
+const WORD_BITS: u64 = 64;
+
+/// Fold instructions whose operands are all known [`Op::Const`] immediates
+/// into the constant result. The folded families are the pure comparisons
+/// ([`Op::CmpLt`], [`Op::CmpEq`], [`Op::CmpNe`], [`Op::CmpLe`], [`Op::CmpGt`],
+/// [`Op::CmpGe`]), [`Op::Not`], and the pure word ops ([`Op::Xor`],
+/// [`Op::And`], [`Op::Or`], [`Op::Shl`], [`Op::Shr`]). A shift by at least
+/// [`WORD_BITS`] is not well defined and is left alone; the impure ops
+/// (`Div`, `Rem`, the `*Ov` checks) are never folded. Folds to a fixed
+/// point so a second run rewrites nothing. Returns the number of
+/// instructions rewritten.
+pub fn fold_consts(body: &mut Body) -> usize {
+    let mut folded = 0_usize;
+    loop {
+        let constants: BTreeMap<u32, u64> = body
+            .insts()
+            .iter()
+            .filter(|inst| inst.op_enum() == Some(Op::Const))
+            .map(|inst| (inst.dst, inst.imm))
+            .collect();
+        let mut progress = 0_usize;
+        for position in 0..body.insts().len() {
+            let inst = body.insts()[position];
+            let Some(op) = inst.op_enum() else {
+                continue;
+            };
+            let Some(value) = fold_value(op, inst.a, inst.b, &constants) else {
+                continue;
+            };
+            body.insts_mut()[position] = Inst::const_(inst.block, value).with_dst(inst.dst);
+            progress += 1;
+        }
+        folded += progress;
+        if progress == 0 {
+            return folded;
+        }
+    }
+}
+
+/// The constant value of `op` over `a`/`b`, when both operands are known
+/// constants and the result is well defined.
+fn fold_value(op: Op, a: u32, b: u32, constants: &BTreeMap<u32, u64>) -> Option<u64> {
+    let left = *constants.get(&a)?;
+    match op {
+        Op::Not => Some(!left),
+        Op::CmpLt
+        | Op::CmpEq
+        | Op::CmpNe
+        | Op::CmpLe
+        | Op::CmpGt
+        | Op::CmpGe
+        | Op::Xor
+        | Op::And
+        | Op::Or
+        | Op::Shl
+        | Op::Shr => fold_binary(op, left, *constants.get(&b)?),
+        _ => None,
+    }
+}
+
+/// The constant result of one binary pure op, or `None` when the op is
+/// not foldable or the result is undefined.
+fn fold_binary(op: Op, a: u64, b: u64) -> Option<u64> {
+    match op {
+        Op::CmpLt => Some(u64::from(a.cast_signed() < b.cast_signed())),
+        Op::CmpEq => Some(u64::from(a == b)),
+        Op::CmpNe => Some(u64::from(a != b)),
+        Op::CmpLe => Some(u64::from(a.cast_signed() <= b.cast_signed())),
+        Op::CmpGt => Some(u64::from(a.cast_signed() > b.cast_signed())),
+        Op::CmpGe => Some(u64::from(a.cast_signed() >= b.cast_signed())),
+        Op::Xor => Some(a ^ b),
+        Op::And => Some(a & b),
+        Op::Or => Some(a | b),
+        Op::Shl if b < WORD_BITS => Some(a << b),
+        Op::Shr if b < WORD_BITS => Some(a >> b),
+        _ => None,
+    }
+}
+
 /// Merge duplicate pure instructions. The later duplicate becomes a Nop
 /// and its uses read the first definition; impure instructions are never
 /// merged. Returns the number of duplicates removed.
@@ -522,6 +613,7 @@ pub fn drive_pipeline_lever(
         let (count, impure_sites) = match pass {
             Pass::Inline => (inline(&mut current, callees), 0_usize),
             Pass::Mem2Reg => (mem2reg(&mut current), 0),
+            Pass::FoldConsts => (fold_consts(&mut current), 0),
             Pass::Cse => {
                 let mut reference = current.clone();
                 let honest = merge_duplicates(&mut reference, false);
@@ -608,8 +700,9 @@ pub fn planted_wrong_order() -> PipelineReport {
     let (body, callees) = pipeline_schedule();
     let order = [
         Pass::Inline,
-        Pass::Cse,
         Pass::Mem2Reg,
+        Pass::Cse,
+        Pass::FoldConsts,
         Pass::Licm,
         Pass::Bce,
     ];

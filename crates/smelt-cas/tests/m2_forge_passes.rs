@@ -22,9 +22,9 @@
 //! passes to the same effect.
 
 use smelt_cas::{
-    Body, CALLED_SYMBOL, Inst, Op, Pass, PassViolation, bce, cse, drive_pipeline, inline, licm,
-    mem2reg, pipeline_schedule, planted_impure_hoist, planted_impure_merge, planted_skipped_pass,
-    planted_wrong_order, verify,
+    Body, CALLED_SYMBOL, Inst, Op, Pass, PassViolation, bce, cse, drive_pipeline, fold_consts,
+    inline, licm, mem2reg, pipeline_schedule, planted_impure_hoist, planted_impure_merge,
+    planted_skipped_pass, planted_wrong_order, verify,
 };
 
 /// The fixture's block-0 duplicate add pair, captured before CSE runs.
@@ -51,6 +51,7 @@ fn the_pass_pipeline_runs_in_the_plan_order() {
         [
             Pass::Inline,
             Pass::Mem2Reg,
+            Pass::FoldConsts,
             Pass::Cse,
             Pass::Licm,
             Pass::Bce
@@ -59,6 +60,7 @@ fn the_pass_pipeline_runs_in_the_plan_order() {
     for (pass, name) in [
         (Pass::Inline, "inline"),
         (Pass::Mem2Reg, "mem2reg"),
+        (Pass::FoldConsts, "fold-consts"),
         (Pass::Cse, "CSE/GVN"),
         (Pass::Licm, "LICM"),
         (Pass::Bce, "BCE"),
@@ -86,6 +88,9 @@ fn the_pass_pipeline_runs_in_the_plan_order() {
         vec![
             (Pass::Inline, 2),
             (Pass::Mem2Reg, 1),
+            // The fixture's arithmetic is Add/Mul, outside the fold
+            // families the pass rewrites: it runs honestly with zero sites.
+            (Pass::FoldConsts, 0),
             // Two duplicates: the fixture's add pair, and the identical
             // multiplies the two splices left behind — inline enables CSE.
             (Pass::Cse, 2),
@@ -297,6 +302,12 @@ fn the_pipeline_preserves_ssa_and_is_deterministic() {
     assert_eq!(inline(&mut stepped, &callees), 2);
     assert_eq!(verify(&stepped), Vec::new());
     assert_eq!(mem2reg(&mut stepped), 1);
+    assert_eq!(verify(&stepped), Vec::new());
+    assert_eq!(
+        fold_consts(&mut stepped),
+        0,
+        "the fixture's Add/Mul are outside the fold families"
+    );
     assert_eq!(verify(&stepped), Vec::new());
     assert_eq!(cse(&mut stepped), 2, "the add pair and the spliced pair");
     assert_eq!(verify(&stepped), Vec::new());

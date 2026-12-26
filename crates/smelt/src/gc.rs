@@ -414,6 +414,119 @@ pub fn run_with(root: &Path, limits: GcLimits) -> Result<GcReport, GcError> {
     })
 }
 
+/// Run a dry-run of `smelt gc` over an explicit root with explicit limits:
+/// the same report numbers `run_with` computes, reaping nothing. The lease
+/// scan and retired-segment decision are read-only; the collection's
+/// `kept`/`collected`/`reclaimed` counts come from running the same
+/// `collect_persist` step on a temporary copy of the store, leaving the
+/// real store (and every other file under the root) untouched.
+///
+/// # Errors
+///
+/// Returns [`GcError`] as [`run_with`].
+pub fn dry_run_with(root: &Path, limits: GcLimits) -> Result<GcReport, GcError> {
+    let smelt_dir = root.join("target/smelt");
+    let records_path = smelt_dir.join("records.cas");
+
+    let now = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0_u128, |elapsed| elapsed.as_nanos()),
+    )
+    .unwrap_or(u64::MAX);
+    let grace = u64::try_from(limits.grace.as_nanos()).unwrap_or(GRACE_SECS * 1_000_000_000);
+    let files = retired_files(&smelt_dir)?;
+    let mut decision: Vec<Retired> = files.iter().map(|(segment, _)| *segment).collect();
+    let unlinked = reap(&mut decision, now, grace);
+    let (retired_unlinked, retired_pending) = (unlinked, decision.len());
+
+    let scan = scan_leases(root)?;
+    let lease_counts = (scan.live.len(), scan.stale.len(), scan.refused.len());
+    let zero_work = GcReport {
+        leases_live: lease_counts.0,
+        leases_stale: lease_counts.1,
+        leases_refused: lease_counts.2,
+        retired_unlinked,
+        retired_pending,
+        ..GcReport::default()
+    };
+
+    if !records_path.exists() {
+        return Ok(zero_work);
+    }
+    let store = FileStore::open(&records_path)?;
+    if store.generation() == 0 {
+        return Err(GcError::Corruption(
+            "the records head carries no verifying slot".to_owned(),
+        ));
+    }
+    if generation_certificate(root)?.is_none() {
+        return Ok(zero_work);
+    }
+    let leased = lease_unify(&scan);
+    let cert_key = generation_certificate_key(root);
+    let roots: Vec<smelt_cas::Key> = leased.keys().chain(std::iter::once(cert_key)).collect();
+
+    // The same collection step against a temporary copy of the store: the
+    // numbers match `run_with` without modifying the checkout's store.
+    let scratch =
+        std::env::temp_dir().join(format!("smelt-gc-dry-{}-{now}.cas", std::process::id()));
+    std::fs::copy(&records_path, &scratch)
+        .map_err(|error| io_failure("the dry-run store copy failed", &error))?;
+    let expand = move |key: smelt_cas::Key, record: Option<(u16, Vec<u8>)>| {
+        if key == cert_key {
+            match record {
+                Some((_, bytes)) => Certificate::decode(&bytes)
+                    .map(|fresh| vec![fresh.latest])
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        }
+    };
+    let collection = (|| {
+        let mut copy = FileStore::open(&scratch)?;
+        copy.collect_persist(&roots, &expand)
+    })();
+    let _ = std::fs::remove_file(&scratch);
+    let collected = collection?;
+
+    Ok(GcReport {
+        leases_live: lease_counts.0,
+        leases_stale: lease_counts.1,
+        leases_refused: lease_counts.2,
+        roots: roots.len(),
+        kept: collected.kept,
+        collected: collected.collected,
+        reclaimed: collected.reclaimed,
+        retired_unlinked,
+        retired_pending,
+        generation: store.generation(),
+    })
+}
+
+/// Run a dry-run of `smelt gc` over an explicit root with the default
+/// limits, rendered as the command's report text.
+///
+/// # Errors
+///
+/// Returns [`GcError`] as [`dry_run_with`].
+pub fn dry_run_at(root: &Path) -> Result<String, GcError> {
+    dry_run_with(root, GcLimits::default()).map(|report| report.render(root))
+}
+
+/// Run a dry-run of `smelt gc` over the working directory.
+///
+/// # Errors
+///
+/// Returns [`GcError`] as [`dry_run_with`].
+pub fn dry_run() -> Result<String, GcError> {
+    let root = std::env::current_dir()
+        .map_err(|error| io_failure("the working directory is unreadable", &error))?;
+    dry_run_at(&root)
+}
+
 /// Run `smelt gc` over an explicit root with the plan's default limits
 /// (§7 D-05's 60 s grace), rendered as the command's report text.
 ///

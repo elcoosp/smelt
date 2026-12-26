@@ -61,6 +61,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
     println!("cycle steps: {:?}", cycle.steps);
+    for reload in &cycle.reloads {
+        println!("reload: {reload}");
+    }
     println!("image-side steps: {} µs", cycle.image_steps_us);
     println!("{}", session.render());
 

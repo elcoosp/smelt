@@ -28,6 +28,7 @@
 //! membarrier → one release store).
 
 use std::collections::HashMap;
+use std::fmt;
 
 use smelt_cas::{CrateIngotIndex, FileStore, Image, Ingot, Key, Store, Tag, crate_ingot_index_key};
 
@@ -56,6 +57,147 @@ pub struct CrateReload {
     /// Records re-served under keys the session already bound whose
     /// bodies reached nothing that moved — untouched.
     pub unchanged: usize,
+}
+
+/// The kind of failure a reload's outcome names: the [`LinkError`] variant
+/// the patch returned, distinguishable without discarding its reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadFailureKind {
+    /// The crate carries no ingot index in the store.
+    Missing,
+    /// A record did not vouch for its key or the re-emitted set disagreed
+    /// with the session's known bindings.
+    Integrity,
+    /// A store probe or the image patch failed.
+    Store,
+}
+
+impl ReloadFailureKind {
+    /// The kind's name for an outcome row.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Integrity => "integrity",
+            Self::Store => "store",
+        }
+    }
+
+    /// The kind of a [`LinkError`].
+    #[must_use]
+    pub fn of(error: &LinkError) -> Self {
+        match error {
+            LinkError::Missing(_) => Self::Missing,
+            LinkError::Integrity(_) => Self::Integrity,
+            LinkError::Store(_) => Self::Store,
+        }
+    }
+}
+
+impl fmt::Display for ReloadFailureKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// One crate's reload outcome row: the partition the reload forced, or the
+/// failure that refused it — never both, never neither.
+///
+/// A failed reload leaves the image on its previous version (the W74/W78
+/// per-patch atomicity guarantee), so the loop can continue to the next
+/// save. The failure is never swallowed: the row names the error's kind
+/// and carries the full [`LinkError`] reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReloadOutcome {
+    /// The crate name the index was published under.
+    pub crate_name: String,
+    /// The reload's record: the partition, or the error that refused it.
+    pub result: Result<CrateReload, LinkError>,
+}
+
+impl ReloadOutcome {
+    /// Whether the reload patched the crate (including a no-op reload whose
+    /// records were all unchanged).
+    #[must_use]
+    pub fn is_patched(&self) -> bool {
+        self.result.is_ok()
+    }
+
+    /// The error a failed reload returned, for a caller that wants it.
+    #[must_use]
+    pub fn error(&self) -> Option<&LinkError> {
+        self.result.as_ref().err()
+    }
+
+    /// The kind of error a failed reload returned.
+    #[must_use]
+    pub fn failure_kind(&self) -> Option<ReloadFailureKind> {
+        self.error().map(ReloadFailureKind::of)
+    }
+
+    /// The partition, or the refusal error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`LinkError`] the reload refused with.
+    pub fn into_result(self) -> Result<CrateReload, LinkError> {
+        self.result
+    }
+}
+
+impl fmt::Display for ReloadOutcome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.result {
+            Ok(reload) => write!(
+                formatter,
+                "{}: patched ({} linked, {} patched, {} republished, {} unchanged)",
+                self.crate_name,
+                reload.linked.len(),
+                reload.patched.len(),
+                reload.republished.len(),
+                reload.unchanged
+            ),
+            Err(error) => write!(
+                formatter,
+                "{}: failed ({}): {error}",
+                self.crate_name,
+                ReloadFailureKind::of(error)
+            ),
+        }
+    }
+}
+
+/// Reload one crate and keep the failure as an outcome row instead of
+/// returning it: a failed patch leaves the image on its previous version
+/// and reports `failed-with-reason`, so the loop can continue to the next
+/// save.
+///
+/// The failure is recorded, not hidden: [`ReloadOutcome::error`] and
+/// [`ReloadOutcome::failure_kind`] expose the [`LinkError`] and its kind.
+/// `moved` is truncated to its pre-reload length on failure, so a refused
+/// reload never leaves spurious relocations for the next crate to follow.
+#[must_use]
+pub fn reload_crate_ingots_outcome(
+    store: &FileStore,
+    image: &mut Image,
+    crate_name: &str,
+    known: &LinkedKeys,
+    moved: &mut Vec<u64>,
+) -> ReloadOutcome {
+    let moved_before = moved.len();
+    match reload_crate_ingots(store, image, crate_name, known, moved) {
+        Ok(reload) => ReloadOutcome {
+            crate_name: crate_name.to_owned(),
+            result: Ok(reload),
+        },
+        Err(error) => {
+            moved.truncate(moved_before);
+            ReloadOutcome {
+                crate_name: crate_name.to_owned(),
+                result: Err(error),
+            }
+        }
+    }
 }
 
 /// Reload one crate's re-emitted ingot set from the real store into

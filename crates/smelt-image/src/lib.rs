@@ -111,5 +111,8 @@ pub use link::{
     register_ingot_unwind,
 };
 pub use release::{ReleaseLink, link_release};
-pub use reload::{CrateReload, LinkedKeys, reload_crate_ingots};
+pub use reload::{
+    CrateReload, LinkedKeys, ReloadFailureKind, ReloadOutcome, reload_crate_ingots,
+    reload_crate_ingots_outcome,
+};
 pub use smelt_cas::Isa;

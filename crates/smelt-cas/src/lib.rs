@@ -208,7 +208,7 @@ pub use native::{
 };
 pub use passes::{
     CALLED_SYMBOL as PASS_CALLED_SYMBOL, Pass, PassViolation, PipelineReport, bce, cse,
-    drive_pipeline, drive_pipeline_lever, inline, licm, mem2reg, pipeline_schedule,
+    drive_pipeline, drive_pipeline_lever, fold_consts, inline, licm, mem2reg, pipeline_schedule,
     planted_impure_hoist, planted_impure_merge, planted_skipped_pass, planted_wrong_order,
 };
 pub use release::{

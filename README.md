@@ -31,14 +31,15 @@ cargo run -p smelt -- --help
 
 ```text
 smelt — SMELT-CORE CLI (docs/ARCHITECTURE.md §1.1)
-commands: build run test watch why du gc wrap replay stats verify repair doctor
+commands: build run test watch why du gc clean wrap replay stats verify repair doctor
   --json (du, why, build, replay, stats, verify, doctor)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)
   du [dir]     walk a directory tree; report logical vs on-disk bytes and dedup savings (real, M1)
   build        build the crate graph through the driver pool (real, M2 slice 1; W37: bin targets compile through the stock path, the plugin is attempted by default, --no-plugin escapes)
   build --release  the release lifecycle: build, export the §2.5.6 release image (real, M4 — §5 W22)
   why [crate]  explain a rerun from recorded reads (real, M2 slice 1)
   run          the §1.4 run lifecycle: build, execute — a bin workspace spawns the real binary cold (observed stdout + exit status); an image workspace links the ingots and hot-reloads per save (real, M3 — §5 W20; W37 adds the bin cold path)
-  gc           collect the records store from live leases and the answer of record (real, M4 — §5 W24)
+  gc           collect the records store from live leases and the answer of record (real, M4 — §5 W24; --dry-run reports without reaping, W86)
+  clean        remove smelt's own artifacts under target/ (store, wrap cache, incremental sessions; --dry-run, --json — W86)
   test         select and run tests from CodeId postings through the fork-server (real, M5 — §5 W27)
   watch        the §1.4 watch lifecycle: speculate-on-save on an idle worker, warm hand-off, cancel (real, M6 — §5 W30)
   wrap <rustc> <args...>  RUSTC_WRAPPER cache mode: content-addressed replay under target/smelt/wrap-cas (real, W61; SMELT_WRAP_MAX_BYTES keeps a byte budget, W70)
@@ -107,7 +108,8 @@ Every concurrent or durable seam is split the same way: a sans-IO decision core,
 | `smelt watch` | Speculate-on-save: warm hand-off to an arriving build, cancel on a newer save. |
 | `smelt why [crate]` | Explains a rerun from recorded reads, group by group. |
 | `smelt du [dir]` | Logical vs on-disk bytes and dedup savings for a tree. |
-| `smelt gc` | Collects the records store down to live leases and the answer of record, reaping stale leases. |
+| `smelt gc` | Collects the records store down to live leases and the answer of record, reaping stale leases. `--dry-run` reports the same numbers without reaping. |
+| `smelt clean` | Removes smelt's own artifacts under `target/` — the records store, the wrap cache and the incremental session directories — never anything outside `target/` (`--dry-run`, `--json`). |
 | `smelt wrap <rustc> <args...>` | `RUSTC_WRAPPER` cache mode: content-addressed replay of rustc outputs under `target/smelt/wrap-cas`. `SMELT_WRAP_MAX_BYTES` caps the cache with oldest-first eviction. |
 | `smelt replay` | Re-runs a recorded generation from its recorded reads and prints a receipt. |
 | `smelt stats` | Cumulative usage: wrap cache entries/bytes, records store bytes/records, and the last generation's reused/rebuilt counts (`--json`). |
@@ -115,7 +117,7 @@ Every concurrent or durable seam is split the same way: a sans-IO decision core,
 | `smelt repair` | Repairs a damaged store: trims a torn tail, resets a CRC-failed head slot to the surviving one, reports (never drops) damaged records. Exits 3 when findings remain. |
 | `smelt doctor` | Environment readiness: the pinned toolchain, the `rustc-dev` component, the codegen plugin dylib, the store path and the wrap cache. |
 
-`--json` turns `du`, `why`, `build`, `replay`, `stats`, `verify`, `repair` and `doctor` into one schema'd JSON object (`schema/cli.v1.json`). Exit codes: `0` success, `1` build failure, `2` usage error, `3` store corruption.
+`--json` turns `du`, `why`, `build`, `replay`, `stats`, `verify`, `repair`, `doctor`, `clean` and `gc --dry-run` into one schema'd JSON object (`schema/cli.v1.json`). Exit codes: `0` success, `1` build failure, `2` usage error, `3` store corruption.
 
 More than 80 runnable demos live under each crate's `examples/` directory, one per seam:
 
@@ -140,7 +142,7 @@ cargo run -p xtask -- bounds --check               # run the benches and record 
 ## Status
 
 > [!NOTE]
-> Experimental and unreleased. The workspace is version `1.0.0` with `publish = false`, and the repository has no tagged release yet. Every authored work order (`W00`–`W85`) is closed; what remains is measurement and rider rows tracked in `docs/STATUS.md`, and the next order needs maintainer authoring.
+> Experimental and unreleased. The workspace is version `1.0.0` with `publish = false`, and the repository has no tagged release yet. Every authored work order (`W00`–`W90`) is closed; what remains is measurement and rider rows tracked in `docs/STATUS.md`, and the next order needs maintainer authoring.
 
 - CI runs `fmt`, `clippy` (pedantic, denied), tests and benches on `ubuntu-latest` and `macos-14` (arm64).
 - Measured performance rows are recorded with their INV-12 tuple (commit, runner class, corpus, command); reference-Mac numbers stay pending until the maintainer runs the kit.

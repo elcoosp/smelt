@@ -53,8 +53,8 @@ use std::time::{Duration, Instant};
 use smelt_cas::{Binding, EntryHandle, FileStore, Image, Isa, SweepFile, Watcher, drive_sweep};
 use smelt_driver::{BuildReport, BuildRequest, DriverError, UnitOutcome, run_build};
 use smelt_image::{
-    LinkError, LinkedKeys, bind_stock_panic, dev_image_for, link_crate_ingots,
-    register_crate_unwind, reload_crate_ingots,
+    LinkError, LinkedKeys, ReloadOutcome, bind_stock_panic, dev_image_for, link_crate_ingots,
+    register_crate_unwind, reload_crate_ingots_outcome,
 };
 
 /// The extra rustc flag the run lifecycle compiles with — the W12/W16
@@ -256,6 +256,10 @@ pub struct CycleReport {
     pub steps: Vec<ReloadStep>,
     /// The child's answers after the cycle.
     pub answers: Vec<ExecutedAnswer>,
+    /// One outcome row per crate the cycle reloaded: patched, or
+    /// failed-with-reason when the patch was refused and the image kept
+    /// its previous version.
+    pub reloads: Vec<ReloadOutcome>,
     /// The image-side steps' wall time in microseconds (relink + publish
     /// + observe; §2.5.4's patch budget is the plan's derivation here).
     pub image_steps_us: u64,
@@ -501,30 +505,34 @@ impl RunSession {
         // crates' reloads, so a caller in crate B follows a callee that
         // moved in crate A (the reload edge's fixpoint set).
         let mut moved: Vec<u64> = Vec::new();
+        let mut reloads = Vec::new();
         for crate_name in crate_order(&self.units) {
-            let reload = reload_crate_ingots(
+            let outcome = reload_crate_ingots_outcome(
                 &store,
                 &mut self.image,
                 &crate_name,
                 &self.known,
                 &mut moved,
-            )?;
-            mutations += reload.linked.len() + reload.patched.len() + reload.republished.len();
-            for entry in reload.linked.into_iter().chain(reload.patched) {
-                // The child gains an entry for every newly bound body; a
-                // patched body keeps the entry it already holds — the
-                // handle never re-binds, the republish delivers.
-                if self
-                    .handles
-                    .iter()
-                    .all(|(_, symbol, _)| *symbol != entry.binding.symbol)
-                {
-                    let handle = self.image.entry_handle(entry.binding.symbol)?;
-                    self.handles
-                        .push((crate_name.clone(), entry.binding.symbol, handle));
+            );
+            if let Ok(reload) = &outcome.result {
+                mutations += reload.linked.len() + reload.patched.len() + reload.republished.len();
+                for entry in reload.linked.iter().chain(&reload.patched) {
+                    // The child gains an entry for every newly bound body; a
+                    // patched body keeps the entry it already holds — the
+                    // handle never re-binds, the republish delivers.
+                    if self
+                        .handles
+                        .iter()
+                        .all(|(_, symbol, _)| *symbol != entry.binding.symbol)
+                    {
+                        let handle = self.image.entry_handle(entry.binding.symbol)?;
+                        self.handles
+                            .push((crate_name.clone(), entry.binding.symbol, handle));
+                    }
+                    self.known.insert(entry.key, entry.binding.symbol);
                 }
-                self.known.insert(entry.key, entry.binding.symbol);
             }
+            reloads.push(outcome);
         }
         steps.push(ReloadStep::Relink);
 
@@ -551,6 +559,7 @@ impl RunSession {
             changed,
             steps,
             answers: self.answers.clone(),
+            reloads,
             image_steps_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
         }))
     }

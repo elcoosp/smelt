@@ -43,6 +43,7 @@ extern crate rustc_span;
 extern crate rustc_target;
 
 pub mod build;
+pub mod clean;
 pub mod cli;
 pub mod doctor;
 pub mod du;
