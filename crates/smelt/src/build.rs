@@ -74,8 +74,7 @@ pub fn run() -> Result<String, DriverError> {
 ///
 /// Returns the driver's failure.
 pub fn run_at(root: &Path) -> Result<String, DriverError> {
-    let (report, plugin_note) = execute_at(root, false)?;
-    Ok(render(root, &report, &plugin_note))
+    run_at_with_timings(root, false, false, None)
 }
 
 /// Run `smelt build --no-plugin` over an explicit root: the same lifecycle
@@ -86,8 +85,7 @@ pub fn run_at(root: &Path) -> Result<String, DriverError> {
 ///
 /// Returns the driver's failure.
 pub fn run_no_plugin_at(root: &Path) -> Result<String, DriverError> {
-    let (report, plugin_note) = execute_at(root, true)?;
-    Ok(render(root, &report, &plugin_note))
+    run_at_with_timings(root, true, false, None)
 }
 
 /// Run `smelt build --no-plugin` over the working directory.
@@ -111,10 +109,7 @@ pub fn run_no_plugin() -> Result<String, DriverError> {
 ///
 /// Returns the driver's failure.
 pub fn run_json_at(root: &Path) -> Result<String, DriverError> {
-    let (report, _plugin_note) = execute_at(root, false)?;
-    let mut object = crate::json::build_object(root, &report).to_string();
-    object.push('\n');
-    Ok(object)
+    run_at_with_timings(root, false, true, None)
 }
 
 /// Run `smelt build --json --no-plugin` over an explicit root: the escaped
@@ -124,10 +119,7 @@ pub fn run_json_at(root: &Path) -> Result<String, DriverError> {
 ///
 /// Returns the driver's failure.
 pub fn run_json_no_plugin_at(root: &Path) -> Result<String, DriverError> {
-    let (report, _plugin_note) = execute_at(root, true)?;
-    let mut object = crate::json::build_object(root, &report).to_string();
-    object.push('\n');
-    Ok(object)
+    run_at_with_timings(root, true, true, None)
 }
 
 /// Run `smelt build --json` over the working directory.
@@ -152,6 +144,45 @@ pub fn run_json_no_plugin() -> Result<String, DriverError> {
         DriverError::Io(format!("the working directory is unreadable: {error}"))
     })?;
     run_json_no_plugin_at(&root)
+}
+
+/// Run `smelt build` over the working directory with a `--timings`
+/// report: the same lifecycle and answer as the plain command, plus the
+/// HTML timing file written to `timings`.
+///
+/// # Errors
+///
+/// Returns the driver's failure (or the timing file's write failure).
+pub fn run_timings(no_plugin: bool, json: bool, timings: &Path) -> Result<String, DriverError> {
+    let root = std::env::current_dir().map_err(|error| {
+        DriverError::Io(format!("the working directory is unreadable: {error}"))
+    })?;
+    run_at_with_timings(&root, no_plugin, json, Some(timings))
+}
+
+/// Run `smelt build` over an explicit root, optionally writing the W92
+/// timing report, and render the unchanged text or JSON answer.
+///
+/// # Errors
+///
+/// Returns the driver's failure, or the timing file's write failure.
+pub fn run_at_with_timings(
+    root: &Path,
+    no_plugin: bool,
+    json: bool,
+    timings: Option<&Path>,
+) -> Result<String, DriverError> {
+    let (report, plugin_note) = execute_at(root, no_plugin)?;
+    if let Some(path) = timings {
+        crate::timings::write(root, &report, path).map_err(DriverError::Io)?;
+    }
+    if json {
+        let mut object = crate::json::build_object(root, &report).to_string();
+        object.push('\n');
+        Ok(object)
+    } else {
+        Ok(render(root, &report, &plugin_note))
+    }
 }
 
 /// The engine both answers share: the §1.4 lifecycle over the pool, plus

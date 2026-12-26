@@ -56,6 +56,7 @@ pub mod replay;
 pub mod run;
 pub mod stats;
 pub mod test;
+pub mod timings;
 pub mod verify;
 pub mod watch;
 pub mod why;
