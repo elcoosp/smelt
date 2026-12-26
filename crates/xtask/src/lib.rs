@@ -48,3 +48,4 @@ pub mod bounds;
 pub mod corpus;
 pub mod gate;
 pub mod refkit;
+pub mod trace;

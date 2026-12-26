@@ -44,6 +44,7 @@ use xtask::gate::{
     gate_verdict, render_stages, run_stages,
 };
 use xtask::refkit::run_ref_kit;
+use xtask::trace;
 
 /// The default seed: the plan's own name, `SMELT`, as its bytes.
 const DEFAULT_SEED: u64 = 0x0053_4D45_4C54;
@@ -86,6 +87,7 @@ fn dispatch(argv: &[String]) -> Result<(), Failure> {
         "gate" => gate_command(&rest[1..]),
         "ref-kit" => refkit_command(&rest[1..]),
         "perf" => perf_command(&rest[1..]),
+        "trace" => trace_command(&rest[1..]),
         "--help" | "-h" => {
             print!("{}", usage());
             Ok(())
@@ -1280,6 +1282,36 @@ fn parse_count(text: &str, flag: &str) -> Result<usize, Failure> {
 }
 
 /// The command surface.
+/// `xtask trace <FILE> [--json]`: read a `smelt.trace.v1` file back and
+/// summarise it (W97).
+fn trace_command(args: &[&str]) -> Result<(), Failure> {
+    let mut json = false;
+    let mut file: Option<PathBuf> = None;
+    for arg in args {
+        match *arg {
+            "--json" => json = true,
+            other if other.starts_with('-') => {
+                return Err(Failure::Usage(format!("unknown trace flag `{other}`")));
+            }
+            other if file.is_none() => file = Some(PathBuf::from(other)),
+            other => return Err(Failure::Usage(format!("unexpected argument `{other}`"))),
+        }
+    }
+    let Some(path) = file else {
+        return Err(Failure::Usage(
+            "usage: xtask trace <FILE> [--json]".to_owned(),
+        ));
+    };
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir().map_or(path.clone(), |cwd| cwd.join(&path))
+    };
+    let answer = trace::run(&path, json).map_err(Failure::Run)?;
+    print!("{answer}");
+    Ok(())
+}
+
 fn usage() -> String {
     let mut text = String::new();
     let _ = writeln!(
@@ -1288,7 +1320,12 @@ fn usage() -> String {
     );
     let _ = writeln!(
         text,
-        "commands: corpus gen|rg, bounds [--check] [--plugin], gate [--skip GATE]... [--keep-going] [--list] | gate g2|g3|g4, ref-kit, perf"
+        "commands: corpus gen|rg, bounds [--check] [--plugin], gate [--skip GATE]... [--keep-going] [--list] | gate g2|g3|g4, ref-kit, perf, trace"
+    );
+    let _ = writeln!(text, "  trace <FILE> [--json]");
+    let _ = writeln!(
+        text,
+        "      read a smelt.trace.v1 file (SMELT_TRACE=<path> at build time) and summarise its units, phase rows and runs"
     );
     let _ = writeln!(
         text,

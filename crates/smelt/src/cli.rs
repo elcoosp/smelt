@@ -38,8 +38,16 @@ pub enum Command {
     /// workspace's real-binary cold execution).
     Run,
     /// `smelt test` — select and run tests from `CodeId` postings through
-    /// the fork-server (M5, real since W27).
-    Test,
+    /// the fork-server (M5, real since W27). `--json` renders the answer
+    /// as one schema'd object (W96).
+    Test {
+        /// `--json` was given: the answer is one schema'd JSON object
+        /// instead of the text report (§2.1's CLI contract).
+        json: bool,
+    },
+    /// `smelt --version` / `-V` — one line naming the binary and its
+    /// version (W96).
+    Version,
     /// `smelt watch` — the §1.4 watch lifecycle: the watcher delivers the
     /// save, the edited crate's front-end speculates on an idle worker, an
     /// arriving command serves it warm or computes its own, a newer save
@@ -162,7 +170,8 @@ impl Command {
         match self {
             Self::Build { .. } => "build",
             Self::Run => "run",
-            Self::Test => "test",
+            Self::Test { .. } => "test",
+            Self::Version => "version",
             Self::Watch => "watch",
             Self::Why { .. } => "why",
             Self::Replay { .. } => "replay",
@@ -186,7 +195,8 @@ impl Command {
         match self {
             Self::Build { .. }
             | Self::Run
-            | Self::Test
+            | Self::Test { .. }
+            | Self::Version
             | Self::Watch
             | Self::Why { .. }
             | Self::Replay { .. }
@@ -287,7 +297,8 @@ fn head_command(arg: &str) -> Result<Command, ParseError> {
             timings: None,
         }),
         "run" => Ok(Command::Run),
-        "test" => Ok(Command::Test),
+        "test" => Ok(Command::Test { json: false }),
+        "--version" | "-V" => Ok(Command::Version),
         "watch" => Ok(Command::Watch),
         "why" => Ok(Command::Why {
             package: None,
@@ -405,6 +416,7 @@ fn attach(command: Command, arg: String) -> Result<Command, ParseError> {
         }),
         Command::Replay { json: false } if arg == "--json" => Ok(Command::Replay { json: true }),
         Command::Stats { json: false } if arg == "--json" => Ok(Command::Stats { json: true }),
+        Command::Test { json: false } if arg == "--json" => Ok(Command::Test { json: true }),
         Command::Gc {
             dry_run: false,
             json,
@@ -848,7 +860,7 @@ mod tests {
             .roadmap_row(),
             None
         );
-        assert_eq!(Command::Test.roadmap_row(), None);
+        assert_eq!(Command::Test { json: false }.roadmap_row(), None);
         assert_eq!(Command::Watch.roadmap_row(), None);
     }
 }

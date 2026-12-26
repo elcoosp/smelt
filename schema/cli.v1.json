@@ -99,6 +99,23 @@
         {"name": "generation", "type": "u64"}
       ]
     },
+    "test": {
+      "fields": [
+        {"name": "command", "type": "string"},
+        {"name": "root", "type": "string"},
+        {"name": "units", "type": "u64"},
+        {"name": "changed", "type": "u64"},
+        {"name": "selected", "type": "u64"},
+        {"name": "total", "type": "u64"},
+        {"name": "tests", "type": "array<object>", "item_fields": [
+          {"name": "crate", "type": "string"},
+          {"name": "name", "type": "string"},
+          {"name": "status", "type": "string"},
+          {"name": "verdict", "type": "string", "nullable": true},
+          {"name": "attempts", "type": "u64", "nullable": true}
+        ]}
+      ]
+    },
     "verify": {
       "fields": [
         {"name": "command", "type": "string"},

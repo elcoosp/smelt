@@ -227,6 +227,18 @@ pub fn run() -> Result<String, TestError> {
     run_at(&root)
 }
 
+/// Run `smelt test --json` in the current directory: the same lifecycle,
+/// one schema'd JSON object instead of the text report (W96).
+///
+/// # Errors
+///
+/// Returns the failing lifecycle step's [`TestError`].
+pub fn run_json() -> Result<String, TestError> {
+    let root = std::env::current_dir()
+        .map_err(|error| io_failure("the working directory is unreadable", &error))?;
+    run_at_with_json(&root, &TestOptions::default())
+}
+
 /// Run `smelt test` over an explicit root (the tests' entry, and the
 /// example's). Same lifecycle, same report.
 ///
@@ -244,6 +256,22 @@ pub fn run_at(root: &Path) -> Result<String, TestError> {
 ///
 /// Returns the failing lifecycle step's [`TestError`].
 pub fn run_at_with(root: &Path, options: &TestOptions) -> Result<String, TestError> {
+    run_inner(root, options, false)
+}
+
+/// Run `smelt test` and render the answer as one schema'd JSON object
+/// (`schema/cli.v1.json`'s `test` entry, W96).
+///
+/// # Errors
+///
+/// Returns the failing lifecycle step's [`TestError`].
+pub fn run_at_with_json(root: &Path, options: &TestOptions) -> Result<String, TestError> {
+    run_inner(root, options, true)
+}
+
+/// The shared lifecycle body: `json` picks the answer's rendering only —
+/// every step, every record and every verdict is the same run.
+fn run_inner(root: &Path, options: &TestOptions, json: bool) -> Result<String, TestError> {
     // §1.4 step 2's inputs start with the build lifecycle: the lib
     // sessions' selection records are the changed set's current side.
     let report = crate::run::drive_build_stock_demand(root)?;
@@ -357,7 +385,78 @@ pub fn run_at_with(root: &Path, options: &TestOptions) -> Result<String, TestErr
         generation,
         ride: &ride,
     };
-    Ok(render(&context))
+    Ok(if json {
+        render_json(&context)
+    } else {
+        render(&context)
+    })
+}
+
+/// The JSON rendering of the same answer (W96): the counts, then one row
+/// per test — the rerun set with its fresh verdict and attempts, the
+/// stored set with the verdict its record carries.
+fn render_json(context: &RenderContext<'_>) -> String {
+    use crate::json::JsonValue;
+    let verdicts: BTreeMap<smelt_cas::Key, (Verdict, u32)> = context
+        .fresh
+        .iter()
+        .map(|record| (record.test, (record.verdict, record.attempts)))
+        .collect();
+    let rows: Vec<JsonValue> = context
+        .runnable
+        .iter()
+        .map(|test| {
+            if let Some((verdict, attempts)) = verdicts.get(&test.spec.test) {
+                JsonValue::Object(vec![
+                    ("crate".to_owned(), JsonValue::Str(test.crate_name.clone())),
+                    ("name".to_owned(), JsonValue::Str(test.test_name.clone())),
+                    ("status".to_owned(), JsonValue::Str("ran".to_owned())),
+                    (
+                        "verdict".to_owned(),
+                        JsonValue::Str(verdict_word(*verdict).to_owned()),
+                    ),
+                    ("attempts".to_owned(), JsonValue::Uint(u64::from(*attempts))),
+                ])
+            } else {
+                let key = result_key(test.spec.test, &test.spec.entered, &test.spec.outside);
+                let verdict = context.stored.get(&key).map_or(JsonValue::Null, |record| {
+                    JsonValue::Str(verdict_word(record.verdict).to_owned())
+                });
+                JsonValue::Object(vec![
+                    ("crate".to_owned(), JsonValue::Str(test.crate_name.clone())),
+                    ("name".to_owned(), JsonValue::Str(test.test_name.clone())),
+                    ("status".to_owned(), JsonValue::Str("stored".to_owned())),
+                    ("verdict".to_owned(), verdict),
+                    ("attempts".to_owned(), JsonValue::Null),
+                ])
+            }
+        })
+        .collect();
+    let object = JsonValue::Object(vec![
+        ("command".to_owned(), JsonValue::Str("test".to_owned())),
+        (
+            "root".to_owned(),
+            JsonValue::Str(context.root.display().to_string()),
+        ),
+        (
+            "units".to_owned(),
+            JsonValue::Uint(u64::try_from(context.report.units.len()).unwrap_or(u64::MAX)),
+        ),
+        (
+            "changed".to_owned(),
+            JsonValue::Uint(u64::try_from(context.changed).unwrap_or(u64::MAX)),
+        ),
+        (
+            "selected".to_owned(),
+            JsonValue::Uint(u64::try_from(context.ran).unwrap_or(u64::MAX)),
+        ),
+        (
+            "total".to_owned(),
+            JsonValue::Uint(u64::try_from(context.total).unwrap_or(u64::MAX)),
+        ),
+        ("tests".to_owned(), JsonValue::Array(rows)),
+    ]);
+    format!("{object}\n")
 }
 
 /// The covered crates' image ride (the W53 slice-2 executor seam in the
