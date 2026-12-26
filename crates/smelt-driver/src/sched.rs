@@ -800,6 +800,29 @@ pub(crate) fn drive_two_phase(
 
         // 5. Termination.
         if slice.iter().all(|unit| unit.stage == Stage::Done) {
+            // W100: a stock-demand build (`smelt test`'s harness link) owes
+            // every covered unit a stock re-invocation even when the reuse
+            // gate closed it — a reused covered unit's artifact of record
+            // is the ingot-link table and its restored rlib carries no
+            // object code, so a harness that links rlibs cannot use it.
+            // The wave-end resolution never ran because the loop breaks
+            // here, so the flip runs now: a flipped unit leaves Done and
+            // the gate re-invokes it stock like any other.
+            if pass.request.stock_demand
+                && slice
+                    .iter()
+                    .any(|unit| unit.stage == Stage::Done && unit.covered == Some(true))
+                && resolve_covered_pending(
+                    pass,
+                    records,
+                    &mut slice,
+                    &mut image,
+                    &mut covered.linked,
+                    &mut state,
+                )
+            {
+                continue;
+            }
             break;
         }
         if state.is_idle() {
