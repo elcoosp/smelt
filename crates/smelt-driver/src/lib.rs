@@ -76,6 +76,7 @@ pub mod proc_macro;
 pub mod proto;
 pub mod sched;
 pub mod speculate;
+pub mod trace_file;
 pub mod vfs;
 pub mod worker;
 
