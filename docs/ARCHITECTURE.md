@@ -109,6 +109,8 @@ With `SMELT_WRAP_MAX_BYTES` set the cache keeps a byte budget (W70): after a mis
 
 **`smelt clean [--dry-run] [--json]`:** removes smelt's own artifacts under `target/` — the records store, the wrap cache and the per-crate incremental session directories — and never anything outside `target/`; **`smelt gc --dry-run [--json]`** reports the same numbers gc would reap without reaping (W86). **Constant folding:** `smelt_cas::passes::fold_consts` folds the pure comparison and bitwise ops on known immediates at the -O2 tier, refusing a shift at or past the word width; it sits after `mem2reg` and before `cse` in the pipeline (W88). **Reload outcomes:** a failed reload is reported as an outcome row (kind + reason) and the running image keeps the previous version, so the reload loop continues to the next save (W89).
 
+**`smelt build --timings [FILE]`:** writes a self-contained HTML timing report — one bar per unit and one per phase row, every dynamic string escaped, the plain answer unchanged (W92). **The plugin runs the fold pass:** `run_pass_pipeline` now iterates `Pass::ORDER` (inline, mem2reg, fold_consts, cse, licm, bce) and carries each pass's site count (W91). **`SMELT_TRACE=<path>`:** the build writes its scheduler trace as `smelt.trace.v1` JSON on finish; a write failure prints on stderr and never fails the build (W95). **`xtask gate`:** runs the CI gates locally (fmt, clippy, the allow scan, the single-threaded tests) with `--skip`/`--keep-going`/`--list` (W93). **`scripts/perf-ratchet.py --update-baselines`:** the host-guarded re-baseline path, raising a floor only when a measurement crosses it and saying so (W94).
+
 ---
 
 ## §2 Crate-by-crate internal architecture
