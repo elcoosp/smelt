@@ -36,6 +36,7 @@ commands: build run test watch why du gc clean wrap replay stats verify repair d
   du [dir]     walk a directory tree; report logical vs on-disk bytes and dedup savings (real, M1)
   build        build the crate graph through the driver pool (real, M2 slice 1; W37: bin targets compile through the stock path, the plugin is attempted by default, --no-plugin escapes)
   build --release  the release lifecycle: build, export the §2.5.6 release image (real, M4 — §5 W22)
+  build --timings [FILE]  write a self-contained HTML timing report (units + phase rows, W92)
   why [crate]  explain a rerun from recorded reads (real, M2 slice 1)
   run          the §1.4 run lifecycle: build, execute — a bin workspace spawns the real binary cold (observed stdout + exit status); an image workspace links the ingots and hot-reloads per save (real, M3 — §5 W20; W37 adds the bin cold path)
   gc           collect the records store from live leases and the answer of record (real, M4 — §5 W24; --dry-run reports without reaping, W86)
@@ -103,6 +104,7 @@ Every concurrent or durable seam is split the same way: a sans-IO decision core,
 | --- | --- |
 | `smelt build` | Compiles the unit graph through the worker pool. The plugin is attempted by default; `--no-plugin` forces the stock path. |
 | `smelt build --release` | The same lifecycle at the release profile, exporting the emitted ingots as the release image. |
+| `smelt build --timings [FILE]` | Writes a self-contained HTML timing report — one bar per unit (wall, reused/rebuilt) and per phase row. |
 | `smelt run` | Builds, links the image and executes it. A binary workspace spawns the real binary; an image workspace hot-reloads per save. |
 | `smelt test` | Diffs selection records for the changed set, selects tests by code identity, and executes them through the fork-server. |
 | `smelt watch` | Speculate-on-save: warm hand-off to an arriving build, cancel on a newer save. |
@@ -142,7 +144,7 @@ cargo run -p xtask -- bounds --check               # run the benches and record 
 ## Status
 
 > [!NOTE]
-> Experimental and unreleased. The workspace is version `1.0.0` with `publish = false`, and the repository has no tagged release yet. Every authored work order (`W00`–`W90`) is closed; what remains is measurement and rider rows tracked in `docs/STATUS.md`, and the next order needs maintainer authoring.
+> Experimental and unreleased. The workspace is version `1.0.0` with `publish = false`, and the repository has no tagged release yet. Every authored work order (`W00`–`W95`) is closed; what remains is measurement and rider rows tracked in `docs/STATUS.md`, and the next order needs maintainer authoring.
 
 - CI runs `fmt`, `clippy` (pedantic, denied), tests and benches on `ubuntu-latest` and `macos-14` (arm64).
 - Measured performance rows are recorded with their INV-12 tuple (commit, runner class, corpus, command); reference-Mac numbers stay pending until the maintainer runs the kit.

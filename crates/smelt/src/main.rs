@@ -223,10 +223,17 @@ fn dispatch_build(command: &Command) -> i32 {
         release,
         json,
         no_plugin,
+        timings,
     } = command
     else {
         return 1;
     };
+    if let Some(target) = timings {
+        let timings = target.path();
+        let report = build::run_timings(*no_plugin, *json, &timings);
+        let corruption = report.as_ref().is_err_and(DriverError::is_corruption);
+        return exit_for(report, corruption);
+    }
     let report = match (release, json, no_plugin) {
         (false, false, false) => build::run(),
         (false, false, true) => build::run_no_plugin(),
@@ -289,6 +296,10 @@ fn help() -> String {
     let _ = writeln!(
         text,
         "  build --release  the release lifecycle: build, export the §2.5.6 release image (real, M4 — §5 W22)"
+    );
+    let _ = writeln!(
+        text,
+        "  build --timings [FILE]  write a self-contained HTML timing report (total wall, one bar per unit, one bar per phase row) to FILE, or smelt-timings.html; the normal answer is unchanged (real, W92)"
     );
     let _ = writeln!(
         text,

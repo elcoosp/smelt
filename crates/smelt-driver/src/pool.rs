@@ -1007,13 +1007,9 @@ impl BuildSession {
         records.flush()?;
         stage_row(&mut stages, "generation_commit", commit_started);
 
-        Ok(Self::assemble_report(
-            answer,
-            generation,
-            pre_passes,
-            &build_slice,
-            stages,
-        ))
+        let report = Self::assemble_report(answer, generation, pre_passes, &build_slice, stages);
+        crate::trace_file::emit(root, &report);
+        Ok(report)
     }
 
     /// Fold the cycle's answer into the report the caller reads: the

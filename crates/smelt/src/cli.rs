@@ -28,6 +28,10 @@ pub enum Command {
         /// attempt is disabled and the stock path compiles every unit.
         /// The report records the escape honestly either way.
         no_plugin: bool,
+        /// `--timings [FILE]` was given (W92): write the self-contained
+        /// HTML timing report to `FILE`, or `smelt-timings.html` when no
+        /// file follows the flag. The text/JSON answer is unchanged.
+        timings: Option<TimingsTarget>,
     },
     /// `smelt run` — the §1.4 run lifecycle: cold path + hot-reload loop
     /// over the in-memory image (M3, real since W20; W37 adds the bin
@@ -125,6 +129,30 @@ pub enum Command {
     },
     /// `smelt --help` — the command list, on stdout, exit success.
     Help,
+}
+
+/// Where `smelt build --timings [FILE]` writes its HTML report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TimingsTarget {
+    /// `--timings` with no file argument: `smelt-timings.html` in the
+    /// current directory.
+    Default,
+    /// `--timings FILE`: the named file.
+    Path(PathBuf),
+}
+
+/// The default timing report file name (`--timings` with no FILE).
+pub const DEFAULT_TIMINGS_FILE: &str = "smelt-timings.html";
+
+impl TimingsTarget {
+    /// The path the report is written to, resolving the default name.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        match self {
+            Self::Default => PathBuf::from(DEFAULT_TIMINGS_FILE),
+            Self::Path(path) => path.clone(),
+        }
+    }
 }
 
 impl Command {
@@ -256,6 +284,7 @@ fn head_command(arg: &str) -> Result<Command, ParseError> {
             release: false,
             json: false,
             no_plugin: false,
+            timings: None,
         }),
         "run" => Ok(Command::Run),
         "test" => Ok(Command::Test),
@@ -285,6 +314,36 @@ fn head_command(arg: &str) -> Result<Command, ParseError> {
     }
 }
 
+/// W92's `--timings [FILE]` flag: `--timings` selects the default report
+/// file, and an immediately following non-flag argument names the file.
+fn attach_timings(command: Command, arg: &str) -> Result<Command, Command> {
+    match command {
+        Command::Build {
+            release: false,
+            json,
+            no_plugin,
+            timings: None,
+        } if arg == "--timings" => Ok(Command::Build {
+            release: false,
+            json,
+            no_plugin,
+            timings: Some(TimingsTarget::Default),
+        }),
+        Command::Build {
+            release: false,
+            json,
+            no_plugin,
+            timings: Some(TimingsTarget::Default),
+        } if !arg.starts_with('-') => Ok(Command::Build {
+            release: false,
+            json,
+            no_plugin,
+            timings: Some(TimingsTarget::Path(PathBuf::from(arg))),
+        }),
+        other => Err(other),
+    }
+}
+
 /// Fold a trailing argument into the parsed command. Only the commands whose
 /// §1.4 signature ends in an optional positional accept one (`du [dir]`,
 /// `why [crate]`), and a dash-prefixed argument is never one of them — it is
@@ -298,33 +357,43 @@ fn head_command(arg: &str) -> Result<Command, ParseError> {
 /// three commands — `du`, `why`, `build` — and is a usage mistake
 /// everywhere else; a repeat is a mistake too, never a guess.
 fn attach(command: Command, arg: String) -> Result<Command, ParseError> {
+    let command = match attach_timings(command, &arg) {
+        Ok(command) => return Ok(command),
+        Err(command) => command,
+    };
     match command {
         Command::Build {
             release,
             json: false,
             no_plugin,
+            timings,
         } if arg == "--json" => Ok(Command::Build {
             release,
             json: true,
             no_plugin,
+            timings,
         }),
         Command::Build {
             release: false,
             json,
             no_plugin,
+            timings: None,
         } if arg == "--release" => Ok(Command::Build {
             release: true,
             json,
             no_plugin,
+            timings: None,
         }),
         Command::Build {
             release: false,
             json,
             no_plugin: false,
+            timings,
         } if arg == "--no-plugin" => Ok(Command::Build {
             release: false,
             json,
             no_plugin: true,
+            timings,
         }),
         Command::Du { dir, json: false } if arg == "--json" => Ok(Command::Du { dir, json: true }),
         Command::Why {
@@ -458,7 +527,8 @@ mod tests {
             Ok(Command::Build {
                 release: false,
                 json: false,
-                no_plugin: false
+                no_plugin: false,
+                timings: None
             })
         );
         assert_eq!(
@@ -466,7 +536,8 @@ mod tests {
             Ok(Command::Build {
                 release: true,
                 json: false,
-                no_plugin: false
+                no_plugin: false,
+                timings: None
             })
         );
         assert_eq!(
@@ -492,7 +563,8 @@ mod tests {
             Ok(Command::Build {
                 release: false,
                 json: false,
-                no_plugin: true
+                no_plugin: true,
+                timings: None
             })
         );
         assert_eq!(
@@ -543,6 +615,7 @@ mod tests {
                 release: true,
                 json: true,
                 no_plugin: false,
+                timings: None,
             })
         );
         assert_eq!(
@@ -752,7 +825,8 @@ mod tests {
             Command::Build {
                 release: false,
                 json: false,
-                no_plugin: false
+                no_plugin: false,
+                timings: None
             }
             .roadmap_row(),
             None

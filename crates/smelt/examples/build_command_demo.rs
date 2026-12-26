@@ -52,6 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             release,
             json,
             no_plugin,
+            timings: _,
         }) => (release, json, no_plugin),
         Ok(_) | Err(cli::ParseError::NoCommand) => (false, false, false),
         Err(error) => {

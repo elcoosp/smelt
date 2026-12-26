@@ -25,6 +25,18 @@ Matching convention: a baseline row matches the measurement whose `id` is
 byte-identical to the row's `id`. `command` is the row's reproducible
 recipe: it is printed with any FAIL and SKIP for the operator, never
 executed by this script.
+
+Re-baseline mode (`--update-baselines REPORT`): rewrite the baselines file
+from a fresh canonical measurement report. Each matching row gets the
+report's measured p50 as `baseline_p50`, the report's `commit`, and the
+report's `host`; `tolerance_pct` and `floor_max` are kept, except that a
+measurement crossing `floor_max` raises the floor to
+`FLOOR_RAISE_MULTIPLE` (1.5) times the measured p50 and appends that fact to
+the row's `notes`. Baseline rows missing from the report stay untouched and
+are named in the output. Report rows missing from the baselines are reported
+but not added unless `--add-new` is passed. A report measured on a different
+host is refused unless `--host-change` is passed (a baseline is a per-host
+ratchet). The output is a diff-style summary of every change.
 """
 
 import argparse
@@ -37,6 +49,7 @@ import tempfile
 SCHEMA = "smelt.perf.baselines.v1"
 REPORT_SCHEMA = "smelt.perf.report.v1"
 DEFAULT_TOLERANCE_PCT = 10.0
+FLOOR_RAISE_MULTIPLE = 1.5
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_BASELINES = os.path.join(REPO, "perf", "baselines.json")
 
@@ -175,6 +188,160 @@ def run(baselines_path, report_paths, strict, out=sys.stdout):
     return code
 
 
+def _delta(changes, prefix, row_id, field, old, new):
+    changes.append("%s row %s: %s %s -> %s" % (prefix, row_id, field, old, new))
+
+
+def _added_row(row_id, value, unit, commit, host, notes):
+    command = "python3 scripts/perf-measure.py --only %s --out -" % row_id
+    if row_id.startswith("bounds:"):
+        command = (
+            "DYLD_LIBRARY_PATH=$(rustc --print sysroot)/lib ./target/debug/xtask "
+            "bounds --bench du --perf /tmp/bounds && python3 scripts/perf-ratchet.py "
+            "--baselines perf/baselines.json --report /tmp/bounds/bounds.json"
+        )
+    return {
+        "id": row_id,
+        "command": command,
+        "commit": commit,
+        "unit": unit,
+        "baseline_p50": round(float(value), 3),
+        "tolerance_pct": DEFAULT_TOLERANCE_PCT,
+        "floor_max": 0,
+        "host": host,
+        "notes": notes,
+    }
+
+
+def update_baselines(baselines_path, report_path, add_new, host_change, out=sys.stdout):
+    """Re-baseline `baselines_path` from one canonical measurement report."""
+    baselines = load_json(baselines_path)
+    if baselines.get("schema") != SCHEMA:
+        raise SystemExit("perf-ratchet: baselines schema must be %r" % SCHEMA)
+    report = load_json(report_path)
+    if report.get("schema") != REPORT_SCHEMA:
+        raise SystemExit(
+            "perf-ratchet: --update-baselines needs a %r report" % REPORT_SCHEMA
+        )
+    measured = measurements_from_report(report)
+    report_host = report.get("host")
+    base_host = baselines.get("host")
+    if base_host is None and baselines["rows"]:
+        base_host = baselines["rows"][0].get("host")
+    if report_host and base_host and report_host != base_host and not host_change:
+        print(
+            "perf-ratchet: report host %r differs from baselines host %r; refusing to "
+            "write (pass --host-change to re-pin the ratchet to a new host)"
+            % (report_host, base_host),
+            file=out,
+        )
+        return 1
+    commit = report.get("commit") or baselines.get("commit") or ""
+    new_host = report_host or base_host
+    changes = []
+    touched = set()
+    lines = []
+    for row in baselines["rows"]:
+        entry = measured.get(row["id"])
+        if entry is None:
+            continue
+        touched.add(row["id"])
+        value, unit = entry
+        if unit is not None and unit != row.get("unit"):
+            lines.append(
+                "  ! row %s: unit mismatch (report %r vs baseline %r), left untouched"
+                % (row["id"], unit, row.get("unit"))
+            )
+            continue
+        old_p50 = row.get("baseline_p50")
+        new_p50 = round(float(value), 3)
+        if old_p50 != new_p50:
+            _delta(changes, "  ~", row["id"], "baseline_p50", old_p50, new_p50)
+        row["baseline_p50"] = new_p50
+        if commit and row.get("commit") != commit:
+            _delta(changes, "  ~", row["id"], "commit", row.get("commit"), commit)
+            row["commit"] = commit
+        if new_host and row.get("host") != new_host:
+            _delta(changes, "  ~", row["id"], "host", row.get("host"), new_host)
+            row["host"] = new_host
+        floor = row.get("floor_max") or 0
+        if floor and value > floor:
+            raised = round(float(value) * FLOOR_RAISE_MULTIPLE, 3)
+            note = (
+                "floor_max raised from %s to %s at re-baseline (%.1fx measured p50 %s)"
+                % (floor, raised, FLOOR_RAISE_MULTIPLE, new_p50)
+            )
+            existing = row.get("notes") or ""
+            row["notes"] = existing + "; " + note if existing else note
+            _delta(changes, "  ~", row["id"], "floor_max", floor, raised)
+            changes.append(
+                "  ~ row %s: notes updated with the floor raise (%.1fx measured p50 %s)"
+                % (row["id"], FLOOR_RAISE_MULTIPLE, new_p50)
+            )
+            row["floor_max"] = raised
+    baseline_ids = {row["id"] for row in baselines["rows"]}
+    missing = [row["id"] for row in baselines["rows"] if row["id"] not in touched]
+    report_only = [row_id for row_id in measured if row_id not in baseline_ids]
+    added = []
+    if add_new:
+        for row_id in report_only:
+            value, unit = measured[row_id]
+            unit = unit or "ms"
+            row = _added_row(
+                row_id,
+                value,
+                unit,
+                commit,
+                new_host,
+                "added at re-baseline from %s" % os.path.basename(report_path),
+            )
+            baselines["rows"].append(row)
+            added.append(row_id)
+            changes.append(
+                "  + added row %s: baseline_p50=%s unit=%s host=%s"
+                % (row_id, row["baseline_p50"], unit, new_host)
+            )
+    else:
+        for row_id in report_only:
+            changes.append(
+                "  + report row %s is not in the baselines (not added; pass --add-new)"
+                % row_id
+            )
+    host_note = "unchanged"
+    if report_host and base_host and report_host != base_host:
+        baselines["host"] = report_host
+        host_note = "re-pinned %s -> %s (--host-change)" % (base_host, report_host)
+    summary = [
+        "re-baseline: %s from %s" % (baselines_path, report_path),
+        "host: %s" % host_note,
+    ]
+    summary.extend(changes if changes else ["  = no field changes"])
+    if missing:
+        summary.append("unchanged (absent from report): %s" % ", ".join(missing))
+    else:
+        summary.append("unchanged (absent from report): none")
+    if report_only and add_new:
+        summary.append("added from report: %s" % ", ".join(added))
+    elif report_only:
+        summary.append("not added (report-only): %s" % ", ".join(report_only))
+    directory = os.path.dirname(os.path.abspath(baselines_path)) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".perf-baselines-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(baselines, handle, indent=2)
+            handle.write("\n")
+        os.replace(tmp_path, baselines_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    summary.append("wrote %s" % baselines_path)
+    print("\n".join(summary), file=out)
+    return 0
+
+
 def self_test():
     """Planted controls: a pass passes, +15 % over the 10 % band fails, a
     missing row is SKIP and fails under --strict."""
@@ -224,12 +391,31 @@ def main():
         help="a measured report JSON (canonical or xtask bounds); repeatable, measurements merge",
     )
     parser.add_argument("--strict", action="store_true", help="fail on a SKIP (missing measured row)")
+    parser.add_argument(
+        "--update-baselines",
+        metavar="REPORT",
+        help="re-baseline --baselines from a fresh canonical report JSON",
+    )
+    parser.add_argument(
+        "--add-new",
+        action="store_true",
+        help="with --update-baselines, add report rows missing from the baselines",
+    )
+    parser.add_argument(
+        "--host-change",
+        action="store_true",
+        help="with --update-baselines, accept a report measured on a different host",
+    )
     parser.add_argument("--self-test", action="store_true", help="run the planted controls and exit")
     args = parser.parse_args()
     if args.self_test:
         return self_test()
+    if args.update_baselines:
+        return update_baselines(
+            args.baselines, args.update_baselines, args.add_new, args.host_change
+        )
     if not args.report:
-        parser.error("--report is required (or pass --self-test)")
+        parser.error("--report is required (or pass --update-baselines REPORT or --self-test)")
     return run(args.baselines, args.report, args.strict)
 
 

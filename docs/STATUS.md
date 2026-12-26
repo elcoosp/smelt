@@ -1053,3 +1053,15 @@ A fifth wave on the `w86-w90-swarm` branch, five orders in parallel:
 - **W90 — the real-rustc wrap smoke is a real gate** (`crates/smelt/tests/m9_w61_wrap.rs`): the `#[ignore]`d smoke now runs in the normal suite, resolves `rustc` from `RUSTC` or `PATH` with a clear failure when absent, and asserts the `SMELT_WRAP_DEBUG` miss→hit markers beside the rlib check. `m9_w61_wrap` 6/6 five runs in a row.
 
 Honest not-run list for this wave: the Linux-gated real-watcher `smelt run` loop; the codegen plugin does not yet run `fold_consts` on emitted MIR (the pipeline there is a manual pass list); REF-MAC / D-09 and the other launch-class rows unchanged.
+
+## Swarm session (2026-12-26) — W91–W95
+
+A sixth wave on the `w91-w95-swarm` branch, five orders in parallel:
+
+- **W91 — the plugin runs the fold pass** (`crates/smelt-codegen/src/forge.rs`): `run_pass_pipeline` now iterates `Pass::ORDER` (inline, mem2reg, fold_consts, cse, licm, bce) instead of a manual five-pass list, and emits each pass's site count as a session-clock row (`pass_inline`, `pass_mem2reg`, `pass_fold_consts`, `pass_cse`, `pass_licm`, `pass_bce`). Tests: `m9_w91_plugin_fold` (3 — the folded leaf runs to the right value and shrinks, a shift at the word width stays unfolded, build-twice identity).
+- **W92 — `smelt build --timings [FILE]`** (`crates/smelt/src/timings.rs`, `cli.rs`, `main.rs`, `build.rs`): a self-contained HTML timing report — total wall, one bar per unit (wall, reused/rebuilt), one bar per phase row; every dynamic string HTML-escaped; default `smelt-timings.html`; the plain text/JSON answer is unchanged; `--release --timings` is refused as a usage mistake. Tests: `m9_w92_timings` (4).
+- **W93 — `xtask gate`** (`crates/xtask/src/main.rs`): runs the CI gates in order — fmt, pedantic clippy, the allow-attribute scan, the single-threaded workspace tests — with `--skip GATE` (repeatable), `--keep-going` and `--list`; the existing `gate g2|g3|g4` legs are untouched. Tests: `m9_w93_xtask_gate` (4).
+- **W94 — `scripts/perf-ratchet.py --update-baselines REPORT`**: rewrites matching rows' `baseline_p50`/`commit`/`host`, keeps tolerances unless a measurement crosses the floor (then raises it to 1.5× the measured p50 and says so in `notes`), leaves absent rows untouched and names them, reports report-only rows unless `--add-new`, refuses a host change without `--host-change`. Tests: `m9_w94_ratchet_update` (5) + `m9_w60_perf_ratchet` 5/5.
+- **W95 — `SMELT_TRACE`** (`crates/smelt-driver/src/trace_file.rs`, `pool.rs`, `lib.rs`): after a successful build the scheduler trace is written as `smelt.trace.v1` JSON (units, phase rows, runs, fe_deps, poll commits) to the given path (or `target/smelt/trace.json` for `1`); a write failure prints on stderr and never fails the build. Tests: `m9_w95_trace_file` (5).
+
+Honest not-run list for this wave: the `xtask gate` test leg and `--keep-going` path end to end (the full workspace run was out of scope); a real perf-measure re-baseline through W94 (the tests drive synthetic reports); a quiet-host re-measure; REF-MAC / D-09 and the other launch-class rows unchanged.
