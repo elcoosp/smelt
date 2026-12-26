@@ -122,6 +122,23 @@ def find_smelt(explicit):
     return which("smelt")
 
 
+def smelt_toolchain_env():
+    """The pinned toolchain from rust-toolchain.toml, as the child env the
+    smelt engine runs under (the fixture copy sits outside the checkout, so
+    rustup would otherwise pick the default toolchain)."""
+    path = os.path.join(REPO, "rust-toolchain.toml")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                text = line.strip()
+                if text.startswith("channel"):
+                    value = text.split("=", 1)[1].strip().strip('"').strip("'")
+                    return {"RUSTUP_TOOLCHAIN": value}
+    except OSError:
+        pass
+    return {}
+
+
 def resolve_engine(engine, smelt_bin):
     """Return (build_argv, test_argv, env_extra, label) or None when absent."""
     if engine == "cargo":
@@ -159,7 +176,10 @@ def resolve_engine(engine, smelt_bin):
         smelt = find_smelt(smelt_bin)
         if not smelt:
             return None
-        return ([smelt, "build"], [smelt, "test"], {}, "smelt build")
+        # The harness `smelt test` links needs the pinned nightly (the
+        # `-Zcodegen-backend` flag is unstable), and the fixture copy lives
+        # outside the checkout where rust-toolchain.toml does not reach.
+        return ([smelt, "build"], [smelt, "test"], smelt_toolchain_env(), "smelt build")
     raise ValueError("unknown engine: %s" % engine)
 
 
