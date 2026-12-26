@@ -358,6 +358,8 @@ def main():
                         help="per-invocation timeout in seconds")
     parser.add_argument("--smoke", action="store_true", help="1 rep, no warmups")
     parser.add_argument("--json", action="store_true", help="emit the report JSON")
+    parser.add_argument("--markdown", nargs="?", const="-", default=None, metavar="FILE",
+                        help="also write the Markdown table to FILE (stdout keeps its answer)")
     args = parser.parse_args()
 
     project = os.path.abspath(args.project)
@@ -389,10 +391,14 @@ def main():
         "unit": "ms",
         "engines": rows,
     }
+    table = render_markdown(report)
+    if args.markdown is not None and args.markdown != "-":
+        with open(args.markdown, "w", encoding="utf-8") as handle:
+            handle.write(table + "\n")
     if args.json:
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
     else:
-        print(render_markdown(report))
+        print(table)
     return 0
 
 

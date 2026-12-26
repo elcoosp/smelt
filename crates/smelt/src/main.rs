@@ -139,11 +139,11 @@ fn dispatch(argv: &[OsString]) -> i32 {
         Command::Run => exit_for(run::run(), false),
         Command::Gc { dry_run, json } => dispatch_gc(*dry_run, *json),
         Command::Clean { dry_run, json } => dispatch_clean(*dry_run, *json),
-        Command::Test => {
-            let report = test::run();
-            let corruption = report.as_ref().is_err_and(smelt::TestError::is_corruption);
-            exit_for(report, corruption)
+        Command::Version => {
+            println!("smelt {}", env!("CARGO_PKG_VERSION"));
+            0
         }
+        Command::Test { json } => dispatch_test(*json),
         Command::Watch => {
             let report = watch::run();
             let corruption = report.as_ref().is_err_and(smelt::WatchError::is_corruption);
@@ -218,6 +218,14 @@ fn dispatch_repair(json: bool) -> i32 {
 /// plugin default and the W37 `--no-plugin` escape, text and JSON) and the
 /// release lifecycle (whose §2.5.6 export requires the plugin's ingot
 /// emit — the parser refuses the `--release --no-plugin` combination).
+/// `smelt test` (text) and `smelt test --json` (one schema'd object): the
+/// same lifecycle, the answer's exit contract shared.
+fn dispatch_test(json: bool) -> i32 {
+    let report = if json { test::run_json() } else { test::run() };
+    let corruption = report.as_ref().is_err_and(smelt::TestError::is_corruption);
+    exit_for(report, corruption)
+}
+
 fn dispatch_build(command: &Command) -> i32 {
     let Command::Build {
         release,
@@ -283,7 +291,7 @@ fn help() -> String {
     );
     let _ = writeln!(
         text,
-        "  --json (du, why, build, replay, stats, gc, clean, verify, repair, doctor)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)"
+        "  --json (du, why, build, test, replay, stats, gc, clean, verify, repair, doctor)  one schema'd JSON object instead of the text report (schema/cli.v1.json, §2.1)"
     );
     let _ = writeln!(
         text,

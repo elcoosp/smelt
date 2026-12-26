@@ -1065,3 +1065,15 @@ A sixth wave on the `w91-w95-swarm` branch, five orders in parallel:
 - **W95 — `SMELT_TRACE`** (`crates/smelt-driver/src/trace_file.rs`, `pool.rs`, `lib.rs`): after a successful build the scheduler trace is written as `smelt.trace.v1` JSON (units, phase rows, runs, fe_deps, poll commits) to the given path (or `target/smelt/trace.json` for `1`); a write failure prints on stderr and never fails the build. Tests: `m9_w95_trace_file` (5).
 
 Honest not-run list for this wave: the `xtask gate` test leg and `--keep-going` path end to end (the full workspace run was out of scope); a real perf-measure re-baseline through W94 (the tests drive synthetic reports); a quiet-host re-measure; REF-MAC / D-09 and the other launch-class rows unchanged.
+
+## Agent swarm (2026-12-26) — W96–W99
+
+A seventh wave, run in the primary worktree after the four dispatched subagents sat in the worker queue for over an
+hour without starting:
+
+- **W96 — `smelt --version` / `-V` and `smelt test --json`** (`crates/smelt/src/{cli,main,test}.rs`, `schema/cli.v1.json`): `--version` prints one line naming the binary and its packaged version (exit 0; an unknown flag beside it still exits 2); `smelt test --json` renders the selection counts plus one row per test (crate, name, status ran/stored, verdict, attempts) as a schema-valid object, with the text answer byte-identical when the flag is absent. Tests: `m9_w96_version_and_test_json` (4).
+- **W97 — `xtask trace <FILE> [--json]`** (`crates/xtask/src/trace.rs`, `main.rs`, `lib.rs`): a minimal JSON reader (the workspace carries no JSON crate) plus a summary of a `smelt.trace.v1` file — generation, rebuilt/reused units, phase rows sorted by microseconds, the run and poll-commit counts; a missing or foreign file exits 1 naming the path. Tests: `m9_w97_xtask_trace` (3).
+- **W98 — the README/help drift gate** (`crates/smelt/tests/m9_w98_doc_drift.rs`): asserts the CLI `--help` command list and the README `commands:` line carry the same set, that every command has a README usage row and a help detail line, and exercises the comparator on a synthetic pair so a missing command would be caught. Tests: 4.
+- **W99 — `scripts/compare-engines.py --markdown FILE`**: writes the comparison table to a file while stdout keeps its own answer (text or `--json`); the table names every measured column and carries a row per engine including not-installed/failed ones. Tests: `m9_w99_compare_markdown` (1).
+
+Honest not-run list for this wave: the W97 reader was exercised on a fixture trace of the documented shape, not on a fresh `SMELT_TRACE` file from a real build; live CI for the four new tests; REF-MAC / D-09 and the other launch-class rows unchanged.
