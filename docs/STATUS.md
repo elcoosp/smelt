@@ -1155,3 +1155,28 @@ with nothing changed: measured on the two-crate fixture, each session took ~38 m
 
 Honest caveats: the plugin identity rides its length + modification stamp (hashing the 13 MB debug dylib per
 invocation would cost more than the session it guards); the fixture is two tiny crates and the host was loaded.
+
+### W107 — the pool's first dispatch spawns its workers together (2026-12-27)
+
+Every `smelt-driver worker` process pays the sysroot dylib load at exec (~21 ms measured for a bare `smelt-driver
+bogus`, the same host class as the workspace's other numbers), and the pool spawned its workers one slot at a time
+from the dispatch loop — each spawn chained behind the previous slot's handshake.
+
+- `Pool::prewarm(wanted)` (W107) spawns the slots a dispatch round is about to feed on their own threads, so the
+  dylib loads overlap; `Pool::is_fresh` lets a prewarmed-but-unused worker take a plugin job (the §2.3.1 "fresh
+  process per plugin attempt" rule retires only a worker that has already run a job).
+- Measured on the two-crate fixture (A/B, same host): cold 100.8 → 93.4 ms; the fixture's two units are a serial
+  chain (libb depends on liba), so the round mostly queues one job and the prewarm overlap rarely fires — the
+  parallel-workspace case is where it pays.
+
+Comparator after W105+W106+W107 (quiet host, `--reps 3 --warmups 1`):
+
+| engine | cold (ms) | warm no-op | one-body edit | test no-op |
+|---|---|---|---|---|
+| whizzler | 48.0 | 14.7 | 41.0 | 17.8 |
+| smelt | 92.9 | 17.9 | 92.3 | 29.2 |
+
+The remaining cold/edit gap is the per-plugin-attempt fresh worker process: each unit's plugin session needs a
+process that has run no session (§2.3.1's process-global backend registry), and that process's exec pays the ~21 ms
+dylib load. A resident daemon holding pre-forked fresh workers is the next order (W107b) — with a real design
+trade-off (each pre-forked worker's RSS, and the daemon's lifecycle under the test suite's scratch roots).
