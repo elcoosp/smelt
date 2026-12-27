@@ -573,30 +573,33 @@ fn spawn_worker_process(
     // connection that died mid-handshake — falls back to this pool's own
     // spawn, so the daemon is never a single point of failure.
     let mut attached: Option<(Box<dyn Write + Send>, Box<dyn BufRead + Send>)> = None;
-    if let Some(stream) = daemon_stream(arena) {
-        if let Ok(answer) = stream.try_clone() {
-            let mut buffered = BufReader::new(answer);
-            if read_handshake(&mut buffered).is_ok() {
-                attached = Some((Box::new(stream), Box::new(buffered)));
-            }
+    if let Some(stream) = daemon_stream(arena)
+        && let Ok(answer) = stream.try_clone()
+    {
+        let mut buffered = BufReader::new(answer);
+        if read_handshake(&mut buffered).is_ok() {
+            attached = Some((Box::new(stream), Box::new(buffered)));
         }
     }
-    let (stdin, child, mut buffered) = match attached {
-        Some((stdin, buffered)) => (stdin, None, buffered),
-        None => {
-            let (child, stdin, outcome) = spawn_worker_child(driver, arena, incremental, class)
-                .map_err(|error| io_error("the worker process failed to spawn", &error))?;
-            let mut buffered = Box::new(outcome) as Box<dyn BufRead + Send>;
-            // §2.3.1: the protocol version is handshaken before the first
-            // request, so a version mismatch fails at spawn, never mid-job.
-            read_handshake(&mut buffered)
-                .map_err(|error| io_error("the worker's protocol version disagrees", &error))?;
-            (
-                Box::new(stdin) as Box<dyn Write + Send>,
-                Some(child),
-                buffered,
-            )
-        }
+    let (stdin, child, mut buffered): (
+        Box<dyn Write + Send>,
+        Option<Child>,
+        Box<dyn BufRead + Send>,
+    ) = if let Some((stdin, buffered)) = attached {
+        (stdin, None, buffered)
+    } else {
+        let (child, stdin, outcome) = spawn_worker_child(driver, arena, incremental, class)
+            .map_err(|error| io_error("the worker process failed to spawn", &error))?;
+        let mut buffered = Box::new(outcome) as Box<dyn BufRead + Send>;
+        // §2.3.1: the protocol version is handshaken before the first
+        // request, so a version mismatch fails at spawn, never mid-job.
+        read_handshake(&mut buffered)
+            .map_err(|error| io_error("the worker's protocol version disagrees", &error))?;
+        (
+            Box::new(stdin) as Box<dyn Write + Send>,
+            Some(child),
+            buffered,
+        )
     };
     // The outcome side drains on its own thread: the coordinator's
     // dispatch loop never blocks behind one worker's session while
