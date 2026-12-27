@@ -240,8 +240,8 @@ pub use sched::{
 };
 pub use segment::parse_structure;
 pub use selection::{
-    HARNESS_SELECTION_LABEL, SelectionRecord, TEST_LABEL, harness_selection_key, selection_key,
-    test_key,
+    HARNESS_SELECTION_LABEL, HARNESS_SESSION_LABEL, SelectionRecord, TEST_LABEL,
+    harness_selection_key, harness_session_key, selection_key, test_key,
 };
 pub use sim::{Report, Violation, drive, planted_slot_crc, slot_crc_schedule};
 

@@ -390,6 +390,23 @@ pub fn harness_selection_key(crate_name: &str) -> Key {
     Key::domain(HARNESS_SELECTION_LABEL, &[crate_name.as_bytes()])
 }
 
+/// The domain label one crate's `--test` session inputs fold under (W106):
+/// the cached harness record and the harness binary ride this key, so an
+/// unchanged crate serves both without a rustc session.
+pub const HARNESS_SESSION_LABEL: &str = "smelt harness session 1";
+
+/// The content key of one crate's harness session (W106): `inputs` is the
+/// digest of the crate's source tree, its direct dependency rlibs and the
+/// plugin dylib's identity. A stored harness record under this key is the
+/// session's answer for exactly those bytes.
+#[must_use]
+pub fn harness_session_key(crate_name: &str, inputs: &Key) -> Key {
+    Key::domain(
+        HARNESS_SESSION_LABEL,
+        &[crate_name.as_bytes(), inputs.as_bytes()],
+    )
+}
+
 /// The report key of one test item (§1.4 "code→tests reverse index"): the
 /// crate and the item's def-path spelling, domain-separated. The postings
 /// answer with these keys; the code identities stay name-free (INV-04).

@@ -57,7 +57,8 @@ use std::time::Duration;
 use smelt_cas::{
     Attempt, CodeId, ExecViolation, FileStore, Graph, Lockfile, Manifest, Outcome, Postings,
     Record, SelectionRecord, Store, Tag, TargetKind, TestSpec, Verdict, covered_emit_key,
-    drive_exec, harness_selection_key, result_key, select, selection_key, test_key,
+    drive_exec, harness_selection_key, harness_session_key, result_key, select, selection_key,
+    test_key,
 };
 use smelt_engine::{BuildReport, DriverError};
 use smelt_image::{
@@ -199,6 +200,10 @@ struct Runnable {
     crate_name: String,
     test_name: String,
     spec: TestSpec,
+    /// The crate's harness binary (W106: the content key's own output
+    /// directory, so the fork-server execs exactly the bytes this run
+    /// compiled).
+    binary: PathBuf,
 }
 
 /// The §5 W27 control's planted mutation: the same spec with the
@@ -283,8 +288,10 @@ fn run_inner(root: &Path, options: &TestOptions, json: bool) -> Result<String, T
 
     // The harness sessions' entered sets (the postings' source) and the
     // stock re-invocations' binaries, per the §2.4.5 contract.
-    let harness = harness_selections(root, &crates)?;
-    let binaries = fallback_binaries(root, &crates)?;
+    let plugin = crate::run::plugin_dylib()?;
+    let targets = harness_targets(root, &crates, &plugin)?;
+    let harness = harness_selections(root, &plugin, &targets)?;
+    let binaries = fallback_binaries(root, &targets)?;
 
     // Fold the postings and answer the §1.4 step-2 selection.
     let mut postings = Postings::new();
@@ -326,7 +333,7 @@ fn run_inner(root: &Path, options: &TestOptions, json: bool) -> Result<String, T
 
     // §1.4 step 3: the fork-server. Attempts land per test until the
     // verdict decides or the retry budget is spent.
-    let attempts = execute(root, options, &rerun)?;
+    let attempts = execute(options, &rerun)?;
 
     // The covered crates' image ride (W53 slice 2): the emitted ingots
     // link into the dev image with the stock panic body bound — the same
@@ -622,23 +629,135 @@ fn changed_identities(
     Ok(changed)
 }
 
+/// One crate's `--test` session inputs (W106): the content key the stored
+/// harness record and the harness binary ride, and the argv both sessions
+/// compile with. The key owns the sessions' output directory, so a binary
+/// a previous run produced is reused only for the bytes that produced it.
+struct HarnessTarget {
+    crate_name: String,
+    key: smelt_cas::Key,
+    args: Vec<String>,
+    binary: PathBuf,
+}
+
+/// The per-crate harness targets (W106): every crate's source tree, its
+/// direct dependency rlibs and the plugin dylib's identity fold into one
+/// content key, and the sessions compile into that key's own directory.
+fn harness_targets(
+    root: &Path,
+    crates: &[String],
+    plugin: &Path,
+) -> Result<Vec<HarnessTarget>, TestError> {
+    let base = harness_dir(root)?;
+    let mut targets = Vec::new();
+    for crate_name in crates {
+        let inputs = harness_input_digest(root, crate_name, plugin)?;
+        let key = harness_session_key(crate_name, &inputs);
+        let out = base.join(key.to_string().chars().take(16).collect::<String>());
+        std::fs::create_dir_all(&out)
+            .map_err(|error| io_failure("the harness dir failed", &error))?;
+        targets.push(HarnessTarget {
+            crate_name: crate_name.clone(),
+            key,
+            args: harness_args(root, crate_name, &out),
+            binary: out.join(crate_name),
+        });
+    }
+    Ok(targets)
+}
+
+/// The content digest of one crate's harness inputs (W106): the crate's
+/// source tree, its direct dependency rlibs' bytes, and the plugin
+/// dylib's length + modification stamp. A session that answers exactly
+/// these bytes is the answer for the next run too.
+fn harness_input_digest(
+    root: &Path,
+    crate_name: &str,
+    plugin: &Path,
+) -> Result<smelt_cas::Key, TestError> {
+    let mut hasher = blake3::Hasher::new();
+    feed(&mut hasher, crate_name.as_bytes());
+    let mut sources = Vec::new();
+    source_files(&root.join(crate_name).join("src"), &mut sources)?;
+    sources.sort();
+    for path in &sources {
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        feed(&mut hasher, relative.to_string_lossy().as_bytes());
+        let bytes =
+            std::fs::read(path).map_err(|error| io_failure("a crate source file reads", &error))?;
+        feed(&mut hasher, &bytes);
+    }
+    for name in direct_dependencies(root, crate_name) {
+        let bytes = std::fs::read(rlib_path(root, &name))
+            .map_err(|error| io_failure(&format!("the {name} rlib reads"), &error))?;
+        feed(&mut hasher, name.as_bytes());
+        feed(&mut hasher, &bytes);
+    }
+    let metadata = std::fs::metadata(plugin)
+        .map_err(|error| io_failure("the plugin dylib's metadata reads", &error))?;
+    feed(&mut hasher, &metadata.len().to_le_bytes());
+    let stamp = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0_u128, |elapsed| elapsed.as_nanos());
+    feed(&mut hasher, &stamp.to_le_bytes());
+    Ok(smelt_cas::Key::from_bytes(*hasher.finalize().as_bytes()))
+}
+
+/// Fold one length-prefixed part into the harness digest so two inputs
+/// cannot alias across a boundary.
+fn feed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// Every file under a crate's source tree, recursively.
+fn source_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), TestError> {
+    let entries =
+        std::fs::read_dir(dir).map_err(|error| io_failure("a crate source tree reads", &error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| io_failure("a crate source tree reads", &error))?;
+        let path = entry.path();
+        if path.is_dir() {
+            source_files(&path, out)?;
+        } else {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
 /// One real `rustc --test` harness session per crate, plugin loaded (the
 /// W26 acceptance's argv shape and handle env): the session aborts with
 /// the §2.4.5 fallback diagnostic — expected — and the record it wrote
-/// before the abort is the crate's entered sets. The returned map is the
-/// crates' *harness* records (the lib records the run read beforehand are
-/// already in memory).
+/// before the abort is the crate's entered sets. A crate whose inputs
+/// match a stored session record serves it with no session at all (W106).
 fn harness_selections(
     root: &Path,
-    crates: &[String],
+    plugin: &Path,
+    targets: &[HarnessTarget],
 ) -> Result<BTreeMap<String, SelectionRecord>, TestError> {
-    let plugin = crate::run::plugin_dylib()?;
     let arena = root.join("target/smelt/arena.cas");
     let fallbacks = root.join("target/smelt/fallbacks.cas");
-    let out = harness_dir(root)?;
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
-    for crate_name in crates {
-        let mut args = harness_args(root, crate_name, &out);
+    let store = crate::run::open_records(root)?;
+    let mut records = BTreeMap::new();
+    let mut misses = Vec::new();
+    for target in targets {
+        match store.get(&target.key)? {
+            Some((_, bytes)) => {
+                records.insert(target.crate_name.clone(), SelectionRecord::decode(&bytes)?);
+            }
+            None => misses.push(target),
+        }
+    }
+    if misses.is_empty() {
+        return Ok(records);
+    }
+    for target in &misses {
+        let mut args = target.args.clone();
         args.push(format!("-Zcodegen-backend={}", plugin.display()));
         let status = Command::new(&rustc)
             .args(&args)
@@ -648,31 +767,38 @@ fn harness_selections(
             .status()
             .map_err(|error| {
                 io_failure(
-                    &format!("the {crate_name} harness session failed to start"),
+                    &format!("the {} harness session failed to start", target.crate_name),
                     &error,
                 )
             })?;
         if status.success() {
             return Err(TestError::Driver(format!(
-                "the {crate_name} harness session succeeded where the §2.4.5 \
-                 fallback abort is the recorded verdict: the plugin did not run"
+                "the {} harness session succeeded where the §2.4.5 \
+                 fallback abort is the recorded verdict: the plugin did not run",
+                target.crate_name
             )));
         }
     }
-    let store = crate::run::open_records(root)?;
-    let mut records = BTreeMap::new();
-    for crate_name in crates {
+    // The sessions committed their records under the crate's harness key;
+    // copy each under the content key so the next run over the same bytes
+    // serves it without a session.
+    let mut store = crate::run::open_records(root)?;
+    for target in &misses {
         // The harness session's record rides the harness domain (the M1
         // warm-verdict fix): its bindings fold the `cfg(test)` items, and
         // the lib record's key is the changed set's current side.
-        let Some((_, bytes)) = store.get(&harness_selection_key(crate_name))? else {
+        let Some((_, bytes)) = store.get(&harness_selection_key(&target.crate_name))? else {
             return Err(TestError::Store(format!(
-                "the {crate_name} harness session wrote no selection record: \
-                 the postings have no source"
+                "the {} harness session wrote no selection record: \
+                 the postings have no source",
+                target.crate_name
             )));
         };
-        records.insert(crate_name.clone(), SelectionRecord::decode(&bytes)?);
+        store.insert(target.key, Tag::Selection.pack(false), &bytes)?;
+        records.insert(target.crate_name.clone(), SelectionRecord::decode(&bytes)?);
     }
+    store.commit()?;
+    store.flush()?;
     Ok(records)
 }
 
@@ -704,37 +830,35 @@ fn harness_args(root: &Path, crate_name: &str, out: &Path) -> Vec<String> {
 
 /// The §2.4.5 stock re-invocation: one real `rustc --test` session per
 /// crate *without* the plugin — the harness binary the fork-server's
-/// children exec. Returns the crate → binary map; a binary a previous
-/// session produced is reused only when it is still there (this run's
-/// session overwrote it).
+/// children exec. The binary rides the crate's content key, so a run over
+/// the same inputs serves it with no session (W106).
 fn fallback_binaries(
     root: &Path,
-    crates: &[String],
+    targets: &[HarnessTarget],
 ) -> Result<BTreeMap<String, PathBuf>, TestError> {
-    let out = harness_dir(root)?;
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
     let mut binaries = BTreeMap::new();
-    for crate_name in crates {
-        let binary = out.join(crate_name);
-        if !binary.is_file() {
+    for target in targets {
+        if !target.binary.is_file() {
             let status = Command::new(&rustc)
-                .args(harness_args(root, crate_name, &out))
+                .args(&target.args)
                 .current_dir(root)
                 .status()
                 .map_err(|error| {
                     io_failure(
-                        &format!("the {crate_name} stock session failed to start"),
+                        &format!("the {} stock session failed to start", target.crate_name),
                         &error,
                     )
                 })?;
             if !status.success() {
                 return Err(TestError::Driver(format!(
-                    "the {crate_name} stock re-invocation failed: the §2.4.5 \
-                     fallback could not produce the harness binary"
+                    "the {} stock re-invocation failed: the §2.4.5 \
+                     fallback could not produce the harness binary",
+                    target.crate_name
                 )));
             }
         }
-        binaries.insert(crate_name.clone(), binary);
+        binaries.insert(target.crate_name.clone(), target.binary.clone());
     }
     Ok(binaries)
 }
@@ -771,6 +895,7 @@ fn runnable_tests(
                     entered,
                     outside: Vec::new(),
                 },
+                binary: binary.clone(),
             });
         }
     }
@@ -808,11 +933,7 @@ fn list_tests(binary: &Path) -> Result<Vec<String>, TestError> {
 /// attempt per undecided test, collect them as they land, and re-dispatch
 /// the hung ones while their retry budget lasts. Returns the executor
 /// core's attempt list — one fresh forked child per attempt.
-fn execute(
-    root: &Path,
-    options: &TestOptions,
-    rerun: &[&Runnable],
-) -> Result<Vec<Attempt>, TestError> {
+fn execute(options: &TestOptions, rerun: &[&Runnable]) -> Result<Vec<Attempt>, TestError> {
     if rerun.is_empty() {
         return Ok(Vec::new());
     }
@@ -832,7 +953,7 @@ fn execute(
                 continue;
             }
             let request = AttemptRequest {
-                binary: harness_dir(root)?.join(&test.crate_name),
+                binary: test.binary.clone(),
                 test: test.test_name.clone(),
                 timeout: options.attempt_timeout,
             };
