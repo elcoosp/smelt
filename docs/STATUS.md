@@ -1109,3 +1109,8 @@ smelt) and written back through `scripts/perf-ratchet.py --update-baselines`: `d
 from the script's report, so the row is named untouched by the re-baseline). The W73 fresh-measurement test now
 binds its PASS verdict only on the pinned host, like W84: a CI runner still proves the measurement ran and the report
 landed.
+
+### W103/W104 — the checkout-independent metadata is now pinned (2026-12-27)
+
+- **W103**: `scripts/identity-probe.py` hashes `target/smelt/out/*.rmeta` in both checkouts and reports the artifact when the two digests disagree — the `deps` read key is the hash of those bytes, so a path leak would move it even when every recorded key matches. Test: `crates/xtask/tests/m9_w103_identity_probe_rmeta.rs` (a fake smelt with stable keys and path-bearing metadata fails the probe and names `artifact:rmeta:libliba.rmeta`).
+- **W104**: `crates/smelt/tests/m9_w104_cross_root_identity.rs` drives the real CLI from two roots that differ in depth and asserts the two `output_key` sets match and the `.rmeta` artifacts are byte-identical.
