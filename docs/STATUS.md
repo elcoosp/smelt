@@ -1136,3 +1136,22 @@ Honest caveats: the host was heavily loaded (load average 16–19, other agents'
 so its absolute numbers read ~2× the W101 table and are not comparable row-for-row; the start-up figure above is the
 same short measurement as the W101 one and is the clean signal. The comparator table is re-measured when the host is
 quiet.
+
+### W106 — the `smelt test` harness sessions are content-addressed (2026-12-27)
+
+`smelt test` re-ran one `rustc --test --Zcodegen-backend=<plugin>` harness session per crate on every invocation, even
+with nothing changed: measured on the two-crate fixture, each session took ~38 ms, ~76 ms of the 109.5 ms test no-op
+(the inner build itself was already a 7 ms no-op).
+
+- `harness_input_digest` folds the crate's source tree, its direct dependency rlibs' bytes and the plugin dylib's
+  length + modification stamp into a blake3 content key; `smelt_cas::harness_session_key` domain-separates it, and
+  the harness `SelectionRecord` the session writes is cached under that key, so an unchanged crate serves its
+  postings with no session at all.
+- The harness binary the fork-server execs compiles into the key's own output directory
+  (`target/smelt/out-smelt-test/<key16>/`), so a binary is reused only for the exact bytes that produced it —
+  `Runnable` now carries that path instead of `execute` re-deriving `harness_dir/<crate>`.
+- `smelt test` no-op on the fixture: **22–28 ms** (was 97.7 ms in the W105 comparator run, 109.5 ms in the W101
+  baseline).
+
+Honest caveats: the plugin identity rides its length + modification stamp (hashing the 13 MB debug dylib per
+invocation would cost more than the session it guards); the fixture is two tiny crates and the host was loaded.
