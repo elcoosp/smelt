@@ -329,9 +329,14 @@ impl Pool {
             let _ = handle.join();
         }
         // The build is over: leave the root a warm daemon behind for the
-        // next invocation (W108). It settles in the background, so this
-        // build pays nothing for it.
-        if !crate::daemon::reachable(&crate::daemon::socket_path(&self.arena)) {
+        // next invocation (W108). Only the CLI asks for one — it names
+        // itself through `SMELT_DAEMON_BINARY` — so a library caller or a
+        // test harness that drives the engine directly leaves no process
+        // behind. The daemon settles in the background and this build
+        // pays nothing for it.
+        if std::env::var_os("SMELT_DAEMON_BINARY").is_some()
+            && !crate::daemon::reachable(&crate::daemon::socket_path(&self.arena))
+        {
             start_daemon(&self.driver, &self.arena, &self.incremental);
         }
         Ok(())
@@ -563,25 +568,36 @@ fn spawn_worker_process(
     sender: Sender<(usize, u64, std::io::Result<Outcome>)>,
 ) -> Result<(WorkerProc, JoinHandle<()>), DriverError> {
     let spawn_started = std::time::Instant::now();
-    let (stdin, child, outcome): (
-        Box<dyn Write + Send>,
-        Option<Child>,
-        Box<dyn BufRead + Send>,
-    ) = if let Some(stream) = daemon_stream(arena) {
-        let answer = stream
-            .try_clone()
-            .map_err(|error| io_error("the worker daemon's socket failed to split", &error))?;
-        (Box::new(stream), None, Box::new(BufReader::new(answer)))
-    } else {
-        let (child, stdin, outcome) = spawn_worker_child(driver, arena, incremental, class)
-            .map_err(|error| io_error("the worker process failed to spawn", &error))?;
-        (Box::new(stdin), Some(child), Box::new(outcome))
+    // The daemon's hand-off (W108): a socket whose handshake reads is the
+    // worker. Anything less — no daemon, a daemon that lost its driver, a
+    // connection that died mid-handshake — falls back to this pool's own
+    // spawn, so the daemon is never a single point of failure.
+    let mut attached: Option<(Box<dyn Write + Send>, Box<dyn BufRead + Send>)> = None;
+    if let Some(stream) = daemon_stream(arena) {
+        if let Ok(answer) = stream.try_clone() {
+            let mut buffered = BufReader::new(answer);
+            if read_handshake(&mut buffered).is_ok() {
+                attached = Some((Box::new(stream), Box::new(buffered)));
+            }
+        }
+    }
+    let (stdin, child, mut buffered) = match attached {
+        Some((stdin, buffered)) => (stdin, None, buffered),
+        None => {
+            let (child, stdin, outcome) = spawn_worker_child(driver, arena, incremental, class)
+                .map_err(|error| io_error("the worker process failed to spawn", &error))?;
+            let mut buffered = Box::new(outcome) as Box<dyn BufRead + Send>;
+            // §2.3.1: the protocol version is handshaken before the first
+            // request, so a version mismatch fails at spawn, never mid-job.
+            read_handshake(&mut buffered)
+                .map_err(|error| io_error("the worker's protocol version disagrees", &error))?;
+            (
+                Box::new(stdin) as Box<dyn Write + Send>,
+                Some(child),
+                buffered,
+            )
+        }
     };
-    // §2.3.1: the protocol version is handshaken before the first
-    // request, so a version mismatch fails at spawn, never mid-job.
-    let mut buffered = outcome;
-    read_handshake(&mut buffered)
-        .map_err(|error| io_error("the worker's protocol version disagrees", &error))?;
     // The outcome side drains on its own thread: the coordinator's
     // dispatch loop never blocks behind one worker's session while
     // another slot's front-end is already done. The epoch tags every

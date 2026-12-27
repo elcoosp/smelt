@@ -104,6 +104,11 @@ pub fn serve(spec: &DaemonSpec) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     if spec.socket.exists() {
+        // A live daemon already owns this root: never steal its socket.
+        // Only a socket nobody answers on is stale and safe to clear.
+        if reachable(&spec.socket) {
+            return Ok(());
+        }
         let _ = std::fs::remove_file(&spec.socket);
     }
     let listener = UnixListener::bind(&spec.socket)?;
