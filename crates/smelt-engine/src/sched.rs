@@ -1049,6 +1049,13 @@ fn dispatch_ready(
         &mut state.cg_cursor,
         |position| cg_job(pass, position),
     );
+    // W107: the slots the round is about to feed spawn together, so the
+    // sysroot dylib load each worker pays overlaps instead of chaining
+    // behind the previous slot's dispatch.
+    let queued: usize = state.slots.iter().map(|slot| slot.queue.len()).sum();
+    if queued > 0 {
+        pool.prewarm(queued)?;
+    }
     for slot in 0..state.slots.len() {
         while state.inflight[slot].is_none() {
             let Some(pending) = take_work(&mut state.slots, slot) else {
@@ -1088,7 +1095,7 @@ fn dispatch_ready(
             // compile stock. Every plugin attempt therefore lands on a
             // fresh process, the same fresh-process rule the fallback path
             // already applies to its re-invocation.
-            if pending.job.plugin.is_some() {
+            if pending.job.plugin.is_some() && !pool.is_fresh(slot) {
                 pool.retire(slot);
             }
             // §2.3.2: a slot that cannot take the job fails the pass —

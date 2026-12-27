@@ -162,6 +162,12 @@ pub struct Pool {
     /// platform's low-priority `QoS`).
     classes: Vec<Class>,
     slots: Vec<Option<WorkerProc>>,
+    /// Whether the slot's live worker has already run a job. A plugin
+    /// attempt must land on a process that has run none (§2.3.1: the
+    /// first non-plugin session caches the default backend process-wide),
+    /// so the scheduler retires a used worker before a plugin job — and an
+    /// untouched prewarmed one is free to take it (W107).
+    ran: Vec<bool>,
     /// Spawn generation per slot: bumped at every retire, matched against
     /// reader-thread reports so a dead worker's outcome is never served.
     epochs: Vec<u64>,
@@ -207,6 +213,7 @@ impl Pool {
             incremental: incremental.to_path_buf(),
             classes,
             slots: (0..count).map(|_| None).collect(),
+            ran: vec![false; count],
             epochs: vec![0; count],
             sender,
             receiver,
@@ -218,6 +225,13 @@ impl Pool {
     #[must_use]
     pub fn slots(&self) -> usize {
         self.classes.len()
+    }
+
+    /// Whether `slot` would host a session on a process that has run none
+    /// yet: no live worker, or one prewarmed and never sent a job (W107).
+    #[must_use]
+    pub fn is_fresh(&self, slot: usize) -> bool {
+        !self.ran[slot]
     }
 
     /// Each slot's core class (§2.3.6 `QoS` pin: FE runs on P, CG on E).
@@ -256,6 +270,7 @@ impl Pool {
                 self.retire(slot);
                 continue;
             }
+            self.ran[slot] = true;
             return Ok(());
         }
         Err(DriverError::Io(format!(
@@ -313,92 +328,88 @@ impl Pool {
     }
 
     fn spawn_worker(&mut self, slot: usize) -> Result<(), DriverError> {
-        let spawn_started = std::time::Instant::now();
-        let class = self.classes[slot];
         let epoch = self.epochs[slot] + 1;
         self.epochs[slot] = epoch;
-        let mut spawn = Command::new(&self.driver);
-        spawn
-            .arg("worker")
-            .env("SMELT_DRIVER_ARENA", &self.arena)
-            // §2.4.1 (D-03): the coordinator names the arena for the plugin
-            // under `SMELT_CAS`, and the fallback records store beside it.
-            .env("SMELT_CAS", &self.arena)
-            .env("SMELT_FALLBACKS", fallbacks_path(&self.arena))
-            // §2.3.5 (W09): the coordinator names the per-root RAM
-            // incremental directory; every session re-opens its dep-graph.
-            .env("SMELT_DRIVER_INCREMENTAL_DIR", &self.incremental)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-        // §2.3.6 `QoS` classes: the E-class slot's process announces itself
-        // and the worker loop drops its own priority (Linux nice +
-        // `SCHED_BATCH`, macOS `pthread_set_qos_class_self_np`); the
-        // P-class slot keeps the default so the front-ends it hosts are
-        // never starved by the codegen side.
-        if class == Class::E {
-            spawn.env("SMELT_DRIVER_QOS", "utility");
-        }
-        // The rustc private crates are dynamic libraries in the sysroot;
-        // the worker process finds them through the loader path.
-        if let Some(libdir) = sysroot_libdir() {
-            // The rustc private crates are dynamic libraries in the
-            // sysroot; the loader variable is per platform.
-            #[cfg(target_os = "macos")]
-            spawn.env(
-                "DYLD_LIBRARY_PATH",
-                loader_path("DYLD_LIBRARY_PATH", &libdir),
-            );
-            #[cfg(not(target_os = "macos"))]
-            spawn.env("LD_LIBRARY_PATH", loader_path("LD_LIBRARY_PATH", &libdir));
-        }
-        let mut child = spawn
-            .spawn()
-            .map_err(|error| io_error("the worker process failed to spawn", &error))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| DriverError::Io("the worker's stdin was closed".to_owned()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| DriverError::Io("the worker's stdout was closed".to_owned()))?;
-        // §2.3.1: the protocol version is handshaken before the first
-        // request, so a version mismatch fails at spawn, never mid-job.
-        let mut buffered = BufReader::new(stdout);
-        read_handshake(&mut buffered)
-            .map_err(|error| io_error("the worker's protocol version disagrees", &error))?;
-        // The outcome side drains on its own thread: the coordinator's
-        // dispatch loop never blocks behind one worker's session while
-        // another slot's front-end is already done. The epoch tags every
-        // report; a retired worker's reports are dropped by [`Pool::poll`].
-        let sender = self.sender.clone();
-        let handle = std::thread::spawn(move || {
-            loop {
-                match read_outcome(&mut buffered) {
-                    Ok(outcome) => {
-                        if sender.send((slot, epoch, Ok(outcome))).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        let _ = sender.send((slot, epoch, Err(error)));
-                        break;
-                    }
-                }
-            }
-        });
-        self.reader[slot] = Some(handle);
-        self.slots[slot] = Some(WorkerProc {
-            child,
-            stdin,
+        let (worker, reader) = spawn_worker_process(
+            &self.driver,
+            &self.arena,
+            &self.incremental,
+            self.classes[slot],
+            slot,
             epoch,
+            self.sender.clone(),
+        )?;
+        self.reader[slot] = Some(reader);
+        self.slots[slot] = Some(worker);
+        self.ran[slot] = false;
+        Ok(())
+    }
+
+    /// Spawn the worker processes the first dispatch is about to need
+    /// (W107): every spawn pays the sysroot dylib load, so the dispatch
+    /// loop's one-slot-at-a-time lazy spawn chained those loads. Spawning
+    /// the wanted slots on their own threads overlaps them; a slot that
+    /// already carries a worker is left alone, and the lazy path still
+    /// covers a retired slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first spawn failure in slot order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a spawn thread itself panicked (its join reports it);
+    /// the spawn path returns its errors as values, so only a panic in
+    /// [`Pool::prewarm`]'s own helper reaches this.
+    pub fn prewarm(&mut self, wanted: usize) -> Result<(), DriverError> {
+        let pending: Vec<usize> = (0..self.slots.len().min(wanted.max(1)))
+            .filter(|&slot| self.slots[slot].is_none())
+            .collect();
+        if pending.len() < 2 {
+            for slot in pending {
+                self.spawn_worker(slot)?;
+            }
+            return Ok(());
+        }
+        let epochs: Vec<u64> = pending.iter().map(|&slot| self.epochs[slot] + 1).collect();
+        let classes = self.classes.clone();
+        let spawned: Vec<SpawnWave> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(pending.len());
+            for (index, &slot) in pending.iter().enumerate() {
+                let epoch = epochs[index];
+                let class = classes[slot];
+                let sender = self.sender.clone();
+                let driver = &self.driver;
+                let arena = &self.arena;
+                let incremental = &self.incremental;
+                handles.push(scope.spawn(move || {
+                    (
+                        slot,
+                        epoch,
+                        spawn_worker_process(
+                            driver,
+                            arena,
+                            incremental,
+                            class,
+                            slot,
+                            epoch,
+                            sender,
+                        ),
+                    )
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("the worker spawn thread"))
+                .collect()
         });
-        smelt_cas::stats::add_us(
-            smelt_cas::stats::WORKER_SPAWN,
-            smelt_cas::stats::elapsed_us(spawn_started.elapsed()),
-        );
-        smelt_cas::stats::bump(smelt_cas::stats::WORKER_SPAWN);
+        for (slot, epoch, result) in spawned {
+            let (worker, reader) = result?;
+            self.epochs[slot] = epoch;
+            self.reader[slot] = Some(reader);
+            self.slots[slot] = Some(worker);
+            self.ran[slot] = false;
+        }
         Ok(())
     }
 
@@ -407,7 +418,115 @@ impl Pool {
             let _ = worker.child.kill();
             let _ = worker.child.wait();
         }
+        self.ran[slot] = false;
     }
+}
+
+/// One slot's prewarm result: the slot, its new epoch, and the worker the
+/// spawn produced (or the error it failed with).
+type SpawnWave = (
+    usize,
+    u64,
+    Result<(WorkerProc, JoinHandle<()>), DriverError>,
+);
+
+/// Spawn one `smelt-driver worker` process: the child, the §2.3.1
+/// handshake, and the outcome-reading thread. Every caller pays the
+/// sysroot dylib load here, which is why [`Pool::prewarm`] runs several of
+/// these on their own threads (W107).
+fn spawn_worker_process(
+    driver: &Path,
+    arena: &Path,
+    incremental: &Path,
+    class: Class,
+    slot: usize,
+    epoch: u64,
+    sender: Sender<(usize, u64, std::io::Result<Outcome>)>,
+) -> Result<(WorkerProc, JoinHandle<()>), DriverError> {
+    let spawn_started = std::time::Instant::now();
+    let mut spawn = Command::new(driver);
+    spawn
+        .arg("worker")
+        .env("SMELT_DRIVER_ARENA", arena)
+        // §2.4.1 (D-03): the coordinator names the arena for the plugin
+        // under `SMELT_CAS`, and the fallback records store beside it.
+        .env("SMELT_CAS", arena)
+        .env("SMELT_FALLBACKS", fallbacks_path(arena))
+        // §2.3.5 (W09): the coordinator names the per-root RAM
+        // incremental directory; every session re-opens its dep-graph.
+        .env("SMELT_DRIVER_INCREMENTAL_DIR", incremental)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    // §2.3.6 `QoS` classes: the E-class slot's process announces itself
+    // and the worker loop drops its own priority (Linux nice +
+    // `SCHED_BATCH`, macOS `pthread_set_qos_class_self_np`); the
+    // P-class slot keeps the default so the front-ends it hosts are
+    // never starved by the codegen side.
+    if class == Class::E {
+        spawn.env("SMELT_DRIVER_QOS", "utility");
+    }
+    // The rustc private crates are dynamic libraries in the sysroot;
+    // the worker process finds them through the loader path.
+    if let Some(libdir) = sysroot_libdir() {
+        // The rustc private crates are dynamic libraries in the
+        // sysroot; the loader variable is per platform.
+        #[cfg(target_os = "macos")]
+        spawn.env(
+            "DYLD_LIBRARY_PATH",
+            loader_path("DYLD_LIBRARY_PATH", &libdir),
+        );
+        #[cfg(not(target_os = "macos"))]
+        spawn.env("LD_LIBRARY_PATH", loader_path("LD_LIBRARY_PATH", &libdir));
+    }
+    let mut child = spawn
+        .spawn()
+        .map_err(|error| io_error("the worker process failed to spawn", &error))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| DriverError::Io("the worker's stdin was closed".to_owned()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| DriverError::Io("the worker's stdout was closed".to_owned()))?;
+    // §2.3.1: the protocol version is handshaken before the first
+    // request, so a version mismatch fails at spawn, never mid-job.
+    let mut buffered = BufReader::new(stdout);
+    read_handshake(&mut buffered)
+        .map_err(|error| io_error("the worker's protocol version disagrees", &error))?;
+    // The outcome side drains on its own thread: the coordinator's
+    // dispatch loop never blocks behind one worker's session while
+    // another slot's front-end is already done. The epoch tags every
+    // report; a retired worker's reports are dropped by [`Pool::poll`].
+    let handle = std::thread::spawn(move || {
+        loop {
+            match read_outcome(&mut buffered) {
+                Ok(outcome) => {
+                    if sender.send((slot, epoch, Ok(outcome))).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = sender.send((slot, epoch, Err(error)));
+                    break;
+                }
+            }
+        }
+    });
+    smelt_cas::stats::add_us(
+        smelt_cas::stats::WORKER_SPAWN,
+        smelt_cas::stats::elapsed_us(spawn_started.elapsed()),
+    );
+    smelt_cas::stats::bump(smelt_cas::stats::WORKER_SPAWN);
+    Ok((
+        WorkerProc {
+            child,
+            stdin,
+            epoch,
+        },
+        handle,
+    ))
 }
 
 impl Drop for Pool {
