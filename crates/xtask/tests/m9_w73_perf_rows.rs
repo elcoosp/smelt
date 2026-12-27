@@ -153,6 +153,22 @@ fn a_freshly_measured_report_passes_the_ratchet() {
         stdout(&measured),
         stderr(&measured)
     );
+    // The baselines are pinned on one host and measured with one binary:
+    // the PASS verdict only binds there. A different host (a CI runner, a
+    // debug build) still proves the measurement ran and the report landed.
+    let baselines =
+        std::fs::read_to_string(repo_root().join("perf/baselines.json")).expect("read baselines");
+    let pinned = baselines
+        .split("\"host\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').nth(1))
+        .expect("the baselines name their host")
+        .to_owned();
+    let reported = std::fs::read_to_string(&report).expect("read the report");
+    if !reported.contains(&format!("\"{pinned}\"")) {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
     let ratchet = Command::new("python3")
         .arg(ratchet_script())
         .arg("--report")

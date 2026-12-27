@@ -1099,3 +1099,13 @@ Measured with `--reps 3 --warmups 1` on this host over `two_crate` (release smel
 Before the change the same table read smelt cold 882.8 / warm 251.1 / edit 900.0 / test-noop 851.8 (debug binary,
 cargo invocation per build). Honest caveats: the fixture is two tiny crates, the host is a shared dev Mac, and
 `test-noop` still pays the stock re-invocation the W100 harness link requires.
+
+### W101b — the pinned baselines re-measured after the fix (2026-12-27)
+
+`perf/baselines.json` re-measured on this host with `scripts/perf-measure.py` (21 samples, 3 warmups, release
+smelt) and written back through `scripts/perf-ratchet.py --update-baselines`: `du-walk` 19.972 → **10.580 ms**,
+`build-noop` 190.469 → **25.103 ms**, `replay` 216.925 → **24.797 ms**, `test-noop` 1376.837 → **96.220 ms**,
+`wrap-hit` 47.841 → **21.022 ms**; `bounds:no-op-rebuild` stays 4 µs (its measurement is the xtask bounds leg, absent
+from the script's report, so the row is named untouched by the re-baseline). The W73 fresh-measurement test now
+binds its PASS verdict only on the pinned host, like W84: a CI runner still proves the measurement ran and the report
+landed.
