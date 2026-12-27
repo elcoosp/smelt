@@ -160,6 +160,7 @@ pub fn speculate_unit(
     let rmeta = out_dir.join(format!("lib{}.rmeta", unit.name));
     let primary = ingested.primary[&index].clone();
     let mut args = rustc_args(&unit, &primary, &dep_pairs, &out_dir, "link,metadata");
+    args.push(crate::pool::remap_prefix_arg(&request.root));
     args.extend(request.flags.iter().cloned());
     let job = Job {
         args,
