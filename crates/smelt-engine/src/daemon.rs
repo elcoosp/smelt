@@ -42,10 +42,11 @@ pub fn socket_path(arena: &Path) -> PathBuf {
         .join(format!("{short}.sock"))
 }
 
-/// How many never-used workers a daemon keeps ready. The two-crate
-/// fixture dispatches one unit at a time; a parallel build opens more
-/// connections and the daemon spawns those on demand.
-pub const DAEMON_POOL: usize = 2;
+/// How many never-used workers a daemon keeps ready. One is enough for
+/// the serial unit stream the two-crate fixture shows, and it keeps the
+/// idle footprint to a single rustc-loaded process; a parallel build
+/// opens more connections and the daemon spawns those on demand.
+pub const DAEMON_POOL: usize = 1;
 
 /// How long a daemon with no connection exits after. Long enough that a
 /// human's edit-build-edit loop keeps its warm stack, short enough that
