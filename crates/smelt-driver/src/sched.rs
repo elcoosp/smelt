@@ -2352,6 +2352,7 @@ fn fe_job(pass: &BuildPass<'_>, position: usize) -> Pending {
     let rmeta = rmeta_of(&rlib);
     let dep_pairs = dep_pairs_of(pass, position);
     let mut args = rustc_args(unit, primary, &dep_pairs, pass.out_dir, "link,metadata");
+    args.push(crate::pool::remap_prefix_arg(&pass.request.root));
     args.extend(link_search_args(pass, pass.slice_units[position]));
     args.extend(disambiguation_args(&disambiguator));
     args.extend(pass.request.flags.iter().cloned());
@@ -2422,6 +2423,7 @@ fn cg_job(pass: &BuildPass<'_>, position: usize) -> Pending {
     };
     let dep_pairs = dep_pairs_of(pass, position);
     let mut args = rustc_args(unit, primary, &dep_pairs, pass.out_dir, emit);
+    args.push(crate::pool::remap_prefix_arg(&pass.request.root));
     args.extend(script_cfg_args(pass, graph_index));
     args.extend(link_search_args(pass, graph_index));
     args.extend(disambiguation_args(&disambiguator));

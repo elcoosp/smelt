@@ -3076,6 +3076,16 @@ fn visit(units: &[Unit], index: usize, done: &mut [bool], order: &mut Vec<usize>
 /// key's feature fold matches the compile it names. The source rides under
 /// its canonical name — the compile's inputs are the arena's records,
 /// never the checkout's disk paths.
+/// The path-remap flag every unit compile carries (W102): rustc embeds the
+/// absolute source paths of the crate in the metadata's source-file table,
+/// so the same tree compiled from two checkouts would hash differently
+/// (the W87 probe's \`deps\` finding). Remapping the checkout root to one
+/// stable token makes the emitted bytes — and therefore the \`deps\` read
+/// key — independent of where the tree sits.
+pub(crate) fn remap_prefix_arg(root: &Path) -> String {
+    format!("--remap-path-prefix={}=/smelt", root.display())
+}
+
 pub(crate) fn rustc_args(
     unit: &Unit,
     source: &Path,
