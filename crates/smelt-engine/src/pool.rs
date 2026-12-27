@@ -27,9 +27,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::{BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -107,8 +108,11 @@ pub(crate) type HarvestedUnit = (UnitOutcome, UnitRecord, Option<(PathBuf, Key)>
 /// ([`Pool::spawn_worker`]) so the coordinator's dispatch loop never
 /// blocks on one worker while another finishes.
 struct WorkerProc {
-    child: Child,
-    stdin: ChildStdin,
+    /// The process this slot spawned, when it owns one. A daemon-served
+    /// worker (W108) is the daemon's child: closing `stdin` ends it, and
+    /// the daemon reaps it.
+    child: Option<Child>,
+    stdin: Box<dyn Write + Send>,
     /// Which spawn generation this process belongs to. Outcomes from a
     /// retired worker carry its epoch and are dropped — never attributed
     /// to the job that replaced it (§2.3.2: a dead worker's partial
@@ -318,11 +322,17 @@ impl Pool {
                 if write_request(&mut worker.stdin, &Request::Quit).is_ok() {
                     let _ = worker.stdin.flush();
                 }
-                let _ = worker.child.wait();
+                end_worker(&mut worker);
             }
         }
         for handle in self.reader.drain(..).flatten() {
             let _ = handle.join();
+        }
+        // The build is over: leave the root a warm daemon behind for the
+        // next invocation (W108). It settles in the background, so this
+        // build pays nothing for it.
+        if !crate::daemon::reachable(&crate::daemon::socket_path(&self.arena)) {
+            start_daemon(&self.driver, &self.arena, &self.incremental);
         }
         Ok(())
     }
@@ -415,8 +425,7 @@ impl Pool {
 
     pub(crate) fn retire(&mut self, slot: usize) {
         if let Some(mut worker) = self.slots[slot].take() {
-            let _ = worker.child.kill();
-            let _ = worker.child.wait();
+            end_worker(&mut worker);
         }
         self.ran[slot] = false;
     }
@@ -430,20 +439,25 @@ type SpawnWave = (
     Result<(WorkerProc, JoinHandle<()>), DriverError>,
 );
 
-/// Spawn one `smelt-driver worker` process: the child, the §2.3.1
-/// handshake, and the outcome-reading thread. Every caller pays the
-/// sysroot dylib load here, which is why [`Pool::prewarm`] runs several of
-/// these on their own threads (W107).
-fn spawn_worker_process(
+/// End one worker: kill the process when this slot owns it (a
+/// daemon-served worker ends when its socket closes and the daemon reaps
+/// it).
+fn end_worker(worker: &mut WorkerProc) {
+    if let Some(child) = worker.child.as_mut() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Spawn one `smelt-driver worker` process and take its pipes: the
+/// request side and the outcome reader. The daemon's own pool and the
+/// pool's direct path share this edge.
+pub(crate) fn spawn_worker_child(
     driver: &Path,
     arena: &Path,
     incremental: &Path,
     class: Class,
-    slot: usize,
-    epoch: u64,
-    sender: Sender<(usize, u64, std::io::Result<Outcome>)>,
-) -> Result<(WorkerProc, JoinHandle<()>), DriverError> {
-    let spawn_started = std::time::Instant::now();
+) -> std::io::Result<(Child, ChildStdin, BufReader<ChildStdout>)> {
     let mut spawn = Command::new(driver);
     spawn
         .arg("worker")
@@ -479,20 +493,93 @@ fn spawn_worker_process(
         #[cfg(not(target_os = "macos"))]
         spawn.env("LD_LIBRARY_PATH", loader_path("LD_LIBRARY_PATH", &libdir));
     }
-    let mut child = spawn
-        .spawn()
-        .map_err(|error| io_error("the worker process failed to spawn", &error))?;
+    let mut child = spawn.spawn()?;
     let stdin = child
         .stdin
         .take()
-        .ok_or_else(|| DriverError::Io("the worker's stdin was closed".to_owned()))?;
+        .ok_or_else(|| std::io::Error::other("the worker's stdin was closed"))?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| DriverError::Io("the worker's stdout was closed".to_owned()))?;
+        .ok_or_else(|| std::io::Error::other("the worker's stdout was closed"))?;
+    Ok((child, stdin, BufReader::new(stdout)))
+}
+
+/// Start the root's worker daemon in the background: the CLI host when it
+/// named itself (`SMELT_DAEMON_BINARY`), the driver otherwise. The daemon
+/// warms a stack of never-used workers while the caller carries on, so
+/// the next invocation finds one ready (W108).
+fn start_daemon(driver: &Path, arena: &Path, incremental: &Path) {
+    let socket = crate::daemon::socket_path(arena);
+    if let Some(parent) = socket.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let host =
+        std::env::var_os("SMELT_DAEMON_BINARY").map_or_else(|| driver.to_path_buf(), PathBuf::from);
+    let mut start = Command::new(&host);
+    start
+        .arg("daemon")
+        .arg(driver)
+        .arg(arena)
+        .arg(incremental)
+        .arg(&socket)
+        .arg(crate::daemon::DAEMON_POOL.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(libdir) = sysroot_libdir() {
+        #[cfg(target_os = "macos")]
+        start.env(
+            "DYLD_LIBRARY_PATH",
+            loader_path("DYLD_LIBRARY_PATH", &libdir),
+        );
+        #[cfg(not(target_os = "macos"))]
+        start.env("LD_LIBRARY_PATH", loader_path("LD_LIBRARY_PATH", &libdir));
+    }
+    // Detached: it outlives this invocation, and a losing racer exits on
+    // its own bind failure.
+    let _ = start.spawn();
+}
+
+/// The root's daemon connection, when one is already listening. A miss
+/// returns `None` and the caller spawns a worker process itself: waiting
+/// for a daemon to come up would charge a cold root for a stack it will
+/// not use twice (the daemon starts when the build ends instead).
+fn daemon_stream(arena: &Path) -> Option<UnixStream> {
+    UnixStream::connect(crate::daemon::socket_path(arena)).ok()
+}
+
+/// Attach one worker to this slot: the daemon's hand-off when it is
+/// reachable, the direct process spawn otherwise.
+fn spawn_worker_process(
+    driver: &Path,
+    arena: &Path,
+    incremental: &Path,
+    class: Class,
+    slot: usize,
+    epoch: u64,
+    sender: Sender<(usize, u64, std::io::Result<Outcome>)>,
+) -> Result<(WorkerProc, JoinHandle<()>), DriverError> {
+    let spawn_started = std::time::Instant::now();
+    let (stdin, child, outcome): (
+        Box<dyn Write + Send>,
+        Option<Child>,
+        Box<dyn BufRead + Send>,
+    ) = if let Some(stream) = daemon_stream(arena) {
+        let answer = stream
+            .try_clone()
+            .map_err(|error| io_error("the worker daemon's socket failed to split", &error))?;
+        (Box::new(stream), None, Box::new(BufReader::new(answer)))
+    } else {
+        let (child, stdin, outcome) = spawn_worker_child(driver, arena, incremental, class)
+            .map_err(|error| io_error("the worker process failed to spawn", &error))?;
+        (Box::new(stdin), Some(child), Box::new(outcome))
+    };
     // §2.3.1: the protocol version is handshaken before the first
     // request, so a version mismatch fails at spawn, never mid-job.
-    let mut buffered = BufReader::new(stdout);
+    let mut buffered = outcome;
     read_handshake(&mut buffered)
         .map_err(|error| io_error("the worker's protocol version disagrees", &error))?;
     // The outcome side drains on its own thread: the coordinator's

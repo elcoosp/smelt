@@ -1,0 +1,233 @@
+//! The resident worker daemon (W108): the pool's workers, kept alive
+//! between `smelt` invocations.
+//!
+//! Every `smelt-driver worker` process pays the sysroot dylib load at
+//! exec (~21 ms measured on this host), and §2.3.1's process-global
+//! backend registry means every plugin attempt needs a process that has
+//! run no session — so a build that streams units through fresh workers
+//! pays that load once per unit. The daemon holds a small stack of
+//! pre-spawned, never-used workers and hands one to each connection: the
+//! client speaks the worker protocol straight over the socket, the
+//! daemon relays the bytes to the worker's pipes, and replaces the used
+//! worker behind it.
+//!
+//! Lifecycle: one daemon per root, its socket beside the arena
+//! (`<root>/target/smelt/daemon.sock`), started on demand by the pool
+//! and never by the user. It exits when its socket is gone (the root was
+//! cleaned) or after [`DaemonSpec::idle`] without a connection, so a
+//! scratch root that the test suite deletes takes its daemon with it.
+
+use std::io::BufReader;
+use std::net::Shutdown;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::pool::spawn_worker_child;
+use crate::proto::{read_handshake, write_handshake};
+use smelt_cas::Class;
+
+/// The daemon's socket for one root: in the system temp dir, named by the
+/// root's arena path, so a copied tree never inherits another root's
+/// daemon and no socket file sits inside the project.
+#[must_use]
+pub fn socket_path(arena: &Path) -> PathBuf {
+    let key = smelt_cas::Key::of(arena.as_os_str().as_bytes()).to_string();
+    let short: String = key.chars().take(16).collect();
+    std::env::temp_dir()
+        .join("smelt-daemons")
+        .join(format!("{short}.sock"))
+}
+
+/// How many never-used workers a daemon keeps ready. The two-crate
+/// fixture dispatches one unit at a time; a parallel build opens more
+/// connections and the daemon spawns those on demand.
+pub const DAEMON_POOL: usize = 2;
+
+/// How long a daemon with no connection exits after. Long enough that a
+/// human's edit-build-edit loop keeps its warm stack, short enough that
+/// an abandoned root leaves nothing running for long.
+pub const DAEMON_IDLE: Duration = Duration::from_secs(120);
+
+/// What the daemon serves: the driver binary it spawns workers from, the
+/// per-root arena and incremental directory those workers take, the
+/// socket it listens on, how many fresh workers it keeps ready and when
+/// it gives up.
+#[derive(Clone, Debug)]
+pub struct DaemonSpec {
+    /// The `smelt-driver` binary the workers are spawned from.
+    pub driver: PathBuf,
+    /// The root's arena (`<root>/target/smelt/arena.cas`).
+    pub arena: PathBuf,
+    /// The root's incremental directory.
+    pub incremental: PathBuf,
+    /// The socket the client connects to.
+    pub socket: PathBuf,
+    /// How many never-used workers stay ready.
+    pub pool: usize,
+    /// The idle budget: no connection for this long and the daemon exits.
+    pub idle: Duration,
+}
+
+/// One pre-spawned worker the daemon holds: the process, its request
+/// pipe, and the reader already past the §2.3.1 handshake.
+struct FreshWorker {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    outcome: BufReader<std::process::ChildStdout>,
+}
+
+/// Spawn one worker for the daemon: the child, the handshake consumed,
+/// and the pipes ready.
+fn fresh_worker(spec: &DaemonSpec) -> std::io::Result<FreshWorker> {
+    let (child, stdin, mut outcome) =
+        spawn_worker_child(&spec.driver, &spec.arena, &spec.incremental, Class::P)?;
+    read_handshake(&mut outcome)?;
+    Ok(FreshWorker {
+        child,
+        stdin,
+        outcome,
+    })
+}
+
+/// Serve the daemon loop until the socket is gone or the idle budget
+/// runs out.
+///
+/// # Errors
+///
+/// Returns the listener's IO failure (the socket cannot be bound, or the
+/// listener died underneath the loop).
+pub fn serve(spec: &DaemonSpec) -> std::io::Result<()> {
+    if let Some(parent) = spec.socket.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if spec.socket.exists() {
+        let _ = std::fs::remove_file(&spec.socket);
+    }
+    let listener = UnixListener::bind(&spec.socket)?;
+    let pool: Arc<Mutex<Vec<FreshWorker>>> = Arc::new(Mutex::new(Vec::new()));
+    // The stack fills on its own threads: every worker pays the sysroot
+    // dylib load, and the first client waits for its hand-over.
+    let ready: Vec<FreshWorker> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..spec.pool.max(1))
+            .map(|_| scope.spawn(|| fresh_worker(spec).ok()))
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok().flatten())
+            .collect()
+    });
+    if let Ok(mut guard) = pool.lock() {
+        guard.extend(ready);
+    }
+    // The idle watchdog: a daemon whose root was cleaned (its socket
+    // file is gone) or that nobody has talked to for the idle budget
+    // leaves — the workers it holds see their pipes close and exit.
+    let last = Arc::new(Mutex::new(Instant::now()));
+    {
+        let last = Arc::clone(&last);
+        let spec = spec.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let idle = last.lock().map_or(Duration::ZERO, |at| at.elapsed());
+                let root_gone = spec.arena.parent().is_none_or(|dir| !dir.exists());
+                if idle >= spec.idle || root_gone || !spec.socket.exists() {
+                    let _ = std::fs::remove_file(&spec.socket);
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
+    // Blocking accept: the connection is the client's handshake, and a
+    // polled listener would put its sleep on the handshake's path.
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else {
+            continue;
+        };
+        if let Ok(mut at) = last.lock() {
+            *at = Instant::now();
+        }
+        let pool = Arc::clone(&pool);
+        let spec = spec.clone();
+        std::thread::spawn(move || {
+            serve_connection(stream, &pool, &spec);
+        });
+    }
+    Ok(())
+}
+
+/// Hand one worker to one connection: write the client's handshake,
+/// relay both directions until either side closes, then retire the used
+/// worker (it has run a session — §2.3.1 retires it either way) and
+/// refill the stack behind it.
+fn serve_connection(stream: UnixStream, pool: &Arc<Mutex<Vec<FreshWorker>>>, spec: &DaemonSpec) {
+    let taken = pool.lock().ok().and_then(|mut guard| {
+        let n = guard.len();
+        let w = guard.pop();
+        eprintln!("DAEMON pop from {n}");
+        w
+    });
+    let Some(worker) = taken.or_else(|| fresh_worker(spec).ok()) else {
+        return;
+    };
+    let FreshWorker {
+        mut child,
+        stdin,
+        outcome,
+    } = worker;
+    let Ok(mut answer) = stream.try_clone() else {
+        end_child(&mut child);
+        return;
+    };
+    if write_handshake(&mut answer).is_err() {
+        end_child(&mut child);
+        return;
+    }
+    // The client's requests flow into the worker's stdin, its outcomes
+    // back out: the daemon only moves bytes, so the framing stays the
+    // protocol the worker and the pool already speak.
+    let mut request = stream;
+    let mut worker_in = stdin;
+    let pump = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut request, &mut worker_in);
+    });
+    let mut outcomes = outcome;
+    let _ = std::io::copy(&mut outcomes, &mut answer);
+    // The client reads outcomes until EOF: the write side closes here,
+    // the same EOF the worker's own pipe would give it.
+    let _ = answer.shutdown(Shutdown::Write);
+    let _ = pump.join();
+    end_child(&mut child);
+    match fresh_worker(spec) {
+        Err(error) => eprintln!("DAEMON refill failed: {error}"),
+        Ok(fresh) => {
+            if let Ok(mut guard) = pool.lock() {
+                if guard.len() < spec.pool.max(1) {
+                    guard.push(fresh);
+                } else {
+                    retire(fresh);
+                }
+            }
+        }
+    }
+}
+
+/// End a worker process and reap it.
+fn end_child(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// End a worker the daemon no longer hands out.
+fn retire(mut worker: FreshWorker) {
+    end_child(&mut worker.child);
+}
+
+/// Whether a daemon is listening on `socket` right now.
+#[must_use]
+pub fn reachable(socket: &std::path::Path) -> bool {
+    UnixStream::connect(socket).is_ok()
+}

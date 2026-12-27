@@ -9,6 +9,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Write as _;
+use std::path::PathBuf;
 
 use smelt::build;
 use smelt::clean;
@@ -36,8 +37,51 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("fork-server") {
         std::process::exit(smelt::fork_server::serve_process());
     }
+    // The W108 worker daemon (`smelt daemon <driver> <arena> <incremental>
+    // <socket> <pool>`): the pool starts it on demand. It hosts the
+    // pre-spawned worker stack and links no rustc dylib itself, so its own
+    // exec is the CLI's ~6 ms rather than the driver's ~21 ms.
+    if std::env::args().nth(1).as_deref() == Some("daemon") {
+        std::process::exit(serve_daemon());
+    }
+    // The pool may start the daemon host from inside a build; naming this
+    // binary is what keeps that host rustc-free.
+    if let Ok(exe) = std::env::current_exe() {
+        // SAFETY: this runs first in `main`, before any thread exists, so
+        // no other thread can race the environment read.
+        unsafe {
+            std::env::set_var("SMELT_DAEMON_BINARY", exe);
+        }
+    }
     let argv: Vec<OsString> = std::env::args_os().collect();
     std::process::exit(dispatch(&argv));
+}
+
+/// The `smelt daemon` mode's argv: the driver the workers come from, the
+/// arena and incremental directory they take, the socket, the stack size.
+fn serve_daemon() -> i32 {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let [driver, arena, incremental, socket, pool] = args.as_slice() else {
+        eprintln!(
+            "smelt daemon: usage: smelt daemon <driver> <arena> <incremental> <socket> <pool>"
+        );
+        return 2;
+    };
+    let spec = smelt_engine::daemon::DaemonSpec {
+        driver: PathBuf::from(driver),
+        arena: PathBuf::from(arena),
+        incremental: PathBuf::from(incremental),
+        socket: PathBuf::from(socket),
+        pool: pool.parse().unwrap_or(smelt_engine::daemon::DAEMON_POOL),
+        idle: smelt_engine::daemon::DAEMON_IDLE,
+    };
+    match smelt_engine::daemon::serve(&spec) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("smelt daemon: {error}");
+            1
+        }
+    }
 }
 
 /// The whole coordinator edge: parse → dispatch → exit code. Usage mistakes

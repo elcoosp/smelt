@@ -60,6 +60,7 @@
 //! [`trace_file`]: crate::trace_file
 
 pub mod build_script;
+pub mod daemon;
 pub mod native;
 pub mod pool;
 pub mod proc_macro;
