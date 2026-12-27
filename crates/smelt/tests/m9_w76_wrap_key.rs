@@ -6,17 +6,6 @@
 //! must miss; an unchanged invocation must hit and a missing `-L` directory
 //! must be keyed by a marker without failing.
 
-// The load-bearing `extern crate` block every target that links
-// `smelt_driver` must declare (see `crates/smelt/src/main.rs`).
-#![feature(rustc_private)]
-
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
-
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

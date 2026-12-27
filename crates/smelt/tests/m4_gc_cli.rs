@@ -23,18 +23,6 @@
 //! `smelt gc` reaps, and the lease root that protects it is exactly the
 //! INV-10 control.
 
-// The load-bearing `extern crate` block every target that links
-// `smelt_driver` must declare (see `crates/smelt/src/main.rs`): this test
-// binary links the driver's rustc sysroot dylibs through the `smelt` lib.
-#![feature(rustc_private)]
-
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -42,7 +30,7 @@ use std::time::Duration;
 
 use smelt::gc::{self, GcLimits};
 use smelt_cas::{FileStore, Key, Lease, Store};
-use smelt_driver::generation_certificate;
+use smelt_engine::generation_certificate;
 
 /// Copy the checked-in CORPUS-2 fixture into a scratch workspace: builds
 /// write `target/`, and the source fixture must stay pristine.
@@ -145,7 +133,7 @@ fn gc_collects_superseded_generations_and_keeps_the_answer_of_record() {
         "the answer of record survives collection"
     );
     assert!(
-        serves(&root, &smelt_driver::generation_certificate_key(&root)),
+        serves(&root, &smelt_engine::generation_certificate_key(&root)),
         "the certificate pointer survives collection (the no-op path probes it)"
     );
     let _ = fs::remove_dir_all(&root);

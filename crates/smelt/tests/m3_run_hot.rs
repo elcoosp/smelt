@@ -25,18 +25,6 @@
 //! non-Linux backend is the honest history-lost stub), so the watcher-
 //! driven test is the Linux lane's; the DST control runs everywhere.
 
-// The load-bearing `extern crate` block every target that links
-// `smelt_driver` must declare (see `crates/smelt/src/main.rs`): this test
-// binary links the driver's rustc sysroot dylibs through the `smelt` lib.
-#![feature(rustc_private)]
-
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
-
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::path::{Path, PathBuf};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

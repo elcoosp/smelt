@@ -32,21 +32,13 @@
 //! member once and reaches BOTH macros and the consumer (the ledger's dep
 //! identity moved for every macro that folded it).
 
-#![feature(rustc_private)]
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use smelt::json::JsonValue;
 use smelt_cas::{FileStore, Store};
-use smelt_driver::{
+use smelt_engine::{
     BuildRequest, ClosureMemberRun, MacroDepPrior, ProcMacroOutcome, ProcMacroPrior,
     macro_dep_prior_key, proc_macro_prior_key, run_build,
 };
@@ -306,7 +298,7 @@ fn dep_prior_of(dir: &Path) -> MacroDepPrior {
 
 /// One macro's run row from the report, keyed by package (the report's
 /// proc-macro rows are the pre-pass's per-crate answers).
-fn macro_row<'a>(report: &'a smelt_driver::BuildReport, package: &str) -> &'a ProcMacroOutcome {
+fn macro_row<'a>(report: &'a smelt_engine::BuildReport, package: &str) -> &'a ProcMacroOutcome {
     report
         .proc_macros
         .iter()

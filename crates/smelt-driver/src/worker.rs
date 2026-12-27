@@ -94,8 +94,10 @@ fn apply_qos() {
     }
 }
 
-use crate::proto::{Job, Outcome, Report, Request, read_request, write_handshake, write_outcome};
 use crate::vfs::{RamVfs, materialize};
+use smelt_engine::proto::{
+    Job, Outcome, Report, Request, read_request, write_handshake, write_outcome,
+};
 
 /// Apply the per-job environment (§3.2 W32) the coordinator sent for this
 /// session: set every name in `job.env`, and remove every name a previous

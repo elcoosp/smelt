@@ -2,20 +2,9 @@
 //! the `smelt` library (`cli`, `du`, `build`, `why`) so the binary stays a
 //! thin edge and the acceptance tests can drive the same surface both ways.
 //!
-//! The `extern crate` block below is load-bearing: every binary that links
-//! `smelt_driver` (whose worker drives the rustc private crates) must
-//! declare those sysroot dylibs itself, or the link fails with "cannot
-//! satisfy dependencies so `std` only shows up once". See
-//! `crates/smelt-driver/src/main.rs` for the full note.
-
-#![feature(rustc_private)]
-
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
+//! The binary links no rustc private crate (W105): the coordinator engine
+//! (`smelt-engine`) speaks to the worker processes over a pipe, so a
+//! `smelt` invocation loads no sysroot dylib at start-up.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -37,7 +26,7 @@ use smelt::verify;
 use smelt::watch;
 use smelt::why;
 use smelt::wrap;
-use smelt_driver::DriverError;
+use smelt_engine::DriverError;
 
 fn main() {
     // The §1.4 fork-server mode (`smelt fork-server`): the resident

@@ -23,18 +23,6 @@
 //! back and validates, so `cargo test --benches` is green only when the
 //! schema still has teeth.
 
-// The load-bearing `extern crate` block every target that links
-// `smelt_driver` must declare (see `crates/smelt/src/main.rs`): this bench
-// binary links the driver's rustc sysroot dylibs through the `smelt` lib.
-#![feature(rustc_private)]
-
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
-
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -42,7 +30,7 @@ use std::time::Instant;
 use smelt::du::DuReport;
 use smelt::json::{JsonValue, SCHEMA_TEXT, Schema, build_object, du_object, why_object};
 use smelt_cas::{Group, Key, ReadList, Usage, explain};
-use smelt_driver::{BuildReport, SchedTrace, UnitOutcome, UnitWhy, WhySummary};
+use smelt_engine::{BuildReport, SchedTrace, UnitOutcome, UnitWhy, WhySummary};
 
 /// The `du` object's scale: a 100,000-file tree's accounting.
 const DU_FILES: u64 = 100_000;

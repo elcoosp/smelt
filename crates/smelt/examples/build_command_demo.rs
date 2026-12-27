@@ -6,7 +6,7 @@
 //! >    CONTENT (never run cargo) …
 //! >  3. Schedule FE/CG (§2.3.6) across the pool …"
 //!
-//! The engine is `smelt_driver::run_build`; this example walks the command
+//! The engine is `smelt_engine::run_build`; this example walks the command
 //! layer around it (`smelt::build::run_at` / `run_json_at`) over a scratch
 //! copy of the CORPUS-2 fixture through real worker processes: the cold
 //! build rebuilds both units, the second build answers `already built`
@@ -20,18 +20,6 @@
 //! ```sh
 //! cargo run -p smelt --example build_command_demo [--json]
 //! ```
-
-// The load-bearing `extern crate` block every target that links
-// `smelt_driver` must declare (see `crates/smelt/src/main.rs`): this example
-// binary links the driver's rustc sysroot dylibs through the `smelt` lib.
-#![feature(rustc_private)]
-
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
 
 use std::path::{Path, PathBuf};
 

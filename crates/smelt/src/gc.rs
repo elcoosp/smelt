@@ -44,7 +44,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use smelt_cas::{Error, FileStore, Lease, LeaseScan, Retired, Store, reap};
 use smelt_cas::{scan as lease_scan, unify as lease_unify};
-use smelt_driver::{Certificate, DriverError, generation_certificate, generation_certificate_key};
+use smelt_engine::{Certificate, DriverError, generation_certificate, generation_certificate_key};
 
 /// The grace period a retired segment waits before its unlink (§7 D-05:
 /// "60 s default").

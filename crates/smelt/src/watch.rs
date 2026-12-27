@@ -26,7 +26,7 @@
 //! watcher (§2.1's inotify and, since W29, kqueue legs) delivers the saves;
 //! each save bumps the in-RAM generation counter and maps through the
 //! table (2a); the edited crate's front-end session runs on a real idle
-//! `smelt-driver worker` process — `smelt_driver::speculate_unit`, the
+//! `smelt-driver worker` process — `smelt_engine::speculate_unit`, the
 //! stock FE attempt whose four stages are exactly the plan's "re-outline +
 //! re-parse + re-typeck + MIR-lower" (2b). Its record commits into the
 //! records store under the cas core's [`speculation_key`], and a build
@@ -64,7 +64,7 @@ use smelt_cas::{
     Error as CasError, FileStore, SPECULATE_STEPS, SpecOp, SpecReport, Store, SweepFile, Tag,
     Watcher, drive_sweep, speculation_key,
 };
-use smelt_driver::{BuildRequest, SpeculationOutcome, UnitOutcome, speculate_unit};
+use smelt_engine::{BuildRequest, SpeculationOutcome, UnitOutcome, speculate_unit};
 
 use crate::gc::LeaseGuard;
 
@@ -152,8 +152,8 @@ impl From<CasError> for WatchError {
     }
 }
 
-impl From<smelt_driver::DriverError> for WatchError {
-    fn from(error: smelt_driver::DriverError) -> Self {
+impl From<smelt_engine::DriverError> for WatchError {
+    fn from(error: smelt_engine::DriverError) -> Self {
         Self::Driver(error.to_string())
     }
 }

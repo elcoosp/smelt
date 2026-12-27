@@ -7,7 +7,7 @@
 //! >    target).
 //! >  3. schedule FE/CG DAG (§2.3) across the worker pool …"
 //!
-//! The engine is `smelt_driver::run_build` (§1.4 steps 1–6 through the
+//! The engine is `smelt_engine::run_build` (§1.4 steps 1–6 through the
 //! worker pool); this module is the command around it: it resolves the
 //! working directory, sizes the pool from the machine, and renders the
 //! report. The no-op path is real here: when the stored generation's
@@ -50,7 +50,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use smelt_driver::{BuildReport, BuildRequest, DriverError, UnitOutcome};
+use smelt_engine::{BuildReport, BuildRequest, DriverError, UnitOutcome};
 
 /// Run `smelt build` over the working directory and render its report.
 ///
@@ -210,7 +210,7 @@ fn execute_at(root: &Path, no_plugin: bool) -> Result<(BuildReport, String), Dri
         profile: smelt_cas::Profile::Dev,
         stock_demand: false,
     };
-    let report = smelt_driver::run_build(&request)?;
+    let report = smelt_engine::run_build(&request)?;
     // §2.2.6: the command leases its answer at answer time; the guard's
     // drop at exit removes the file. A lease failure is reported — gc
     // trusts the scan, so the protocol may not fail silently.

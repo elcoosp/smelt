@@ -43,7 +43,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use smelt_cas::{Group, Profile};
-use smelt_driver::{BuildReport, UnitOutcome, UnitWhy, WhySummary};
+use smelt_engine::{BuildReport, UnitOutcome, UnitWhy, WhySummary};
 
 use crate::clean::CleanOutcome;
 use crate::doctor::DoctorReport;

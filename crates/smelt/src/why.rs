@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use smelt_cas::Group;
-use smelt_driver::{DriverError, WhySummary, run_why};
+use smelt_engine::{DriverError, WhySummary, run_why};
 
 /// Run `smelt why [package]` over the working directory and render the
 /// recorded diff.

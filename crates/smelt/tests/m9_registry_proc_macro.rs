@@ -25,14 +25,6 @@
 //! oracle over the REAL recorded ledger the build wrote, with one read
 //! dropped from the key — the stale-expansion detector fires.
 
-#![feature(rustc_private)]
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -41,7 +33,7 @@ use smelt::json::JsonValue;
 use smelt_cas::{
     FileStore, Group, Key, ReadList, SandboxOp, SandboxViolation, Store, drive_sandbox,
 };
-use smelt_driver::{BuildRequest, ProcMacroPrior, checkout_key, proc_macro_prior_key, run_build};
+use smelt_engine::{BuildRequest, ProcMacroPrior, checkout_key, proc_macro_prior_key, run_build};
 
 /// The macro crate's manifest, as the registry cache extracts it: the
 /// `[lib] proc-macro = true` declaration the recognition keys on, edition

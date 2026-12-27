@@ -1114,3 +1114,25 @@ landed.
 
 - **W103**: `scripts/identity-probe.py` hashes `target/smelt/out/*.rmeta` in both checkouts and reports the artifact when the two digests disagree — the `deps` read key is the hash of those bytes, so a path leak would move it even when every recorded key matches. Test: `crates/xtask/tests/m9_w103_identity_probe_rmeta.rs` (a fake smelt with stable keys and path-bearing metadata fails the probe and names `artifact:rmeta:libliba.rmeta`).
 - **W104**: `crates/smelt/tests/m9_w104_cross_root_identity.rs` drives the real CLI from two roots that differ in depth and asserts the two `output_key` sets match and the `.rmeta` artifacts are byte-identical.
+
+### W105 — the CLI no longer loads the rustc dylibs (2026-12-27)
+
+The `smelt` binary linked `smelt-driver`, whose worker side links the sysroot's rustc private crates, so every
+invocation paid the dylib load before doing anything: `smelt --version` measured 15–21 ms on this host against
+whizzler's 5–10 ms, and on a warm no-op build (27.5 ms wall, ~7.5 ms of traced phases) that start-up was the
+majority of the number.
+
+- New crate `crates/smelt-engine` owns the rustc-free coordinator side — `pool`, `sched`, `proto`, `build_script`,
+  `native`, `proc_macro`, `speculate`, `trace_file` and the re-exported API. `smelt-driver` keeps only the pieces
+  that link the sysroot (`worker`, `vfs`, `metadata`) plus its binary, and re-exports `smelt-engine` wholesale, so
+  the acceptance suites, benches and `xtask` keep their `smelt_driver::` paths.
+- `crates/smelt` depends on `smelt-engine`; the `#![feature(rustc_private)]` + `extern crate rustc_*` blocks are gone
+  from its 48 targets (the link they carried is no longer there to satisfy).
+- `otool -L target/release/smelt` lists `/usr/lib/libiconv.2.dylib`, `/usr/lib/libSystem.B.dylib` and nothing else:
+  no `librustc_driver`, no `libLLVM`. The worker still links them — it is the process that drives rustc.
+- `smelt --version` (release, 7 runs): **15–21 ms → 6–7 ms**.
+
+Honest caveats: the host was heavily loaded (load average 16–19, other agents' test runs) for the comparator rerun,
+so its absolute numbers read ~2× the W101 table and are not comparable row-for-row; the start-up figure above is the
+same short measurement as the W101 one and is the clean signal. The comparator table is re-measured when the host is
+quiet.
