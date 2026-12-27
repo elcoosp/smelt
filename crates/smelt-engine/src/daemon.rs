@@ -22,6 +22,7 @@ use std::net::Shutdown;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -130,16 +131,20 @@ pub fn serve(spec: &DaemonSpec) -> std::io::Result<()> {
     // The idle watchdog: a daemon whose root was cleaned (its socket
     // file is gone) or that nobody has talked to for the idle budget
     // leaves — the workers it holds see their pipes close and exit.
+    // A live connection is never idle, however long its session runs.
     let last = Arc::new(Mutex::new(Instant::now()));
+    let active = Arc::new(AtomicUsize::new(0));
     {
         let last = Arc::clone(&last);
+        let active = Arc::clone(&active);
         let spec = spec.clone();
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let idle = last.lock().map_or(Duration::ZERO, |at| at.elapsed());
                 let root_gone = spec.arena.parent().is_none_or(|dir| !dir.exists());
-                if idle >= spec.idle || root_gone || !spec.socket.exists() {
+                let serving = active.load(Ordering::Relaxed) > 0;
+                if !serving && (idle >= spec.idle || root_gone || !spec.socket.exists()) {
                     let _ = std::fs::remove_file(&spec.socket);
                     std::process::exit(0);
                 }
@@ -157,8 +162,11 @@ pub fn serve(spec: &DaemonSpec) -> std::io::Result<()> {
         }
         let pool = Arc::clone(&pool);
         let spec = spec.clone();
+        let active = Arc::clone(&active);
+        active.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
             serve_connection(stream, &pool, &spec);
+            active.fetch_sub(1, Ordering::Relaxed);
         });
     }
     Ok(())
@@ -169,12 +177,7 @@ pub fn serve(spec: &DaemonSpec) -> std::io::Result<()> {
 /// worker (it has run a session — §2.3.1 retires it either way) and
 /// refill the stack behind it.
 fn serve_connection(stream: UnixStream, pool: &Arc<Mutex<Vec<FreshWorker>>>, spec: &DaemonSpec) {
-    let taken = pool.lock().ok().and_then(|mut guard| {
-        let n = guard.len();
-        let w = guard.pop();
-        eprintln!("DAEMON pop from {n}");
-        w
-    });
+    let taken = pool.lock().ok().and_then(|mut guard| guard.pop());
     let Some(worker) = taken.or_else(|| fresh_worker(spec).ok()) else {
         return;
     };
@@ -206,16 +209,13 @@ fn serve_connection(stream: UnixStream, pool: &Arc<Mutex<Vec<FreshWorker>>>, spe
     let _ = answer.shutdown(Shutdown::Write);
     let _ = pump.join();
     end_child(&mut child);
-    match fresh_worker(spec) {
-        Err(error) => eprintln!("DAEMON refill failed: {error}"),
-        Ok(fresh) => {
-            if let Ok(mut guard) = pool.lock() {
-                if guard.len() < spec.pool.max(1) {
-                    guard.push(fresh);
-                } else {
-                    retire(fresh);
-                }
-            }
+    if let Ok(fresh) = fresh_worker(spec)
+        && let Ok(mut guard) = pool.lock()
+    {
+        if guard.len() < spec.pool.max(1) {
+            guard.push(fresh);
+        } else {
+            retire(fresh);
         }
     }
 }
