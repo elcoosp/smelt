@@ -1077,3 +1077,25 @@ hour without starting:
 - **W99 — `scripts/compare-engines.py --markdown FILE`**: writes the comparison table to a file while stdout keeps its own answer (text or `--json`); the table names every measured column and carries a row per engine including not-installed/failed ones. Tests: `m9_w99_compare_markdown` (1).
 
 Honest not-run list for this wave: the W97 reader was exercised on a fixture trace of the documented shape, not on a fresh `SMELT_TRACE` file from a real build; live CI for the four new tests; REF-MAC / D-09 and the other launch-class rows unchanged.
+
+## W101 — the warm build was shelling out to cargo (2026-12-27)
+
+`smelt build` called `cargo build -p smelt-codegen` (and `-p smelt-driver --bin smelt-driver`) on EVERY invocation
+before doing anything (`plugin_dylib()` / `driver_binary()` in `crates/smelt/src/run.rs`). On a warm no-op that cargo
+invocation was the dominant cost: the traced phases of a warm two-crate build summed to ~7.5 ms while the wall was
+~150–250 ms. Both now skip the cargo build when the artifact exists and no file under the crate's `src/` is newer
+(`artifact_is_fresh`), and `scripts/compare-engines.py` prefers `target/release/smelt` over the debug binary
+(`--version`: 37 ms debug vs 12 ms release).
+
+Measured with `--reps 3 --warmups 1` on this host over `two_crate` (release smelt):
+
+| engine | cold (ms) | warm no-op | one-body edit | test no-op |
+|---|---|---|---|---|
+| cargo | 359.4 | 42.8 | 311.6 | 61.1 |
+| kache | 363.4 | 63.6 | 295.7 | 35.2 |
+| whizzler | 60.7 | 17.7 | 48.6 | 17.8 |
+| smelt | 115.9 | 27.5 | 112.0 | 109.5 |
+
+Before the change the same table read smelt cold 882.8 / warm 251.1 / edit 900.0 / test-noop 851.8 (debug binary,
+cargo invocation per build). Honest caveats: the fixture is two tiny crates, the host is a shared dev Mac, and
+`test-noop` still pays the stock re-invocation the W100 harness link requires.

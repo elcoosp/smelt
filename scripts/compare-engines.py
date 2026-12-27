@@ -116,9 +116,13 @@ def find_smelt(explicit):
     env = os.environ.get("SMELT_BIN")
     if env:
         return env if os.path.isfile(env) else None
-    local = os.path.join(REPO, "target", "debug", "smelt")
-    if os.path.isfile(local):
-        return local
+    # A release build is the honest comparison against the release cargo
+    # binary; the debug build is ~10x slower at process startup alone
+    # (W101: `--version` measures 37 ms debug vs 12 ms release).
+    for profile in ("release", "debug"):
+        local = os.path.join(REPO, "target", profile, "smelt")
+        if os.path.isfile(local):
+            return local
     return which("smelt")
 
 

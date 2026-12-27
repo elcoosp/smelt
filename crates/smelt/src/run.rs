@@ -984,7 +984,9 @@ pub(crate) fn driver_binary() -> Result<PathBuf, RunError> {
     }
     let target = workspace_target();
     let driver = target.join("smelt-driver");
-    build_workspace_member(&["-p", "smelt-driver", "--bin", "smelt-driver"])?;
+    if !artifact_is_fresh(&driver, &workspace_root().join("crates/smelt-driver/src")) {
+        build_workspace_member(&["-p", "smelt-driver", "--bin", "smelt-driver"])?;
+    }
     if driver.is_file() {
         Ok(driver)
     } else {
@@ -1004,7 +1006,9 @@ pub(crate) fn plugin_dylib() -> Result<PathBuf, RunError> {
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     ));
-    build_workspace_member(&["-p", "smelt-codegen"])?;
+    if !artifact_is_fresh(&plugin, &workspace_root().join("crates/smelt-codegen/src")) {
+        build_workspace_member(&["-p", "smelt-codegen"])?;
+    }
     if plugin.is_file() {
         Ok(plugin)
     } else {
@@ -1043,6 +1047,46 @@ pub(crate) fn build_workspace_member(args: &[&str]) -> Result<(), RunError> {
 /// The workspace's `target/debug` dir, from the crate this binary was
 /// built from (compile-time discovery: the CLI is a workspace artifact,
 /// the same rule the xtask binary's `workspace_root` follows).
+/// The workspace root this binary was compiled from.
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+/// Whether `artifact` exists and no file under `sources` is newer than it.
+/// A missing artifact or an empty source tree answers false, so the build
+/// runs exactly as it always did; a fresh artifact skips the cargo
+/// invocation the warm path was paying for nothing (W101).
+fn artifact_is_fresh(artifact: &Path, sources: &Path) -> bool {
+    let Ok(built) = std::fs::metadata(artifact).and_then(|meta| meta.modified()) else {
+        return false;
+    };
+    let mut stack = vec![sources.to_path_buf()];
+    let mut seen_any = false;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                stack.push(path);
+                continue;
+            }
+            seen_any = true;
+            if std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|modified| modified > built)
+            {
+                return false;
+            }
+        }
+    }
+    seen_any
+}
+
 pub(crate) fn workspace_target() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
