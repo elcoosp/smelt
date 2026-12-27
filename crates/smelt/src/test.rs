@@ -59,7 +59,7 @@ use smelt_cas::{
     Record, SelectionRecord, Store, Tag, TargetKind, TestSpec, Verdict, covered_emit_key,
     drive_exec, harness_selection_key, result_key, select, selection_key, test_key,
 };
-use smelt_driver::{BuildReport, DriverError};
+use smelt_engine::{BuildReport, DriverError};
 use smelt_image::{
     bind_stock_panic, dev_image_for, host_isa, link_crate_ingots, register_crate_unwind,
 };

@@ -9,12 +9,11 @@ description = "SMELT-CORE's resident compile driver (§2.3): N persistent worker
 
 [dependencies]
 smelt-cas = { path = "../smelt-cas" }
-smelt-image = { path = "../smelt-image" }
-toml.workspace = true
-crossbeam-deque.workspace = true
+smelt-engine = { path = "../smelt-engine" }
 libc.workspace = true
 
 [dev-dependencies]
+smelt-image = { path = "../smelt-image" }
 xtask = { path = "../xtask" }
 
 [lib]

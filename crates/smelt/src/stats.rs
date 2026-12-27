@@ -10,7 +10,7 @@
 //! * the records store (`target/smelt/records.cas` and `arena.cas`): file
 //!   sizes, plus the record count when a store opens;
 //! * the most recent recorded build report (`target/smelt/records.cas`,
-//!   read through the same [`smelt_driver::run_why`] reader `why` uses):
+//!   read through the same [`smelt_engine::run_why`] reader `why` uses):
 //!   the generation's unit count and its reused/rebuilt split.
 
 use std::fmt::Write as _;
@@ -215,7 +215,7 @@ fn arena_count(path: &Path) -> Option<u64> {
 /// read through the same recorded-reads reader `smelt why` uses. Absent
 /// or unreadable reports return zero values and `false`.
 fn build_report_counts(root: &Path) -> (bool, Option<u64>, Option<u64>, Option<u64>) {
-    let Ok(summary) = smelt_driver::run_why(root) else {
+    let Ok(summary) = smelt_engine::run_why(root) else {
         return (false, None, None, None);
     };
     let units = u64::try_from(summary.units.len()).unwrap_or(u64::MAX);

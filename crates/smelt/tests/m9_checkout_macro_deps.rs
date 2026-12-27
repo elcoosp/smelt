@@ -24,21 +24,13 @@
 //! compile), and a workspace-sourced dep refuses naming the boundary (the
 //! member is a scheduled-slice unit; never a guessed binding).
 
-#![feature(rustc_private)]
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use smelt::json::JsonValue;
 use smelt_cas::{FileStore, Store};
-use smelt_driver::{
+use smelt_engine::{
     BuildRequest, MacroDepPrior, ProcMacroOutcome, ProcMacroPrior, macro_dep_prior_key,
     proc_macro_prior_key, run_build,
 };

@@ -51,7 +51,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use smelt_cas::{Binding, EntryHandle, FileStore, Image, Isa, SweepFile, Watcher, drive_sweep};
-use smelt_driver::{BuildReport, BuildRequest, DriverError, UnitOutcome, run_build};
+use smelt_engine::{BuildReport, BuildRequest, DriverError, UnitOutcome, run_build};
 use smelt_image::{
     LinkError, LinkedKeys, ReloadOutcome, bind_stock_panic, dev_image_for, link_crate_ingots,
     register_crate_unwind, reload_crate_ingots_outcome,

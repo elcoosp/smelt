@@ -43,7 +43,7 @@ use smelt_cas::{
     CrateIngotIndex, FileStore, Key, Link, Release, Store, Tag, crate_ingot_index_key, export_cold,
     incremental_export,
 };
-use smelt_driver::{BuildRequest, DriverError, UnitOutcome, run_build};
+use smelt_engine::{BuildRequest, DriverError, UnitOutcome, run_build};
 use smelt_image::{LinkError, dev_image_for, link_release};
 
 use crate::run::{crate_order, driver_binary, host_answer, plugin_dylib, worker_count};

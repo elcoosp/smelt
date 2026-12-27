@@ -22,25 +22,12 @@
 //! | `smelt run` | real: cold path + hot-reload loop — builds, links the emitted ingots into the §2.5.1 dev image, executes through the §2.5.4 GOT publish; the loop rebuilds and hot-patches per watcher delta (§5 W20) | M3 |
 //! | `smelt gc` | real: collects the records store down to the live leases' and the checkout answer's roots, reaps stale leases (`kill(pid,0)`), retires replaced segments for the §7 D-05 grace period (§5 W24) | M4 |
 //! | `smelt test` | real: diffs the lib selection records against the run's baseline for the changed set, folds the harness sessions' entered sets into the postings, selects, and executes through the fork-server — resident servers, one forked child per attempt, timeouts + retries — storing the step-4 verdict records; unchanged tests serve their stored verdicts (§5 W27) | M5 |
-//! | `smelt watch` | real: the §1.4 watch lifecycle — the real watcher delivers the save, the cached path→crate table maps it, the edited crate's front-end session runs on a real idle worker (`smelt_driver::speculate_unit`, §1.4 2b), the record commits under the cas core's `speculation_key`, an arriving command serves it warm or computes its own front-end, and a newer save cancels the in-flight session — its record never stages (§5 W30) | M6 |
+//! | `smelt watch` | real: the §1.4 watch lifecycle — the real watcher delivers the save, the cached path→crate table maps it, the edited crate's front-end session runs on a real idle worker (`smelt_engine::speculate_unit`, §1.4 2b), the record commits under the cas core's `speculation_key`, an arriving command serves it warm or computes its own front-end, and a newer save cancels the in-flight session — its record never stages (§5 W30) | M6 |
 //!
 //! The coordinator pieces §2.1 lists besides the commands (graph ingestion,
 //! watcher + certificate, jobserver) live in `smelt-cas` as sans-IO cores
 //! (`ingest`, `watch`, `jobserver`) until their rows wire them here; this
 //! crate does not re-mirror them.
-
-// The load-bearing `extern crate` block every target that links
-// `smelt_driver` must declare (see `src/main.rs`): this crate's own test
-// binary links the driver's rustc sysroot dylibs, and without the block the
-// link fails with "cannot satisfy dependencies so `std` only shows up once".
-#![feature(rustc_private)]
-
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
 
 pub mod build;
 pub mod clean;

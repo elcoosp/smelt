@@ -7,24 +7,13 @@
 //! manifests) are escaped, and the normal text/JSON answer is unchanged
 //! when `--timings` is passed.
 
-// The load-bearing `extern crate` block every target that links
-// `smelt_driver` must declare (see `crates/smelt/src/main.rs`).
-#![feature(rustc_private)]
-
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use smelt_cas::stats::PhaseRow;
 use smelt_cas::{Key, Profile, TargetKind};
-use smelt_driver::{BuildReport, SchedTrace, UnitOutcome};
+use smelt_engine::{BuildReport, SchedTrace, UnitOutcome};
 
 fn scratch(name: &str) -> PathBuf {
     let mut dir = std::env::temp_dir();

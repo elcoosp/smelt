@@ -18,25 +18,13 @@
 //! cargo run -p smelt --example gc_command_demo
 //! ```
 
-// The load-bearing `extern crate` block every target that links
-// `smelt_driver` must declare (see `crates/smelt/src/main.rs`): this example
-// binary links the driver's rustc sysroot dylibs through the `smelt` lib.
-#![feature(rustc_private)]
-
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use smelt::gc;
 use smelt_cas::{FileStore, Lease, Store};
-use smelt_driver::generation_certificate;
+use smelt_engine::generation_certificate;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The scratch fixture: the workspace's own CORPUS-2 (liba ← libb).
@@ -134,7 +122,7 @@ fn build(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
             .status()?;
         assert!(status.success(), "{args:?} builds for the demo");
     }
-    let request = smelt_driver::BuildRequest {
+    let request = smelt_engine::BuildRequest {
         root: root.to_path_buf(),
         workers: std::thread::available_parallelism().map_or(2, std::num::NonZero::get),
         driver: Some(target.join("smelt-driver")),
@@ -147,7 +135,7 @@ fn build(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
         profile: smelt_cas::Profile::Dev,
         stock_demand: false,
     };
-    let report = smelt_driver::run_build(&request)?;
+    let report = smelt_engine::run_build(&request)?;
     for unit in &report.units {
         println!(
             "  {} {} ({}): {} [{}]",

@@ -21,21 +21,13 @@
 //! observed, not simulated. The dev-image body-GOT executor remains the
 //! lib hot-patch path; bin hot-patch is a named boundary, not faked.
 
-#![feature(rustc_private)]
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use smelt_cas::{FileStore, Graph, Key, Lockfile, Manifest, ReadList, Store, Tag, TargetKind};
-use smelt_driver::{
+use smelt_engine::{
     BuildRequest, GenerationRecord, UnitRecord, generation_certificate, generation_certificate_key,
     run_build,
 };
@@ -313,7 +305,7 @@ fn the_second_build_noops_and_editing_main_rebuilds_exactly_the_bin_unit() {
 
     let first = run_build(&request(&dir)).expect("the first build succeeds");
     assert!(first.units.iter().all(|unit| unit.rebuilt));
-    let bins = |report: &smelt_driver::BuildReport| -> Vec<(String, bool)> {
+    let bins = |report: &smelt_engine::BuildReport| -> Vec<(String, bool)> {
         report
             .units
             .iter()

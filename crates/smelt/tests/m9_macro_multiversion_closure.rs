@@ -31,19 +31,11 @@
 //! to 1.0.0) computes a different value and fails the consumer's const
 //! proof, never silently.
 
-#![feature(rustc_private)]
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use smelt_cas::{FileStore, Store};
-use smelt_driver::{
+use smelt_engine::{
     BuildRequest, MacroDepPrior, ProcMacroPrior, macro_dep_prior_key, proc_macro_prior_key,
     run_build,
 };

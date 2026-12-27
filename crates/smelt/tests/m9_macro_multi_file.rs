@@ -17,21 +17,13 @@
 //! lives in a nested submodule file: the build-or-fail proof rides the
 //! tree, and the recorded ledger names the submodule reads.
 
-#![feature(rustc_private)]
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use smelt::json::JsonValue;
 use smelt_cas::{FileStore, Group, Key, Store};
-use smelt_driver::{BuildRequest, ProcMacroPrior, proc_macro_prior_key, run_build};
+use smelt_engine::{BuildRequest, ProcMacroPrior, proc_macro_prior_key, run_build};
 
 /// The macro crate's manifest: a `[lib] proc-macro = true` registry crate,
 /// edition 2018 (the W35 per-manifest rule). No deps — noun 2 stands alone.

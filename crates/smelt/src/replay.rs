@@ -3,9 +3,9 @@
 //!
 //! The records store (`target/smelt/records.cas`) holds the latest
 //! committed generation — every unit's `(package, name, unit_key,
-//! read_list, outputs)` ([`smelt_driver::GenerationRecord`]). `replay`
+//! read_list, outputs)` ([`smelt_engine::GenerationRecord`]). `replay`
 //! loads that record, re-executes the build through the same driver path
-//! (`smelt_driver::run_build`) against the current checkout, and compares
+//! (`smelt_engine::run_build`) against the current checkout, and compares
 //! the new generation's per-unit outputs and read-lists against the
 //! recorded ones. The receipt reports, per unit, `matched` / `diverged` /
 //! `skipped` with the reason; the command exits 0 only when nothing
@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use smelt_cas::{Key, Profile, explain};
-use smelt_driver::{DriverError, GenerationRecord, UnitRecord, latest_generation_record};
+use smelt_engine::{DriverError, GenerationRecord, UnitRecord, latest_generation_record};
 
 use crate::json::JsonValue;
 
@@ -221,7 +221,7 @@ fn execute(root: &Path) -> Result<ReplayReceipt, DriverError> {
         ))
     })?;
     let (plugin, _note) = crate::build::plugin_choice(false);
-    let request = smelt_driver::BuildRequest {
+    let request = smelt_engine::BuildRequest {
         root: root.to_path_buf(),
         workers: crate::build::worker_count(),
         driver: None,
@@ -230,7 +230,7 @@ fn execute(root: &Path) -> Result<ReplayReceipt, DriverError> {
         profile: Profile::Dev,
         stock_demand: false,
     };
-    let _report = smelt_driver::run_build(&request)?;
+    let _report = smelt_engine::run_build(&request)?;
     let _lease = crate::gc::LeaseGuard::hold_answer(root)
         .map_err(|error| DriverError::Io(error.to_string()))?;
     let replayed = latest_generation_record(root)?.ok_or_else(|| {

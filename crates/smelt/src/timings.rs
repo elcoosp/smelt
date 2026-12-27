@@ -10,7 +10,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use smelt_driver::BuildReport;
+use smelt_engine::BuildReport;
 
 use crate::cli::DEFAULT_TIMINGS_FILE;
 

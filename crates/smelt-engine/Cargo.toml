@@ -1,0 +1,22 @@
+[package]
+name = "smelt-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "SMELT-CORE's coordinator engine (docs/ARCHITECTURE.md §2.3): the content-addressed ingest, the FE/CG DAG scheduler, the worker-pool protocol, the build-script and native shims, and the proc-macro plan — rustc-free, so the `smelt` CLI never loads the sysroot dylibs at start-up."
+
+[dependencies]
+smelt-cas = { path = "../smelt-cas" }
+smelt-image = { path = "../smelt-image" }
+toml.workspace = true
+crossbeam-deque.workspace = true
+libc.workspace = true
+
+[lib]
+name = "smelt_engine"
+path = "src/lib.rs"
+
+[lints]
+workspace = true

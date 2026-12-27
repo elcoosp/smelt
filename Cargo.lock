@@ -433,7 +433,7 @@ dependencies = [
  "blake3",
  "libc",
  "smelt-cas",
- "smelt-driver",
+ "smelt-engine",
  "smelt-image",
  "toml",
 ]
@@ -464,12 +464,22 @@ dependencies = [
 name = "smelt-driver"
 version = "1.0.0"
 dependencies = [
+ "libc",
+ "smelt-cas",
+ "smelt-engine",
+ "smelt-image",
+ "xtask",
+]
+
+[[package]]
+name = "smelt-engine"
+version = "1.0.0"
+dependencies = [
  "crossbeam-deque",
  "libc",
  "smelt-cas",
  "smelt-image",
  "toml",
- "xtask",
 ]
 
 [[package]]

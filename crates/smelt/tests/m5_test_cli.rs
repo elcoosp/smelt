@@ -24,15 +24,6 @@
 //! `Verdict::Timeout` if a live child process genuinely outlived its
 //! deadline and was killed — no simulated executor produces that outcome.
 
-#![feature(rustc_private)]
-
-extern crate rustc_data_structures;
-extern crate rustc_driver as rustc_driver_impl;
-extern crate rustc_interface;
-extern crate rustc_metadata;
-extern crate rustc_span;
-extern crate rustc_target;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
