@@ -22,6 +22,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -128,6 +129,22 @@ def collect_keys(root, smelt, timeout, with_test):
     for unit in why.get("units", []) or []:
         label = "%s:%s" % (unit.get("package", "?"), unit.get("name", "?"))
         add(unit.get("unit_key"), "why:unit_key:%s" % label)
+
+    # W103: the metadata bytes themselves — the `deps` read key is the hash
+    # of a dependency's `.rmeta`, so a path leaking into those bytes (the
+    # W87 finding) would show here even when every recorded key matches.
+    out_dir = os.path.join(root, "target", "smelt", "out")
+    if os.path.isdir(out_dir):
+        for name in sorted(os.listdir(out_dir)):
+            if not name.endswith(".rmeta"):
+                continue
+            path = os.path.join(out_dir, name)
+            try:
+                with open(path, "rb") as handle:
+                    digest = hashlib.sha256(handle.read()).hexdigest()
+            except OSError:
+                continue
+            add(digest, "artifact:rmeta:%s" % name)
 
     test = None
     if with_test:
