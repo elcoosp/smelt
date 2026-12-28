@@ -145,7 +145,7 @@ pub fn serve(spec: &DaemonSpec) -> std::io::Result<()> {
                 let idle = last.lock().map_or(Duration::ZERO, |at| at.elapsed());
                 let root_gone = spec.arena.parent().is_none_or(|dir| !dir.exists());
                 let serving = active.load(Ordering::Relaxed) > 0;
-                if !serving && (idle >= spec.idle || root_gone || !spec.socket.exists()) {
+                if root_gone || (!serving && (idle >= spec.idle || !spec.socket.exists())) {
                     let _ = std::fs::remove_file(&spec.socket);
                     std::process::exit(0);
                 }
@@ -210,7 +210,14 @@ fn serve_connection(stream: UnixStream, pool: &Arc<Mutex<Vec<FreshWorker>>>, spe
     let _ = answer.shutdown(Shutdown::Write);
     let _ = pump.join();
     end_child(&mut child);
-    if let Ok(fresh) = fresh_worker(spec)
+    // Refill only what the stack is missing: a build that retires several
+    // slots closes several connections at once, and each one spawning a
+    // rustc-loaded worker would thrash a small host.
+    let room = pool
+        .lock()
+        .map_or(0, |guard| spec.pool.max(1).saturating_sub(guard.len()));
+    if room > 0
+        && let Ok(fresh) = fresh_worker(spec)
         && let Ok(mut guard) = pool.lock()
     {
         if guard.len() < spec.pool.max(1) {

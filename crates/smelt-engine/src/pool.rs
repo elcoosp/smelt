@@ -109,10 +109,14 @@ pub(crate) type HarvestedUnit = (UnitOutcome, UnitRecord, Option<(PathBuf, Key)>
 /// blocks on one worker while another finishes.
 struct WorkerProc {
     /// The process this slot spawned, when it owns one. A daemon-served
-    /// worker (W108) is the daemon's child: closing `stdin` ends it, and
-    /// the daemon reaps it.
+    /// worker (W108) is the daemon's child: shutting `socket` down ends it,
+    /// and the daemon reaps it.
     child: Option<Child>,
     stdin: Box<dyn Write + Send>,
+    /// The daemon connection's shutdown handle, when this slot is
+    /// daemon-served. Dropping `stdin` alone leaves the reader's `dup` of
+    /// the same socket open, so the daemon never sees the close.
+    socket: Option<UnixStream>,
     /// Which spawn generation this process belongs to. Outcomes from a
     /// retired worker carry its epoch and are dropped — never attributed
     /// to the job that replaced it (§2.3.2: a dead worker's partial
@@ -335,7 +339,7 @@ impl Pool {
         // behind. The daemon settles in the background and this build
         // pays nothing for it.
         if std::env::var_os("SMELT_DAEMON_BINARY").is_some()
-            && !crate::daemon::reachable(&crate::daemon::socket_path(&self.arena))
+            && !crate::daemon::socket_path(&self.arena).exists()
         {
             start_daemon(&self.driver, &self.arena, &self.incremental);
         }
@@ -432,6 +436,12 @@ impl Pool {
         if let Some(mut worker) = self.slots[slot].take() {
             end_worker(&mut worker);
         }
+        // The reader thread ends on the closed channel; joining it here
+        // keeps a retired slot from leaving a handle `shutdown` would wait
+        // on later.
+        if let Some(handle) = self.reader[slot].take() {
+            let _ = handle.join();
+        }
         self.ran[slot] = false;
     }
 }
@@ -452,7 +462,29 @@ fn end_worker(worker: &mut WorkerProc) {
         let _ = child.kill();
         let _ = child.wait();
     }
+    // The daemon relays this connection: a shutdown is the FIN that ends
+    // its pump and lets the worker side exit.
+    if let Some(socket) = worker.socket.as_ref() {
+        let _ = socket.shutdown(std::net::Shutdown::Both);
+    }
 }
+
+/// A daemon-served worker's handles: the request writer, the connection's
+/// shutdown handle, and the outcome reader past the handshake.
+type Attached = (
+    Box<dyn Write + Send>,
+    Option<UnixStream>,
+    Box<dyn BufRead + Send>,
+);
+
+/// One attached worker's parts: the request writer, the process when this
+/// slot owns one, the daemon connection's shutdown handle, and the reader.
+type WorkerParts = (
+    Box<dyn Write + Send>,
+    Option<Child>,
+    Option<UnixStream>,
+    Box<dyn BufRead + Send>,
+);
 
 /// Spawn one `smelt-driver worker` process and take its pipes: the
 /// request side and the outcome reader. The daemon's own pool and the
@@ -572,35 +604,34 @@ fn spawn_worker_process(
     // worker. Anything less — no daemon, a daemon that lost its driver, a
     // connection that died mid-handshake — falls back to this pool's own
     // spawn, so the daemon is never a single point of failure.
-    let mut attached: Option<(Box<dyn Write + Send>, Box<dyn BufRead + Send>)> = None;
+    let mut attached: Option<Attached> = None;
     if let Some(stream) = daemon_stream(arena)
         && let Ok(answer) = stream.try_clone()
+        && let Ok(control) = stream.try_clone()
     {
         let mut buffered = BufReader::new(answer);
         if read_handshake(&mut buffered).is_ok() {
-            attached = Some((Box::new(stream), Box::new(buffered)));
+            attached = Some((Box::new(stream), Some(control), Box::new(buffered)));
         }
     }
-    let (stdin, child, mut buffered): (
-        Box<dyn Write + Send>,
-        Option<Child>,
-        Box<dyn BufRead + Send>,
-    ) = if let Some((stdin, buffered)) = attached {
-        (stdin, None, buffered)
-    } else {
-        let (child, stdin, outcome) = spawn_worker_child(driver, arena, incremental, class)
-            .map_err(|error| io_error("the worker process failed to spawn", &error))?;
-        let mut buffered = Box::new(outcome) as Box<dyn BufRead + Send>;
-        // §2.3.1: the protocol version is handshaken before the first
-        // request, so a version mismatch fails at spawn, never mid-job.
-        read_handshake(&mut buffered)
-            .map_err(|error| io_error("the worker's protocol version disagrees", &error))?;
-        (
-            Box::new(stdin) as Box<dyn Write + Send>,
-            Some(child),
-            buffered,
-        )
-    };
+    let (stdin, child, socket, mut buffered): WorkerParts =
+        if let Some((stdin, socket, buffered)) = attached {
+            (stdin, None, socket, buffered)
+        } else {
+            let (child, stdin, outcome) = spawn_worker_child(driver, arena, incremental, class)
+                .map_err(|error| io_error("the worker process failed to spawn", &error))?;
+            let mut buffered = Box::new(outcome) as Box<dyn BufRead + Send>;
+            // §2.3.1: the protocol version is handshaken before the first
+            // request, so a version mismatch fails at spawn, never mid-job.
+            read_handshake(&mut buffered)
+                .map_err(|error| io_error("the worker's protocol version disagrees", &error))?;
+            (
+                Box::new(stdin) as Box<dyn Write + Send>,
+                Some(child),
+                None,
+                buffered,
+            )
+        };
     // The outcome side drains on its own thread: the coordinator's
     // dispatch loop never blocks behind one worker's session while
     // another slot's front-end is already done. The epoch tags every
@@ -629,6 +660,7 @@ fn spawn_worker_process(
         WorkerProc {
             child,
             stdin,
+            socket,
             epoch,
         },
         handle,

@@ -498,6 +498,18 @@ fn capture_stderr<T>(session: impl FnOnce() -> T) -> (T, String) {
         return (session(), String::new());
     }
     let (read_end, write_end) = (fds[0], fds[1]);
+    // Close-on-exec: a process the session forks (the linker, cc, a build
+    // script) must never inherit the pipe's write end — it would hold the
+    // reader open past the session and the outcome would never come back.
+    // SAFETY: `fcntl` on a descriptor this function owns.
+    unsafe {
+        for fd in [read_end, write_end] {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
     // SAFETY: `dup` returns a fresh descriptor for stderr, or -1.
     let saved = unsafe { libc::dup(libc::STDERR_FILENO) };
     // SAFETY: `dup2` makes the pipe's write end this process's stderr; the
