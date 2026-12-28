@@ -970,7 +970,14 @@ fn harvest(
     pool: &mut Pool,
     state: &mut RunState,
 ) -> Result<(), DriverError> {
-    while let Some((slot, outcome)) = pool.poll(POLL_TICK) {
+    // The bounded wait keeps a mid-flight `.rmeta` probe cadence; a
+    // harvest with nothing in flight has nothing to wait for.
+    let tick = if state.inflight.iter().any(Option::is_some) {
+        POLL_TICK
+    } else {
+        Duration::ZERO
+    };
+    while let Some((slot, outcome)) = pool.poll(tick) {
         let Some(in_flight) = state.inflight[slot].take() else {
             // A report for work this coordinator already re-queued:
             // §2.3.2 — the re-run owns the outcome, the stale one is

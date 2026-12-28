@@ -304,7 +304,7 @@ fn run_inner(root: &Path, options: &TestOptions, json: bool) -> Result<String, T
     let selected: std::collections::BTreeSet<smelt_cas::Key> =
         select(&postings, &changed).into_iter().collect();
 
-    let runnable = runnable_tests(&harness, &binaries)?;
+    let runnable = runnable_tests(&mut store, &targets, &harness, &binaries)?;
     let total = runnable.len();
 
     // The step-4 keys and the prior records: the stored verdicts the run
@@ -868,6 +868,8 @@ fn fallback_binaries(
 /// the harness record carries. Deterministic order: the harness records'
 /// crate order, then name order.
 fn runnable_tests(
+    store: &mut FileStore,
+    targets: &[HarnessTarget],
     harness: &BTreeMap<String, SelectionRecord>,
     binaries: &BTreeMap<String, PathBuf>,
 ) -> Result<Vec<Runnable>, TestError> {
@@ -879,7 +881,11 @@ fn runnable_tests(
                  re-invocation"
             )));
         };
-        for name in list_tests(binary)? {
+        let content_key = targets
+            .iter()
+            .find(|target| &target.crate_name == crate_name)
+            .map(|target| target.key);
+        for name in list_tests_cached(store, crate_name, content_key, binary)? {
             let key = test_key(crate_name, &name);
             let entered = record.entered_of(&key).ok_or_else(|| {
                 TestError::Store(format!(
@@ -926,6 +932,45 @@ fn list_tests(binary: &Path) -> Result<Vec<String>, TestError> {
         .map(ToOwned::to_owned)
         .collect::<Vec<_>>();
     names.sort();
+    Ok(names)
+}
+
+/// The domain label the cached `--list` inventories live under (W109):
+/// the binary's own report spellings, keyed by the crate's harness content
+/// key, so an unchanged crate answers from the store with no exec.
+const TEST_LIST_LABEL: &str = "smelt test list 1";
+
+/// `--list` on the harness binary, cached under the crate's harness
+/// content key: the exec costs a process start per crate on every run and
+/// the inventory only moves with the binary.
+fn list_tests_cached(
+    store: &mut FileStore,
+    crate_name: &str,
+    content_key: Option<smelt_cas::Key>,
+    binary: &Path,
+) -> Result<Vec<String>, TestError> {
+    let Some(content_key) = content_key else {
+        return list_tests(binary);
+    };
+    let cache_key = smelt_cas::Key::domain(
+        TEST_LIST_LABEL,
+        &[crate_name.as_bytes(), content_key.as_bytes()],
+    );
+    if let Some((_, bytes)) = store.get(&cache_key)? {
+        let text = String::from_utf8(bytes)
+            .map_err(|_| TestError::Io("the stored test list is not UTF-8".to_owned()))?;
+        return Ok(text
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(ToOwned::to_owned)
+            .collect());
+    }
+    let names = list_tests(binary)?;
+    store.insert(
+        cache_key,
+        Tag::Selection.pack(false),
+        names.join("\n").as_bytes(),
+    )?;
     Ok(names)
 }
 

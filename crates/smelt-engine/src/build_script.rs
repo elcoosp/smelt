@@ -990,6 +990,16 @@ fn walk_tree_files(dir: &Path, prefix: &Path) -> Result<Vec<PathBuf>, DriverErro
 /// pinned tree. `None` when the package resolves nowhere (the build-script
 /// pass never guesses a tree).
 fn script_dir_of(root: &Path, unit: &smelt_cas::Unit) -> Result<Option<PathBuf>, DriverError> {
+    // The checkout-local tree answers first: the registry cache's walk
+    // stats every tree in `~/.cargo/registry/src` (thousands of entries on
+    // a real host) and a local package never has to pay for it.
+    let package_dir = root.join(&unit.package);
+    if package_dir.join("Cargo.toml").is_file() {
+        return Ok(package_dir
+            .join("build.rs")
+            .is_file()
+            .then_some(package_dir));
+    }
     if let Some(dir) = registry_cache_sources(&unit.package)?
         .into_iter()
         .find(|tree| tree.version == unit.version)
@@ -997,10 +1007,6 @@ fn script_dir_of(root: &Path, unit: &smelt_cas::Unit) -> Result<Option<PathBuf>,
         .filter(|dir| dir.join("Cargo.toml").is_file() && dir.join("build.rs").is_file())
     {
         return Ok(Some(dir));
-    }
-    let package_dir = root.join(&unit.package);
-    if package_dir.join("Cargo.toml").is_file() && package_dir.join("build.rs").is_file() {
-        return Ok(Some(package_dir));
     }
     Ok(None)
 }
