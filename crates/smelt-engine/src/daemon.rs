@@ -201,10 +201,10 @@ fn serve_connection(stream: UnixStream, pool: &Arc<Mutex<Vec<FreshWorker>>>, spe
     let mut request = stream;
     let mut worker_in = stdin;
     let pump = std::thread::spawn(move || {
-        let _ = std::io::copy(&mut request, &mut worker_in);
+        relay(&mut request, &mut worker_in);
     });
     let mut outcomes = outcome;
-    let _ = std::io::copy(&mut outcomes, &mut answer);
+    relay(&mut outcomes, &mut answer);
     // The client reads outcomes until EOF: the write side closes here,
     // the same EOF the worker's own pipe would give it.
     let _ = answer.shutdown(Shutdown::Write);
@@ -225,6 +225,29 @@ fn serve_connection(stream: UnixStream, pool: &Arc<Mutex<Vec<FreshWorker>>>, spe
         } else {
             retire(fresh);
         }
+    }
+}
+
+/// Relay bytes from one stream to another until EOF or a write failure.
+///
+/// The relay is an explicit loop rather than [`std::io::copy`]: on Linux
+/// `io::copy` lowers a socket-to-pipe copy to `splice`, and a relayed
+/// request could stall in the kernel with the bytes already written. The
+/// daemon only moves the protocol's small messages, so the loop costs
+/// nothing and behaves the same on every platform.
+fn relay(from: &mut impl std::io::Read, to: &mut impl std::io::Write) {
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if to.write_all(&buf[..n]).is_err() {
+            break;
+        }
+        let _ = to.flush();
     }
 }
 
