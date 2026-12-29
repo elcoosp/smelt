@@ -1180,3 +1180,34 @@ The remaining cold/edit gap is the per-plugin-attempt fresh worker process: each
 process that has run no session (§2.3.1's process-global backend registry), and that process's exec pays the ~21 ms
 dylib load. A resident daemon holding pre-forked fresh workers is the next order (W107b) — with a real design
 trade-off (each pre-forked worker's RSS, and the daemon's lifecycle under the test suite's scratch roots).
+
+### W108 — a resident worker daemon per root (2026-12-27)
+
+Every `smelt-driver worker` process pays the sysroot dylib load at exec (~21 ms) and §2.3.1's process-global backend
+registry needs a fresh process per plugin attempt, so a build that streams units through workers paid that load per
+unit. The daemon holds a small stack of pre-spawned, never-used workers and hands one per connection.
+
+- `crates/smelt-engine/src/daemon.rs`: the daemon loop. It binds a Unix socket in the system temp dir named by the
+  root's arena (`socket_path`), pre-spawns `DAEMON_POOL` workers on their own threads, writes the §2.3.1 handshake
+  to each connection, relays the worker's request/outcome bytes until either side closes, retires the used worker
+  and refills the stack. A watchdog exits it after `DAEMON_IDLE` (120 s) without a connection, or as soon as the
+  root's arena directory is gone — a deleted scratch root takes its daemon with it.
+- The host is the rustc-free `smelt` CLI (`smelt daemon <driver> <arena> <incremental> <socket> <pool>`): it spawns
+  workers but links no sysroot dylib, so its own exec is ~6 ms rather than the driver's ~21 ms. The pool names it
+  through `SMELT_DAEMON_BINARY` and falls back to the driver when a caller has no CLI.
+- `Pool` connects to the daemon whenever one is listening and spawns a worker process directly otherwise; the
+  daemon is started when a build **ends** (never during one), so a cold root pays nothing for a stack it will not
+  use twice and the next invocation finds it warm.
+- `worker.rs` now captures the session's stderr into the outcome message (`capture_stderr`): a daemon-served
+  worker's stderr is the daemon's, and a compile error must still reach whoever asked for the build.
+
+Measured on the two-crate fixture (`compare-engines.py --reps 3 --warmups 1`, same run, quiet host):
+
+| engine | cold (ms) | warm no-op | one-body edit | test no-op |
+|---|---|---|---|---|
+| whizzler | 50.2 | 14.9 | 42.0 | 17.6 |
+| smelt after W108 | 100.3 | 21.9 | 72.7 | 29.1 |
+
+In a working directory with a warm daemon (the edit loop the daemon exists for) the same run measures 46–48 ms for
+a one-body edit instead of 92 ms. The cold column is unchanged: the comparator copies the fixture to a fresh path
+per rep, so no daemon can be warm there.

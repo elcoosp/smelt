@@ -45,6 +45,41 @@ fn main() -> ExitCode {
             let code = smelt_driver::worker::run_worker(&mut stdin().lock(), &mut stdout(), &env);
             ExitCode::from(u8::try_from(code).unwrap_or(1))
         }
+        Some("daemon") => {
+            // W108: the per-root worker daemon the pool starts on demand
+            // (`<driver> daemon <arena> <incremental> <socket> <pool>`).
+            // It holds pre-spawned never-used workers and hands one per
+            // connection, so the exec cost of a fresh worker is paid
+            // once per daemon rather than once per plugin attempt.
+            let driver = args.next();
+            let arena = args.next();
+            let incremental = args.next();
+            let socket = args.next();
+            let pool = args.next();
+            let (Some(driver), Some(arena), Some(incremental), Some(socket), Some(pool)) =
+                (driver, arena, incremental, socket, pool)
+            else {
+                eprintln!(
+                    "smelt-driver daemon: usage: <host> daemon <driver> <arena> <incremental> <socket> <pool>"
+                );
+                return ExitCode::from(2);
+            };
+            let spec = smelt_engine::daemon::DaemonSpec {
+                driver: PathBuf::from(driver),
+                arena: PathBuf::from(arena),
+                incremental: PathBuf::from(incremental),
+                socket: PathBuf::from(socket),
+                pool: pool.parse().unwrap_or(smelt_engine::daemon::DAEMON_POOL),
+                idle: smelt_engine::daemon::DAEMON_IDLE,
+            };
+            match smelt_engine::daemon::serve(&spec) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("smelt-driver daemon: {error}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Some("cc-shim") => {
             // §3.3 W33: the `CC` wrapper the driver injects as
             // `CC=<driver> cc-shim <arena> <records> <compiler>`. The

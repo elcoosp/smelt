@@ -368,8 +368,14 @@ fn run_session(env: &WorkerEnv, job: &Job) -> Result<Outcome, String> {
     // into the report's timings below — the per-cycle breakdown renders
     // them beside the W49 BEFORE row.
     smelt_cas::session_clock::session_start();
-    let ran = catch_fatal_errors(|| {
-        rustc_driver_impl::compiler_entrypoint(&args, &mut callbacks);
+    // The compiler writes its diagnostics to the process's stderr, and a
+    // daemon-served worker's stderr (W108) is the daemon's, not the
+    // caller's: capture the session's stderr so the diagnostics ride the
+    // outcome message and reach whoever asked for the build.
+    let (ran, diagnostics) = capture_stderr(|| {
+        catch_fatal_errors(|| {
+            rustc_driver_impl::compiler_entrypoint(&args, &mut callbacks);
+        })
     });
     let session_wall_us = smelt_cas::stats::elapsed_us(session_started.elapsed());
     let mut timings = vec![
@@ -379,10 +385,19 @@ fn run_session(env: &WorkerEnv, job: &Job) -> Result<Outcome, String> {
     for (name, us) in smelt_cas::session_clock::drain() {
         timings.push((name, us));
     }
-    let fatal = ran
-        .as_ref()
-        .err()
-        .map(|fatal| format!("the compile session ended in a fatal error: {fatal}"));
+    if !diagnostics.trim().is_empty() {
+        eprint!("{diagnostics}");
+    }
+    let fatal = ran.as_ref().err().map(|fatal| {
+        if diagnostics.trim().is_empty() {
+            format!("the compile session ended in a fatal error: {fatal}")
+        } else {
+            format!(
+                "the compile session ended in a fatal error: {fatal}\n{}",
+                diagnostics.trim_end()
+            )
+        }
+    });
 
     let outputs: Vec<PathBuf> = job
         .outputs
@@ -467,6 +482,68 @@ fn fallback_recorded(env: &WorkerEnv, crate_name: &str) -> bool {
         }
     }
     false
+}
+
+/// Run `session` with the process's stderr redirecting into a pipe: the
+/// compiler's diagnostics are written there, and they must come back with
+/// the session's answer rather than only reaching this process's terminal.
+/// Returns the session's value and the text it wrote.
+fn capture_stderr<T>(session: impl FnOnce() -> T) -> (T, String) {
+    use std::io::Read as _;
+    use std::os::fd::FromRawFd as _;
+
+    let mut fds = [0_i32; 2];
+    // SAFETY: `pipe` fills the two descriptors of a fresh pipe.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return (session(), String::new());
+    }
+    let (read_end, write_end) = (fds[0], fds[1]);
+    // Close-on-exec: a process the session forks (the linker, cc, a build
+    // script) must never inherit the pipe's write end — it would hold the
+    // reader open past the session and the outcome would never come back.
+    // SAFETY: `fcntl` on a descriptor this function owns.
+    unsafe {
+        for fd in [read_end, write_end] {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    // SAFETY: `dup` returns a fresh descriptor for stderr, or -1.
+    let saved = unsafe { libc::dup(libc::STDERR_FILENO) };
+    // SAFETY: `dup2` makes the pipe's write end this process's stderr; the
+    // original stays reachable through `saved`.
+    if saved < 0 || unsafe { libc::dup2(write_end, libc::STDERR_FILENO) } < 0 {
+        // SAFETY: both descriptors belong to the pipe opened above.
+        unsafe {
+            libc::close(read_end);
+            libc::close(write_end);
+            if saved >= 0 {
+                libc::close(saved);
+            }
+        }
+        return (session(), String::new());
+    }
+    let reader = std::thread::spawn(move || {
+        // SAFETY: `read_end` is the pipe's read half and is owned here.
+        let mut pipe = unsafe { std::fs::File::from_raw_fd(read_end) };
+        let mut text = String::new();
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        text.push_str(&String::from_utf8_lossy(&bytes));
+        text
+    });
+    let value = session();
+    // SAFETY: stderr goes back to its original descriptor; closing the
+    // write end lets the reader see EOF.
+    unsafe {
+        libc::dup2(saved, libc::STDERR_FILENO);
+        libc::close(saved);
+        libc::close(write_end);
+    }
+    let text = reader.join().unwrap_or_default();
+    (value, text)
 }
 
 /// The module's contract self-check: a session environment missing the
