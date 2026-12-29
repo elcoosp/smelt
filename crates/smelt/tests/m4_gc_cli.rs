@@ -398,6 +398,43 @@ fn the_command_answers_the_argv_surface_and_the_exit_contract() {
 }
 
 #[test]
+fn the_build_report_names_the_answer_the_certificate_points_at() {
+    // W112: the build report carries the committed generation and answer
+    // key so the CLI can lease without re-opening the records store; both
+    // must match the certificate and the checkout-answer read.
+    let root = scratch("answer-key");
+    copy_fixture_into(&root);
+    let built = PathBuf::from(env!("CARGO_BIN_EXE_smelt"))
+        .parent()
+        .map(|dir| dir.join("smelt-driver"))
+        .expect("the smelt binary names its target dir");
+    let driver = root.join("smelt-driver");
+    fs::copy(&built, &driver).expect("the driver binary copies");
+    let request = smelt_engine::BuildRequest {
+        root: root.clone(),
+        workers: 1,
+        driver: Some(driver),
+        plugin: None,
+        flags: Vec::new(),
+        profile: smelt_cas::Profile::Dev,
+        stock_demand: false,
+    };
+    let report = smelt_engine::run_build(&request).expect("the build succeeds");
+    let certificate = generation_certificate(&root).unwrap().unwrap();
+    assert_eq!(
+        report.answer_key, certificate.latest,
+        "the report names the certificate's latest record"
+    );
+    let (generation, answer) = smelt_engine::checkout_answer(&root).unwrap().unwrap();
+    assert_eq!(
+        (generation, answer),
+        (report.generation, report.answer_key),
+        "the checkout answer matches the report"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn the_lease_guard_writes_at_answer_and_removes_at_exit() {
     // §2.2.6: the lease is `{ generation, roots }` under the writer's pid;
     // the guard is the answer-time write and the exit-time removal.

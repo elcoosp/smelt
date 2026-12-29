@@ -212,9 +212,11 @@ fn execute_at(root: &Path, no_plugin: bool) -> Result<(BuildReport, String), Dri
     };
     let report = smelt_engine::run_build(&request)?;
     // §2.2.6: the command leases its answer at answer time; the guard's
-    // drop at exit removes the file. A lease failure is reported — gc
-    // trusts the scan, so the protocol may not fail silently.
-    let _lease = crate::gc::LeaseGuard::hold_answer(root)
+    // drop at exit removes the file. The report already carries the committed
+    // generation and its answer key, so the lease writes without re-opening
+    // the records store the build just committed to. A lease failure is
+    // reported — gc trusts the scan, so the protocol may not fail silently.
+    let _lease = crate::gc::LeaseGuard::hold_at(root, report.generation, vec![report.answer_key])
         .map_err(|error| DriverError::Io(error.to_string()))?;
     Ok((report, plugin_note))
 }

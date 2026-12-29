@@ -150,15 +150,7 @@ fn pid_alive(pid: u32) -> bool {
 /// Returns [`GcError`] when the records edge fails or the store's bytes
 /// are corrupt.
 pub fn checkout_answer(root: &Path) -> Result<Option<(u64, smelt_cas::Key)>, GcError> {
-    let records_path = root.join("target/smelt/records.cas");
-    if !records_path.exists() {
-        return Ok(None);
-    }
-    let Some(certificate) = generation_certificate(root)? else {
-        return Ok(None);
-    };
-    let store = FileStore::open(&records_path)?;
-    Ok(Some((store.generation(), certificate.latest)))
+    Ok(smelt_engine::checkout_answer(root)?)
 }
 
 /// The answer-time lease write (§2.2.6): hold the command's answer of
