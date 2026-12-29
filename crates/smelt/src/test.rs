@@ -290,7 +290,7 @@ fn run_inner(root: &Path, options: &TestOptions, json: bool) -> Result<String, T
     // stock re-invocations' binaries, per the §2.4.5 contract.
     let plugin = crate::run::plugin_dylib()?;
     let targets = harness_targets(root, &crates, &plugin)?;
-    let harness = harness_selections(root, &plugin, &targets)?;
+    let harness = harness_selections(&mut store, root, &plugin, &targets)?;
     let binaries = fallback_binaries(root, &targets)?;
 
     // Fold the postings and answer the §1.4 step-2 selection.
@@ -341,7 +341,7 @@ fn run_inner(root: &Path, options: &TestOptions, json: bool) -> Result<String, T
     // (same peregrine path as run)") — and the probe's answers ride the
     // report. A link or binding refusal degrades to a reported line (R5),
     // never silently.
-    let ride = covered_image_ride(root, &crates);
+    let ride = covered_image_ride(&store, &crates);
 
     // §1.4 step 4: the executor core decides the verdicts, audits the
     // isolation and determinism contracts, and writes the records.
@@ -479,11 +479,8 @@ fn render_json(context: &RenderContext<'_>) -> String {
 ///
 /// The ride is observational: a refusal degrades to a reported line (R5's
 /// degradation honesty), never silently, and never into a suite verdict.
-fn covered_image_ride(root: &Path, crates: &[String]) -> Vec<String> {
+fn covered_image_ride(store: &FileStore, crates: &[String]) -> Vec<String> {
     let mut lines = Vec::new();
-    let Ok(store) = crate::run::open_records(root) else {
-        return lines;
-    };
     let mut covered: Vec<&String> = Vec::new();
     for crate_name in crates {
         let is_covered = matches!(
@@ -507,7 +504,7 @@ fn covered_image_ride(root: &Path, crates: &[String]) -> Vec<String> {
     };
     let mut handles: Vec<(String, u64, smelt_cas::EntryHandle)> = Vec::new();
     for crate_name in covered {
-        match link_crate_ingots(&store, &mut image, crate_name) {
+        match link_crate_ingots(store, &mut image, crate_name) {
             Ok(link) => {
                 for bound in link.bindings {
                     match image.entry_handle(bound.binding.symbol) {
@@ -520,7 +517,7 @@ fn covered_image_ride(root: &Path, crates: &[String]) -> Vec<String> {
                         )),
                     }
                 }
-                if let Err(error) = register_crate_unwind(&store, &image, crate_name) {
+                if let Err(error) = register_crate_unwind(store, &image, crate_name) {
                     lines.push(format!(
                         "  {crate_name}: the D-08 chains did not register: {error}"
                     ));
@@ -649,9 +646,13 @@ fn harness_targets(
     plugin: &Path,
 ) -> Result<Vec<HarnessTarget>, TestError> {
     let base = harness_dir(root)?;
+    let graph = ingest_graph(root).ok();
     let mut targets = Vec::new();
     for crate_name in crates {
-        let inputs = harness_input_digest(root, crate_name, plugin)?;
+        let dependencies = graph
+            .as_ref()
+            .map_or_else(Vec::new, |graph| direct_dependencies(graph, crate_name));
+        let inputs = harness_input_digest(root, crate_name, plugin, &dependencies)?;
         let key = harness_session_key(crate_name, &inputs);
         let out = base.join(key.to_string().chars().take(16).collect::<String>());
         std::fs::create_dir_all(&out)
@@ -659,7 +660,7 @@ fn harness_targets(
         targets.push(HarnessTarget {
             crate_name: crate_name.clone(),
             key,
-            args: harness_args(root, crate_name, &out),
+            args: harness_args(root, crate_name, &out, &dependencies),
             binary: out.join(crate_name),
         });
     }
@@ -674,6 +675,7 @@ fn harness_input_digest(
     root: &Path,
     crate_name: &str,
     plugin: &Path,
+    dependencies: &[String],
 ) -> Result<smelt_cas::Key, TestError> {
     let mut hasher = blake3::Hasher::new();
     feed(&mut hasher, crate_name.as_bytes());
@@ -687,8 +689,8 @@ fn harness_input_digest(
             std::fs::read(path).map_err(|error| io_failure("a crate source file reads", &error))?;
         feed(&mut hasher, &bytes);
     }
-    for name in direct_dependencies(root, crate_name) {
-        let bytes = std::fs::read(rlib_path(root, &name))
+    for name in dependencies {
+        let bytes = std::fs::read(rlib_path(root, name))
             .map_err(|error| io_failure(&format!("the {name} rlib reads"), &error))?;
         feed(&mut hasher, name.as_bytes());
         feed(&mut hasher, &bytes);
@@ -735,6 +737,7 @@ fn source_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), TestError> {
 /// before the abort is the crate's entered sets. A crate whose inputs
 /// match a stored session record serves it with no session at all (W106).
 fn harness_selections(
+    store: &mut FileStore,
     root: &Path,
     plugin: &Path,
     targets: &[HarnessTarget],
@@ -742,7 +745,6 @@ fn harness_selections(
     let arena = root.join("target/smelt/arena.cas");
     let fallbacks = root.join("target/smelt/fallbacks.cas");
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
-    let store = crate::run::open_records(root)?;
     let mut records = BTreeMap::new();
     let mut misses = Vec::new();
     for target in targets {
@@ -781,24 +783,26 @@ fn harness_selections(
     }
     // The sessions committed their records under the crate's harness key;
     // copy each under the content key so the next run over the same bytes
-    // serves it without a session.
-    let mut store = crate::run::open_records(root)?;
+    // serves it without a session. The sessions were external processes, so
+    // the open store is refreshed before reading their records.
+    let mut fresh = crate::run::open_records(root)?;
     for target in &misses {
         // The harness session's record rides the harness domain (the M1
         // warm-verdict fix): its bindings fold the `cfg(test)` items, and
         // the lib record's key is the changed set's current side.
-        let Some((_, bytes)) = store.get(&harness_selection_key(&target.crate_name))? else {
+        let Some((_, bytes)) = fresh.get(&harness_selection_key(&target.crate_name))? else {
             return Err(TestError::Store(format!(
                 "the {} harness session wrote no selection record: \
                  the postings have no source",
                 target.crate_name
             )));
         };
-        store.insert(target.key, Tag::Selection.pack(false), &bytes)?;
+        fresh.insert(target.key, Tag::Selection.pack(false), &bytes)?;
         records.insert(target.crate_name.clone(), SelectionRecord::decode(&bytes)?);
     }
-    store.commit()?;
-    store.flush()?;
+    fresh.commit()?;
+    fresh.flush()?;
+    *store = fresh;
     Ok(records)
 }
 
@@ -806,7 +810,7 @@ fn harness_selections(
 /// acceptance's shape: edition, crate name, the out dir, the `-L`
 /// dependency path (transitive resolution), and the crate's direct
 /// dependencies as `--extern` bindings to the workers' rlibs.
-fn harness_args(root: &Path, crate_name: &str, out: &Path) -> Vec<String> {
+fn harness_args(root: &Path, crate_name: &str, out: &Path, dependencies: &[String]) -> Vec<String> {
     let mut args = vec![
         "--edition=2021".to_owned(),
         "--test".to_owned(),
@@ -821,9 +825,9 @@ fn harness_args(root: &Path, crate_name: &str, out: &Path) -> Vec<String> {
             .display()
             .to_string(),
     ];
-    for name in direct_dependencies(root, crate_name) {
+    for name in dependencies {
         args.push("--extern".to_owned());
-        args.push(format!("{name}={}", rlib_path(root, &name).display()));
+        args.push(format!("{name}={}", rlib_path(root, name).display()));
     }
     args
 }
@@ -1065,10 +1069,7 @@ fn fork_server_binary() -> Result<PathBuf, TestError> {
 /// The workspace's lib dependency edges for `crate_name`, read from the
 /// graph by content (§2.1: never run cargo): the direct dependencies'
 /// package names, for the harness sessions' `--extern` bindings.
-fn direct_dependencies(root: &Path, crate_name: &str) -> Vec<String> {
-    let Ok(graph) = ingest_graph(root) else {
-        return Vec::new();
-    };
+fn direct_dependencies(graph: &Graph, crate_name: &str) -> Vec<String> {
     let units = graph.units();
     let mut names = Vec::new();
     for &index in graph.workspace_units() {
