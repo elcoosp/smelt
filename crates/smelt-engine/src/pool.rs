@@ -531,14 +531,16 @@ pub(crate) fn spawn_worker_child(
         spawn.env("LD_LIBRARY_PATH", loader_path("LD_LIBRARY_PATH", &libdir));
     }
     let mut child = spawn.spawn()?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| std::io::Error::other("the worker's stdin was closed"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| std::io::Error::other("the worker's stdout was closed"))?;
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other("the worker's stdin was closed"));
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(std::io::Error::other("the worker's stdout was closed"));
+    };
     Ok((child, stdin, BufReader::new(stdout)))
 }
 
@@ -580,6 +582,11 @@ fn start_daemon(driver: &Path, arena: &Path, incremental: &Path) {
     let _ = start.spawn();
 }
 
+/// How long the daemon's handshake may take before the pool decides the
+/// socket is broken and spawns its own worker. A healthy daemon answers
+/// immediately; a wedged one must never hang the build.
+const DAEMON_ATTACH_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// The root's daemon connection, when one is already listening. A miss
 /// returns `None` and the caller spawns a worker process itself: waiting
 /// for a daemon to come up would charge a cold root for a stack it will
@@ -605,26 +612,30 @@ fn spawn_worker_process(
     // connection that died mid-handshake — falls back to this pool's own
     // spawn, so the daemon is never a single point of failure.
     let mut attached: Option<Attached> = None;
-    if let Some(stream) = daemon_stream(arena)
-        && let Ok(answer) = stream.try_clone()
-        && let Ok(control) = stream.try_clone()
-    {
-        let mut buffered = BufReader::new(answer);
-        if read_handshake(&mut buffered).is_ok() {
-            attached = Some((Box::new(stream), Some(control), Box::new(buffered)));
+    if let Some(stream) = daemon_stream(arena) {
+        let _ = stream.set_read_timeout(Some(DAEMON_ATTACH_TIMEOUT));
+        if let (Ok(answer), Ok(control)) = (stream.try_clone(), stream.try_clone()) {
+            let mut buffered = BufReader::new(answer);
+            if read_handshake(&mut buffered).is_ok() {
+                let _ = stream.set_read_timeout(None);
+                attached = Some((Box::new(stream), Some(control), Box::new(buffered)));
+            }
         }
     }
     let (stdin, child, socket, mut buffered): WorkerParts =
         if let Some((stdin, socket, buffered)) = attached {
             (stdin, None, socket, buffered)
         } else {
-            let (child, stdin, outcome) = spawn_worker_child(driver, arena, incremental, class)
+            let (mut child, stdin, outcome) = spawn_worker_child(driver, arena, incremental, class)
                 .map_err(|error| io_error("the worker process failed to spawn", &error))?;
             let mut buffered = Box::new(outcome) as Box<dyn BufRead + Send>;
             // §2.3.1: the protocol version is handshaken before the first
             // request, so a version mismatch fails at spawn, never mid-job.
-            read_handshake(&mut buffered)
-                .map_err(|error| io_error("the worker's protocol version disagrees", &error))?;
+            if let Err(error) = read_handshake(&mut buffered) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io_error("the worker's protocol version disagrees", &error));
+            }
             (
                 Box::new(stdin) as Box<dyn Write + Send>,
                 Some(child),

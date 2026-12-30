@@ -20,9 +20,10 @@
 use std::io::BufReader;
 use std::net::Shutdown;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -84,14 +85,155 @@ struct FreshWorker {
 /// Spawn one worker for the daemon: the child, the handshake consumed,
 /// and the pipes ready.
 fn fresh_worker(spec: &DaemonSpec) -> std::io::Result<FreshWorker> {
-    let (child, stdin, mut outcome) =
+    let (mut child, stdin, mut outcome) =
         spawn_worker_child(&spec.driver, &spec.arena, &spec.incremental, Class::P)?;
-    read_handshake(&mut outcome)?;
+    if let Err(error) = read_handshake(&mut outcome) {
+        end_child(&mut child);
+        return Err(error);
+    }
     Ok(FreshWorker {
         child,
         stdin,
         outcome,
     })
+}
+
+/// Take the per-socket lock for the stale-check-and-bind window. Two
+/// daemons racing on one root serialize here: the loser sees a reachable
+/// socket and leaves instead of unlinking the winner's file.
+fn lock_socket(socket: &Path) -> std::io::Result<std::fs::File> {
+    let lock = socket.with_extension("lock");
+    if let Some(parent) = lock.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock)?;
+    // SAFETY: the descriptor is valid for the lifetime of `file` and
+    // `flock` only operates on this open file description.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+/// Fill the ready stack: every worker pays the sysroot dylib load, so
+/// the initial workers spawn on their own threads and the first client
+/// waits for its hand-over.
+fn spawn_pool(spec: &DaemonSpec) -> Arc<Mutex<Vec<FreshWorker>>> {
+    let pool: Arc<Mutex<Vec<FreshWorker>>> = Arc::new(Mutex::new(Vec::new()));
+    let ready: Vec<FreshWorker> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..spec.pool.max(1))
+            .map(|_| scope.spawn(|| fresh_worker(spec).ok()))
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok().flatten())
+            .collect()
+    });
+    if let Ok(mut guard) = pool.lock() {
+        guard.extend(ready);
+    }
+    pool
+}
+
+/// The idle watchdog: a daemon whose root was cleaned (its socket file
+/// is gone) or that nobody has talked to for the idle budget leaves —
+/// the workers it holds are ended in [`serve`] and the listener wakes
+/// through `wake`. A live connection is never idle, however long its
+/// session runs.
+fn watch_for_stop(
+    spec: &DaemonSpec,
+    last: &Arc<Mutex<Instant>>,
+    active: &Arc<AtomicUsize>,
+    stop: &Arc<AtomicBool>,
+    wake: UnixStream,
+) {
+    let last = Arc::clone(last);
+    let active = Arc::clone(active);
+    let stop = Arc::clone(stop);
+    let spec = spec.clone();
+    std::thread::spawn(move || {
+        use std::io::Write as _;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let idle = last.lock().map_or(Duration::ZERO, |at| at.elapsed());
+            let root_gone = spec.arena.parent().is_none_or(|dir| !dir.exists());
+            let serving = active.load(Ordering::Relaxed) > 0;
+            if root_gone || (!serving && (idle >= spec.idle || !spec.socket.exists())) {
+                stop.store(true, Ordering::Relaxed);
+                let mut wake = &wake;
+                let _ = wake.write_all(&[0]);
+                return;
+            }
+        }
+    });
+}
+
+/// Accept connections until the wake pipe signals shutdown. `poll`
+/// blocks on the listener with no sleep on the handshake path, and also
+/// watches the wake pipe so the watchdog can end an idle daemon without
+/// `process::exit` skipping worker cleanup.
+fn accept_connections(
+    listener: &UnixListener,
+    wake_reader: &UnixStream,
+    spec: &DaemonSpec,
+    pool: &Arc<Mutex<Vec<FreshWorker>>>,
+    last: &Arc<Mutex<Instant>>,
+    active: &Arc<AtomicUsize>,
+) {
+    loop {
+        let mut fds = [
+            libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_reader.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `poll` only reads and writes the two initialized
+        // pollfd entries for the duration of the call.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if fds[1].revents != 0 {
+            return;
+        }
+        if fds[0].revents & libc::POLLIN == 0 {
+            if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                return;
+            }
+            continue;
+        }
+        let Ok((stream, _)) = listener.accept() else {
+            continue;
+        };
+        if let Ok(mut at) = last.lock() {
+            *at = Instant::now();
+        }
+        let pool = Arc::clone(pool);
+        let spec = spec.clone();
+        let active = Arc::clone(active);
+        active.fetch_add(1, Ordering::Relaxed);
+        std::thread::spawn(move || {
+            serve_connection(stream, &pool, &spec);
+            active.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
 }
 
 /// Serve the daemon loop until the socket is gone or the idle budget
@@ -105,70 +247,33 @@ pub fn serve(spec: &DaemonSpec) -> std::io::Result<()> {
     if let Some(parent) = spec.socket.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if spec.socket.exists() {
-        // A live daemon already owns this root: never steal its socket.
-        // Only a socket nobody answers on is stale and safe to clear.
-        if reachable(&spec.socket) {
-            return Ok(());
+    let listener = {
+        let _lock = lock_socket(&spec.socket)?;
+        if spec.socket.exists() {
+            // A live daemon already owns this root: never steal its
+            // socket. Only a socket nobody answers on is stale and safe
+            // to clear.
+            if reachable(&spec.socket) {
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(&spec.socket);
         }
-        let _ = std::fs::remove_file(&spec.socket);
-    }
-    let listener = UnixListener::bind(&spec.socket)?;
-    let pool: Arc<Mutex<Vec<FreshWorker>>> = Arc::new(Mutex::new(Vec::new()));
-    // The stack fills on its own threads: every worker pays the sysroot
-    // dylib load, and the first client waits for its hand-over.
-    let ready: Vec<FreshWorker> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..spec.pool.max(1))
-            .map(|_| scope.spawn(|| fresh_worker(spec).ok()))
-            .collect();
-        handles
-            .into_iter()
-            .filter_map(|handle| handle.join().ok().flatten())
-            .collect()
-    });
-    if let Ok(mut guard) = pool.lock() {
-        guard.extend(ready);
-    }
-    // The idle watchdog: a daemon whose root was cleaned (its socket
-    // file is gone) or that nobody has talked to for the idle budget
-    // leaves — the workers it holds see their pipes close and exit.
-    // A live connection is never idle, however long its session runs.
+        UnixListener::bind(&spec.socket)?
+    };
+    let pool = spawn_pool(spec);
     let last = Arc::new(Mutex::new(Instant::now()));
     let active = Arc::new(AtomicUsize::new(0));
-    {
-        let last = Arc::clone(&last);
-        let active = Arc::clone(&active);
-        let spec = spec.clone();
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_millis(500));
-                let idle = last.lock().map_or(Duration::ZERO, |at| at.elapsed());
-                let root_gone = spec.arena.parent().is_none_or(|dir| !dir.exists());
-                let serving = active.load(Ordering::Relaxed) > 0;
-                if root_gone || (!serving && (idle >= spec.idle || !spec.socket.exists())) {
-                    let _ = std::fs::remove_file(&spec.socket);
-                    std::process::exit(0);
-                }
-            }
-        });
-    }
-    // Blocking accept: the connection is the client's handshake, and a
-    // polled listener would put its sleep on the handshake's path.
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else {
-            continue;
-        };
-        if let Ok(mut at) = last.lock() {
-            *at = Instant::now();
-        }
-        let pool = Arc::clone(&pool);
-        let spec = spec.clone();
-        let active = Arc::clone(&active);
-        active.fetch_add(1, Ordering::Relaxed);
-        std::thread::spawn(move || {
-            serve_connection(stream, &pool, &spec);
-            active.fetch_sub(1, Ordering::Relaxed);
-        });
+    let stop = Arc::new(AtomicBool::new(false));
+    let (wake_reader, wake_writer) = UnixStream::pair()?;
+    watch_for_stop(spec, &last, &active, &stop, wake_writer);
+    accept_connections(&listener, &wake_reader, spec, &pool, &last, &active);
+    stop.store(true, Ordering::Relaxed);
+    let _ = std::fs::remove_file(&spec.socket);
+    let held: Vec<FreshWorker> = pool
+        .lock()
+        .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard));
+    for worker in held {
+        retire(worker);
     }
     Ok(())
 }
@@ -206,8 +311,10 @@ fn serve_connection(stream: UnixStream, pool: &Arc<Mutex<Vec<FreshWorker>>>, spe
     let mut outcomes = outcome;
     relay(&mut outcomes, &mut answer);
     // The client reads outcomes until EOF: the write side closes here,
-    // the same EOF the worker's own pipe would give it.
-    let _ = answer.shutdown(Shutdown::Write);
+    // the same EOF the worker's own pipe would give it. Shutting both
+    // directions also releases the request pump if the client still has
+    // its write side open when the worker dies.
+    let _ = answer.shutdown(Shutdown::Both);
     let _ = pump.join();
     end_child(&mut child);
     // Refill only what the stack is missing: a build that retires several
