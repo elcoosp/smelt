@@ -1345,3 +1345,43 @@ resolves `<sysroot>/lib` directly from the rustup toolchain directory (via `RUST
 to the query only when the layout is not rustup's. Cold fresh-copy worker-spawn on the two-crate fixture dropped
 from ~59 ms to ~31–48 ms (warmer binary-cache runs; the remaining ~21 ms/worker is the sysroot dylib load in each
 fresh worker). Four unit tests pin the toolchain-dir selection.
+
+### W122 — CORPUS-RG closure built cold; stock and plugin warm-edit rows recorded
+
+Re-materialized CORPUS-RG in a scratch directory (`xtask corpus rg --out …`): pin
+`4649aa9700619f94cf9c66876e9549d83420e16c`, 213 files, tree key
+`b09eb92411e1958d363ad58a43dde1e3683c1e98e3fbddf15d91c76ffd46c0bd`, and the exact
+51-package locked closure fetched through `cargo fetch --locked`. `bounds --rg-dir`
+ruled the closure `resolved` (all 51 registry packages resolve; the named
+boundaries remain proc-macro crates and feature resolution).
+
+Both CORPUS-RG warm-edit legs completed on this arm64 macOS host, 3 warmups
+discarded + 20 measured reps, every measured cycle rebuilding exactly 1 unit
+(INV-04 clean):
+
+- **Stock** (`xtask bounds --warm-edit --corpus CORPUS-RG --workers 1`):
+  p50 **14 095 075 µs** / p99 35 970 826 µs; 1 unit rebuilt per cycle.
+- **Plugin variant** (`--plugin`, the same `probe_warm_edit` path with the
+  `libsmelt_codegen.dylib` locator): p50 **15 909 160 µs** / p99 26 115 001 µs;
+  1 unit rebuilt per cycle. The evidence clause holds: 3 closure members' plugin
+  records in `target/smelt/fallbacks.cas` (the edited `rg` bin is CG-only stock
+  by W37, so the closure-wide cold-build attempt→refuse→record chain is the
+  plugin-run evidence; the per-cycle Forge coverage clause is absent because the
+  bin never attempts). Absolute walls are host-load-inflated and not comparable
+  to the W49/W50 2-vCPU sandbox rows (load average ~31 on this shared device).
+
+**The real defect the plugin cold build surfaced and the fix:** the real-world
+`globset` unit's `crate_emit_with` stalled for over an hour in
+`identity::body_identity` — the per-body type-shape walk expanded without bound
+on dense recursive/shared type graphs (and `hash_def_shape` leaked its recursion
+guard without calling `leave`). `crates/smelt-codegen/src/identity.rs` now caps
+the type-shape walk at a deterministic per-body node budget (`TYPE_NODE_BUDGET =
+65_536`; past it shapes fold to the `~` marker) and releases the def-shape
+guard. Unit test `the_type_shape_walk_has_a_finite_node_budget` pins the budget.
+With the fix the plugin probe completed its cold build + 23 cycles in 1,175.8 s.
+
+Gates on the changed tree: `cargo fmt --all -- --check` green; clippy pedantic
+ZERO (`cargo clippy --workspace --all-targets --all-features -- -D warnings -W
+clippy::pedantic`); no new `#[allow]`/`#[expect]`; `m2_identity` 3/3 and
+`smelt-codegen --lib` 8/8 with `RUST_TEST_THREADS=1`. Not-run (honest): the full
+workspace suite on this session's wall budget; REF-MAC/cross-host/macOS lanes.
