@@ -1587,15 +1587,16 @@ fn encode_aarch64_inst(
         }
         // The 64-bit product overflows iff the high half (`SMULH`) is not
         // the sign-extension of the low half: MUL into dst, SMULH into the
-        // intra-procedure scratch x17, SUBS xzr against `dst ASR #63`, and
-        // the CSET reads the V the comparison sets.
+        // intra-procedure scratch x17, SUBS xzr against `dst ASR #63` (the
+        // comparison is equal when no overflow occurred), and the CSET
+        // reads the Z the comparison sets — CSET NE = CSINC ..., EQ.
         Op::MulOv => {
             out.push(0x9B00_7C00 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | reg(inst.dst));
             out.push(0x9B40_7C00 | (reg(inst.b) << 16) | (reg(inst.a) << 5) | 0x11);
             out.push(
                 0xEB00_0000 | (0b10 << 22) | (reg(inst.dst) << 16) | (63 << 10) | (17 << 5) | 31,
             );
-            out.push(cset_vs(reg(inst.dst)));
+            out.push(cset_ne(reg(inst.dst)));
             Ok(None)
         }
         Op::CmpLt | Op::CmpEq | Op::CmpNe | Op::CmpLe | Op::CmpGt | Op::CmpGe => {
@@ -1624,6 +1625,12 @@ fn encode_aarch64_inst(
 /// with the inverted condition VC for the VS read).
 const fn cset_vs(rd: u32) -> u32 {
     0x9A80_0000 | (31 << 16) | (7 << 12) | (1 << 10) | (31 << 5) | rd
+}
+
+/// `CSET Xd, NE` — `CSINC Xd, XZR, XZR, EQ`: the comparison-equal flag
+/// inverted into a 0/1 word (the `MulOv` overflow read).
+const fn cset_ne(rd: u32) -> u32 {
+    0x9A80_0000 | (31 << 16) | (1 << 10) | (31 << 5) | rd
 }
 
 /// Encode the `AArch64` guard, call, and terminator ops — everything that

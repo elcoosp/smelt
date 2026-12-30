@@ -280,6 +280,16 @@ fn the_div_rem_leaves_cover_through_the_real_plugin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Execute one linked body with the mini-ABI's two word arguments on the
+/// host's lane.
+fn call_words(handle: &smelt_cas::EntryHandle, a: u64, b: u64) -> u64 {
+    if cfg!(target_arch = "aarch64") {
+        handle.call_aarch64_words(a, b)
+    } else {
+        handle.call_x86_64_words(a, b)
+    }
+}
+
 /// The differential `should_panic` legs at BOTH edges: the zero-divisor
 /// arm and the `i64::MIN`/-1 overflow arm of each body panic with the
 /// STOCK message class through the W53 GOT-indirect call,
@@ -287,7 +297,10 @@ fn the_div_rem_leaves_cover_through_the_real_plugin() {
 /// planted wrapping-instead-of-checked encoding would return the wrapped
 /// word and the catch would see `Ok`, which fails the leg.
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 fn the_zero_and_overflow_edges_panic_with_the_stock_message_classes() {
     use std::panic::AssertUnwindSafe;
     let driver = driver_binary();
@@ -321,7 +334,7 @@ fn the_zero_and_overflow_edges_panic_with_the_stock_message_classes() {
             .1;
         let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
             .expect("the dual-map image opens")
-            .with_isa(smelt_cas::Isa::X86_64);
+            .with_isa(smelt_image::host_isa());
         image
             .reserve_extern(smelt_cas::panic_extern_symbol())
             .expect("the panic symbol reserves");
@@ -336,7 +349,7 @@ fn the_zero_and_overflow_edges_panic_with_the_stock_message_classes() {
             .entry_handle(symbol)
             .expect("the body published through the GOT");
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let _ = handle.call_x86_64_words(a.cast_unsigned(), b.cast_unsigned());
+            let _ = call_words(&handle, a.cast_unsigned(), b.cast_unsigned());
         }));
         let payload = outcome
             .err()
@@ -350,6 +363,10 @@ fn the_zero_and_overflow_edges_panic_with_the_stock_message_classes() {
             message, expected,
             "the forged {op}({a}, {b}) edge panics with the stock message class"
         );
+        // Keep the mapping alive until the test ends: the FDE registration
+        // is process-wide and a later image reusing this slot would be
+        // shadowed by this body's rows.
+        std::mem::forget(image);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -359,7 +376,10 @@ fn the_zero_and_overflow_edges_panic_with_the_stock_message_classes() {
 /// cannot trap — the magnitude corners, the negative dividends, and the
 /// MIN/MAX edges (every pair whose `checked_div` answers).
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 fn the_non_trapping_arms_stay_value_identical_to_stock() {
     let driver = driver_binary();
     let plugin = plugin_dylib();
@@ -370,7 +390,7 @@ fn the_non_trapping_arms_stay_value_identical_to_stock() {
     let ingots = crate_ingots(&evidence, CRATE);
     let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
         .expect("the dual-map image opens")
-        .with_isa(smelt_cas::Isa::X86_64);
+        .with_isa(smelt_image::host_isa());
     image
         .reserve_extern(smelt_cas::panic_extern_symbol())
         .expect("the panic symbol's GOT entry reserves");
@@ -395,12 +415,20 @@ fn the_non_trapping_arms_stay_value_identical_to_stock() {
                     .expect("the body published through the GOT")
             };
             assert_eq!(
-                handle("divremw57::div").call_x86_64_words(a.cast_unsigned(), b.cast_unsigned()),
+                call_words(
+                    &handle("divremw57::div"),
+                    a.cast_unsigned(),
+                    b.cast_unsigned()
+                ),
                 expected_div.cast_unsigned(),
                 "the forged div is value-identical to stock on ({a}, {b})"
             );
             assert_eq!(
-                handle("divremw57::rem").call_x86_64_words(a.cast_unsigned(), b.cast_unsigned()),
+                call_words(
+                    &handle("divremw57::rem"),
+                    a.cast_unsigned(),
+                    b.cast_unsigned()
+                ),
                 expected_rem.cast_unsigned(),
                 "the forged rem is value-identical to stock on ({a}, {b})"
             );
