@@ -18,7 +18,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use smelt_engine::Pool;
-use smelt_engine::daemon::{DaemonSpec, reachable, serve, socket_path};
+use smelt_engine::daemon::{
+    DAEMON_POOL, DAEMON_POOL_MAX, DaemonSpec, pool_target, reachable, serve, socket_path,
+};
 use smelt_engine::proto::{Job, PROTO_VERSION};
 
 fn scratch(name: &str) -> PathBuf {
@@ -220,6 +222,28 @@ fn wait_for_pids(path: &Path, timeout: Duration) -> Vec<u32> {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn wait_for_pid_count(path: &Path, count: usize, timeout: Duration) -> Vec<u32> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let pids = read_pids(path);
+        if pids.len() >= count {
+            return pids;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {count} worker pids, saw {}",
+            pids.len()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn open_connected(socket: &Path) -> UnixStream {
+    let stream = UnixStream::connect(socket).unwrap();
+    assert_eq!(read_handshake(&stream), expected_handshake());
+    stream
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -444,5 +468,89 @@ fn socket_path_is_stable_per_arena() {
     let other = socket_path(&dir.join("b/target/smelt/arena.cas"));
     assert_eq!(first, same, "the same arena names one socket");
     assert_ne!(first, other, "two roots never share a socket");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pool_target_tracks_demand_within_bounds() {
+    assert_eq!(pool_target(0), DAEMON_POOL);
+    assert_eq!(pool_target(1), DAEMON_POOL);
+    assert_eq!(pool_target(3), 3);
+    assert_eq!(pool_target(usize::MAX), DAEMON_POOL_MAX);
+}
+
+#[test]
+fn prewarm_is_capped_to_the_bounded_stack() {
+    let dir = scratch("prewarm-cap");
+    let driver = write_driver(&dir);
+    let pidfile = dir.join("pids");
+    let spec = spec_for(&dir, &driver, Duration::from_secs(30), 99);
+    let mut daemon = Daemon::spawn(&spec, Some(&pidfile));
+    wait_for_pid_count(&pidfile, DAEMON_POOL_MAX, Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        read_pids(&pidfile).len(),
+        DAEMON_POOL_MAX,
+        "the idle stack stays bounded at the cap"
+    );
+    daemon.kill();
+    let _ = fs::remove_file(&spec.socket);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_parallel_burst_grows_the_ready_stack_to_its_demand() {
+    let dir = scratch("demand");
+    let driver = write_driver(&dir);
+    let pidfile = dir.join("pids");
+    let spec = spec_for(&dir, &driver, Duration::from_secs(30), 1);
+    let mut daemon = Daemon::spawn(&spec, Some(&pidfile));
+    wait_for_pid_count(&pidfile, 1, Duration::from_secs(5));
+
+    let first: Vec<UnixStream> = (0..3).map(|_| open_connected(&spec.socket)).collect();
+    wait_for_pid_count(&pidfile, 3, Duration::from_secs(5));
+    drop(first);
+    wait_for_pid_count(&pidfile, 6, Duration::from_secs(5));
+
+    let second: Vec<UnixStream> = (0..3).map(|_| open_connected(&spec.socket)).collect();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        read_pids(&pidfile).len(),
+        6,
+        "the next parallel burst attaches to the prewarmed stack"
+    );
+    drop(second);
+    wait_for_pid_count(&pidfile, 9, Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(read_pids(&pidfile).len(), 9);
+
+    daemon.kill();
+    let _ = fs::remove_file(&spec.socket);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_refills_never_spawn_workers_past_the_target() {
+    let dir = scratch("refill");
+    let driver = write_driver(&dir);
+    let pidfile = dir.join("pids");
+    let spec = spec_for(&dir, &driver, Duration::from_secs(30), DAEMON_POOL_MAX);
+    let mut daemon = Daemon::spawn(&spec, Some(&pidfile));
+    wait_for_pid_count(&pidfile, DAEMON_POOL_MAX, Duration::from_secs(5));
+
+    let burst: Vec<UnixStream> = (0..6).map(|_| open_connected(&spec.socket)).collect();
+    wait_for_pid_count(&pidfile, DAEMON_POOL_MAX + 2, Duration::from_secs(5));
+    drop(burst);
+    let expected = DAEMON_POOL_MAX + 2 + DAEMON_POOL_MAX;
+    wait_for_pid_count(&pidfile, expected, Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        read_pids(&pidfile).len(),
+        expected,
+        "each closing connection reserves at most one refill slot"
+    );
+
+    daemon.kill();
+    let _ = fs::remove_file(&spec.socket);
     let _ = fs::remove_dir_all(&dir);
 }

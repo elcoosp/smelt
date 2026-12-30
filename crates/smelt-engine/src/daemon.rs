@@ -43,11 +43,24 @@ pub fn socket_path(arena: &Path) -> PathBuf {
         .join(format!("{short}.sock"))
 }
 
-/// How many never-used workers a daemon keeps ready. One is enough for
-/// the serial unit stream the two-crate fixture shows, and it keeps the
-/// idle footprint to a single rustc-loaded process; a parallel build
-/// opens more connections and the daemon spawns those on demand.
+/// The floor of the daemon's never-used worker stack. One keeps a
+/// serial root's idle footprint to a single rustc-loaded process; a
+/// parallel build raises the stack to the demand it observes.
 pub const DAEMON_POOL: usize = 1;
+
+/// How many never-used workers a daemon keeps ready at most. A worker
+/// holds a rustc-loaded process (~27 MB RSS measured here), so the idle
+/// stack is capped at a small constant rather than the machine's core
+/// count: enough to cover a parallel edit loop without letting an idle
+/// root pin a worker per core.
+pub const DAEMON_POOL_MAX: usize = 4;
+
+/// The worker stack a daemon should keep for a build that used `slots`:
+/// its measured slot demand, clamped to the bounded idle stack.
+#[must_use]
+pub fn pool_target(slots: usize) -> usize {
+    slots.clamp(DAEMON_POOL, DAEMON_POOL_MAX)
+}
 
 /// How long a daemon with no connection exits after. Long enough that a
 /// human's edit-build-edit loop keeps its warm stack, short enough that
@@ -120,13 +133,61 @@ fn lock_socket(socket: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// The daemon's ready stack and the capacity its refills must respect.
+/// `filling` counts refills that reserved a slot before spawning outside
+/// the lock, so a burst of closing connections cannot spawn redundant
+/// workers past the target and retire them.
+struct ReadyPool {
+    workers: Vec<FreshWorker>,
+    target: usize,
+    filling: usize,
+}
+
+impl ReadyPool {
+    fn new(target: usize) -> Self {
+        Self {
+            workers: Vec::new(),
+            target,
+            filling: 0,
+        }
+    }
+
+    fn take(&mut self) -> Option<FreshWorker> {
+        self.workers.pop()
+    }
+
+    fn reserve_refill(&mut self) -> bool {
+        if self.workers.len() + self.filling < self.target {
+            self.filling += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_refill(&mut self, worker: Option<FreshWorker>) {
+        self.filling = self.filling.saturating_sub(1);
+        if let Some(worker) = worker {
+            if self.workers.len() < self.target {
+                self.workers.push(worker);
+            } else {
+                retire(worker);
+            }
+        }
+    }
+
+    fn raise_target(&mut self, demand: usize) {
+        self.target = pool_target(self.target.max(demand));
+    }
+}
+
 /// Fill the ready stack: every worker pays the sysroot dylib load, so
 /// the initial workers spawn on their own threads and the first client
 /// waits for its hand-over.
-fn spawn_pool(spec: &DaemonSpec) -> Arc<Mutex<Vec<FreshWorker>>> {
-    let pool: Arc<Mutex<Vec<FreshWorker>>> = Arc::new(Mutex::new(Vec::new()));
+fn spawn_pool(spec: &DaemonSpec) -> Arc<Mutex<ReadyPool>> {
+    let pool = Arc::new(Mutex::new(ReadyPool::new(pool_target(spec.pool))));
     let ready: Vec<FreshWorker> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..spec.pool.max(1))
+        let handles: Vec<_> = (0..pool_target(spec.pool))
             .map(|_| scope.spawn(|| fresh_worker(spec).ok()))
             .collect();
         handles
@@ -135,7 +196,7 @@ fn spawn_pool(spec: &DaemonSpec) -> Arc<Mutex<Vec<FreshWorker>>> {
             .collect()
     });
     if let Ok(mut guard) = pool.lock() {
-        guard.extend(ready);
+        guard.workers.extend(ready);
     }
     pool
 }
@@ -184,7 +245,7 @@ fn accept_connections(
     listener: &UnixListener,
     wake_reader: &UnixStream,
     spec: &DaemonSpec,
-    pool: &Arc<Mutex<Vec<FreshWorker>>>,
+    pool: &Arc<Mutex<ReadyPool>>,
     last: &Arc<Mutex<Instant>>,
     active: &Arc<AtomicUsize>,
 ) {
@@ -228,7 +289,10 @@ fn accept_connections(
         let pool = Arc::clone(pool);
         let spec = spec.clone();
         let active = Arc::clone(active);
-        active.fetch_add(1, Ordering::Relaxed);
+        let now = active.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut guard) = pool.lock() {
+            guard.raise_target(now);
+        }
         std::thread::spawn(move || {
             serve_connection(stream, &pool, &spec);
             active.fetch_sub(1, Ordering::Relaxed);
@@ -269,9 +333,10 @@ pub fn serve(spec: &DaemonSpec) -> std::io::Result<()> {
     accept_connections(&listener, &wake_reader, spec, &pool, &last, &active);
     stop.store(true, Ordering::Relaxed);
     let _ = std::fs::remove_file(&spec.socket);
-    let held: Vec<FreshWorker> = pool
-        .lock()
-        .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard));
+    let held: Vec<FreshWorker> = pool.lock().map_or_else(
+        |_| Vec::new(),
+        |mut guard| std::mem::take(&mut guard.workers),
+    );
     for worker in held {
         retire(worker);
     }
@@ -282,8 +347,8 @@ pub fn serve(spec: &DaemonSpec) -> std::io::Result<()> {
 /// relay both directions until either side closes, then retire the used
 /// worker (it has run a session — §2.3.1 retires it either way) and
 /// refill the stack behind it.
-fn serve_connection(stream: UnixStream, pool: &Arc<Mutex<Vec<FreshWorker>>>, spec: &DaemonSpec) {
-    let taken = pool.lock().ok().and_then(|mut guard| guard.pop());
+fn serve_connection(stream: UnixStream, pool: &Arc<Mutex<ReadyPool>>, spec: &DaemonSpec) {
+    let taken = pool.lock().ok().and_then(|mut guard| guard.take());
     let Some(worker) = taken.or_else(|| fresh_worker(spec).ok()) else {
         return;
     };
@@ -318,18 +383,15 @@ fn serve_connection(stream: UnixStream, pool: &Arc<Mutex<Vec<FreshWorker>>>, spe
     let _ = pump.join();
     end_child(&mut child);
     // Refill only what the stack is missing: a build that retires several
-    // slots closes several connections at once, and each one spawning a
-    // rustc-loaded worker would thrash a small host.
-    let room = pool
-        .lock()
-        .map_or(0, |guard| spec.pool.max(1).saturating_sub(guard.len()));
-    if room > 0
-        && let Ok(fresh) = fresh_worker(spec)
-        && let Ok(mut guard) = pool.lock()
-    {
-        if guard.len() < spec.pool.max(1) {
-            guard.push(fresh);
-        } else {
+    // slots closes several connections at once. The reservation counts
+    // refills already spawning outside the lock, so each closing
+    // connection spawns at most one worker and never more than the target.
+    let reserved = pool.lock().is_ok_and(|mut guard| guard.reserve_refill());
+    if reserved {
+        let fresh = fresh_worker(spec).ok();
+        if let Ok(mut guard) = pool.lock() {
+            guard.finish_refill(fresh);
+        } else if let Some(fresh) = fresh {
             retire(fresh);
         }
     }

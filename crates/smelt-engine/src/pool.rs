@@ -184,6 +184,10 @@ pub struct Pool {
     sender: Sender<(usize, u64, std::io::Result<Outcome>)>,
     receiver: mpsc::Receiver<(usize, u64, std::io::Result<Outcome>)>,
     reader: Vec<Option<JoinHandle<()>>>,
+    /// Whether this pool already launched the root's daemon at shutdown;
+    /// the explicit [`Pool::shutdown`] and the `Drop` that follows must
+    /// not race two daemons (and two stack sizes) for one root.
+    daemon_started: bool,
 }
 
 impl Pool {
@@ -226,6 +230,7 @@ impl Pool {
             sender,
             receiver,
             reader: (0..count).map(|_| None).collect(),
+            daemon_started: false,
         }
     }
 
@@ -321,6 +326,7 @@ impl Pool {
     ///
     /// Returns [`DriverError::Io`] when a drain write fails.
     pub fn shutdown(&mut self) -> Result<(), DriverError> {
+        let used = self.slots.iter().filter(|slot| slot.is_some()).count();
         for slot in 0..self.slots.len() {
             if let Some(mut worker) = self.slots[slot].take() {
                 if write_request(&mut worker.stdin, &Request::Quit).is_ok() {
@@ -339,9 +345,11 @@ impl Pool {
         // behind. The daemon settles in the background and this build
         // pays nothing for it.
         if std::env::var_os("SMELT_DAEMON_BINARY").is_some()
+            && !self.daemon_started
             && !crate::daemon::socket_path(&self.arena).exists()
         {
-            start_daemon(&self.driver, &self.arena, &self.incremental);
+            start_daemon(&self.driver, &self.arena, &self.incremental, used);
+            self.daemon_started = true;
         }
         Ok(())
     }
@@ -546,9 +554,10 @@ pub(crate) fn spawn_worker_child(
 
 /// Start the root's worker daemon in the background: the CLI host when it
 /// named itself (`SMELT_DAEMON_BINARY`), the driver otherwise. The daemon
-/// warms a stack of never-used workers while the caller carries on, so
-/// the next invocation finds one ready (W108).
-fn start_daemon(driver: &Path, arena: &Path, incremental: &Path) {
+/// warms a stack of never-used workers sized by this build's used slots
+/// while the caller carries on, so the next invocation finds its parallel
+/// demand ready (W108, W116).
+fn start_daemon(driver: &Path, arena: &Path, incremental: &Path, slots: usize) {
     let socket = crate::daemon::socket_path(arena);
     if let Some(parent) = socket.parent()
         && std::fs::create_dir_all(parent).is_err()
@@ -564,7 +573,7 @@ fn start_daemon(driver: &Path, arena: &Path, incremental: &Path) {
         .arg(arena)
         .arg(incremental)
         .arg(&socket)
-        .arg(crate::daemon::DAEMON_POOL.to_string())
+        .arg(crate::daemon::pool_target(slots).to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

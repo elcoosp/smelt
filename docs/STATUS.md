@@ -1263,3 +1263,22 @@ of the baseline median (and the lost-arm scale check reads medians) instead of t
 failed 3/5 on macOS CI under contention. A deterministic control (`the_timing_detector_tolerates_noise_and_keeps_its_teeth`)
 pins both sides: a noisy host with spiked samples still fires, while a planted full-re-typeck regression, a weak reuse
 saving and ties fail.
+
+### W116 — the resident daemon prewarms to the build's parallel slot demand
+
+The daemon's ready stack was fixed at one worker (`DAEMON_POOL = 1`), so every parallel build paid the ~21 ms worker
+exec again for every extra slot. The pool now reports the slots the build actually used to the daemon it starts:
+`daemon::pool_target` clamps that demand to `[DAEMON_POOL, DAEMON_POOL_MAX]`, with `DAEMON_POOL_MAX = 4` keeping
+the idle stack bounded (~27 MB RSS per rustc-loaded worker here). A daemon also raises its target to the peak
+concurrent connection count it serves, so a build that outgrows its initial stack is met by a warm stack next
+time. Closing connections reserve a refill slot before spawning outside the lock, so a burst beyond the target
+cannot spawn redundant workers that are immediately retired; `Pool::shutdown` also records that it launched the
+daemon, so the explicit shutdown and its `Drop` no longer race two daemon starts with different stack sizes.
+`crates/smelt-engine/tests/daemon_lifecycle.rs` grew from 8 to 12 tests (bounded prewarm cap, burst demand growth,
+concurrent-refill reservation, and the `pool_target` bounds).
+
+Measured on a scratch fixture with four independent workspace libs and a warm daemon: the per-round four-connection
+daemon handoff max latency fell from a 25.6 ms median (min 19.3 ms) to 0.3 ms (min 0.2 ms), 8 rounds each. End-to-
+end edit and cold wall-clock medians on this host under concurrent load did not separate above the noise (16
+alternating edit pairs: 408.3 ms old vs 399.6 ms new; 4 cold pairs: 123.8 ms vs 133.1 ms), so the pinned gain is
+the removed worker-spawn cost inside each build; the idle daemon holds at most four prewarmed workers.
