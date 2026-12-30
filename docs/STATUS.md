@@ -1211,3 +1211,55 @@ Measured on the two-crate fixture (`compare-engines.py --reps 3 --warmups 1`, sa
 In a working directory with a warm daemon (the edit loop the daemon exists for) the same run measures 46–48 ms for
 a one-body edit instead of 92 ms. The cold column is unchanged: the comparator copies the fixture to a fresh path
 per rep, so no daemon can be warm there.
+
+### W108 follow-up — the daemon relay no longer uses `std::io::copy`
+
+The Linux CI test jobs hung rather than failed: the daemon relayed worker traffic with `std::io::copy`, which on
+Linux lowers a socket→pipe copy to `splice()`; the request could stall in the kernel with the client's bytes
+already written, leaving a build waiting forever for an outcome the worker never saw. Both relay directions in
+`crates/smelt-engine/src/daemon.rs` now use an explicit bounded read/write loop, which relays the protocol's small
+messages identically on every platform.
+
+### W109 — the warm path sheds three measured costs
+
+- `build_script.rs::script_dir_of` checked the checkout-local package dir first and touched the `~/.cargo/registry`
+  tree only when no local dir answered.
+- `sched.rs::harvest` no longer waits the 2 ms poll tick when no slot is in flight.
+- `smelt test`'s harness `--list` inventory is cached in the store under the crate's harness content key.
+
+### W110 — the resident daemon's lifecycle and relay tests
+
+`crates/smelt-engine/tests/daemon_lifecycle.rs` (8 tests) covers repeated and concurrent handshake/byte-relay
+connections, stale-socket replacement, the concurrent-bind race, idle-exit and root-gone exit (with retained worker
+pids confirmed dead), the pool fallback against a daemon that stalls mid-handshake, and `socket_path` stability.
+The tests surfaced and fixed real lifecycle defects: workers are reaped on handshake failure; a per-socket `flock`
+serializes the stale-check-and-bind so racing daemons cannot unlink a winner's socket; shutdown goes through a wake
+pipe so held workers are ended and the socket removed without `process::exit`; the outcome relay shuts the socket
+down fully so a blocked request pump releases. The pool applies a 1 s attach-handshake timeout so a wedged daemon
+falls back to a direct worker spawn, and reaps a worker when handshake or pipe setup fails.
+
+### W111 — the `smelt test` no-op path ingests the workspace graph once
+
+`harness_targets` ingested the workspace graph (Cargo.lock + manifests) twice per crate — once for the harness
+digest and again for the harness argv — and the path opened the records store three extra times per run. The graph
+is now ingested once and each crate's direct dependencies feed both the digest and the argv, and
+`harness_selections`/`covered_image_ride` share the run's `FileStore`. On the two-crate fixture the
+`harness_targets` phase fell from ~0.46 ms to ~0.23 ms quiet (3 of 4 graph ingests removed); the pinned test
+`m9_w111_test_noop` checks stored verdicts, unchanged harness binaries and a stable `--json` answer.
+
+### W112 — the daemon host no longer pays a `rustc --print sysroot` query
+
+`start_daemon` set a loader path on the daemon host, but the host is the rustc-free `smelt` CLI and its workers get
+the loader path inside `spawn_worker_child`; the query was a subprocess on every build that started a daemon. The
+build report now carries the committed generation and `answer_key`, so `smelt build` leases its answer without
+re-opening the records store it just committed to, and `checkout_answer` opens the store once. Measured on this Mac
+on a scratch two-crate root with the daemon cleared before each run (median of 12): `build --no-plugin` fell from
+43.0 ms to 9.4 ms (release, no daemon) and 49.9 ms to 16.5 ms (debug, no daemon).
+
+### W113 — the deterministic timing gates stopped flaking on loaded hosts
+
+The FE red-green timing tests now use nine paired lineages and gate on the paired median saving clearing a 10 % margin
+of the baseline median (and the lost-arm scale check reads medians) instead of the four-of-five wins count, which
+failed 3/5 on macOS CI under contention. A deterministic control (`the_timing_detector_tolerates_noise_and_keeps_its_teeth`)
+pins both sides: a noisy host with spiked samples still fires, while a planted full-re-typeck regression, a weak reuse
+saving and ties fail.
