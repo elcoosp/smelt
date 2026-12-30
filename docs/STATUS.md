@@ -1307,3 +1307,21 @@ unchanged. The steady-state timings on the shared host were noise-dominated (col
 `du-walk` 10.580 → 5.610 ms, `build-noop` 25.103 → 8.961 ms, `replay` 24.797 → 9.358 ms, `test-noop`
 96.220 → 9.701 ms, `wrap-hit` 21.022 → 18.947 ms. `bounds:no-op-rebuild` is absent from the canonical report and
 left untouched. The ratchet self-test and the perf-tooling tests pass.
+
+### W120 — the corpus-scale covered warm-load legs re-verified after W108–W117
+
+Re-ran the corpus-scale covered-path legs solo (`RUST_TEST_THREADS=1`) on the device macOS arm64 host at
+`c8cb462`; all green, no engine defect surfaced and no code changed:
+
+- `cargo test -p smelt-driver --test m9_corpus_covered_artifact` — 1/1, 274.11 s: the cold CORPUS-50 build
+  closed 0/50 units with a stock CG session, the warm leaf edit (`c049`) rebuilt only that unit with zero stock
+  CG, the fresh ingot-link artifact moved and content-keyed, the probe (43) and cross-crate `mix` executed
+  through the linked image, and the no-edit rebuild was byte-identical.
+- `cargo test -p smelt-driver --test m9_w55_covered_warm_load` — 1/1, 344.70 s: the resident session's cold
+  cycle opened evidence 50 times; the 1-unit warm cycle rebuilt only the leaf with `evidence_open` 1 open,
+  `ingot_link` 1 link, zero stock CG sessions, and the fresh artifact content-keyed into the record.
+- `cargo test -p xtask --test m9_plugin_warm_speed` — 4/4, 43.63 s (plugin warm-edit breakdown, resident
+  store/pool reuse, covered/refused leaf, dev-scale counts).
+- `cargo test -p xtask --test m8_warm_edit_scale --test m9_warm_path_reuse` — 12 passed, 1 ignored, 41.43 s.
+- `cargo test -p xtask --test m9_warm_path_reuse -- --ignored --nocapture` — 1/1, 847.29 s: the CORPUS-50
+  plugin warm-edit row recorded with the plugin-run evidence (`libsmelt_codegen` command and `plugin ran:`).
