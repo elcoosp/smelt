@@ -1325,3 +1325,23 @@ Re-ran the corpus-scale covered-path legs solo (`RUST_TEST_THREADS=1`) on the de
 - `cargo test -p xtask --test m8_warm_edit_scale --test m9_warm_path_reuse` — 12 passed, 1 ignored, 41.43 s.
 - `cargo test -p xtask --test m9_warm_path_reuse -- --ignored --nocapture` — 1/1, 847.29 s: the CORPUS-50
   plugin warm-edit row recorded with the plugin-run evidence (`libsmelt_codegen` command and `plugin ran:`).
+
+### W118 — AArch64 `MulOv` overflow flag fixed; differentials execute natively on arm64
+
+The W55-close note named the AArch64 call-trampoline class as unfixed ground. Verified natively on this arm64 host:
+the AArch64 `Op::Call` trampoline already saves/restores x2–x9 and x29/x30 in an 80-byte aligned frame. Native
+execution instead exposed a real `MulOv` encoding defect: Rust's `SMULH` + `SUBS` comparison sets Z when no
+overflow occurs, but the encoder emitted `CSET VS`; overflowing `mul` returned instead of panicking. The encoder now
+uses `CSET NE` (`cset_ne`), and the W51/W53/W54/W55/W56/W57 differentials run on the host lane through
+`smelt_image::host_isa()` and the host call dispatch (the chained cross-crate GOT-call `mix` executes natively on
+arm64; x86-64 coverage retained). Execution-test mappings are kept alive across repeated caught-panic cases so a
+process-wide FDE registration cannot shadow a reused image slot.
+
+### W119 — the cold worker spawn no longer shells out to `rustc --print sysroot`
+
+`Pool`'s first worker spawn ran `rustc --print sysroot` (~45 ms) to build the loader path; `sysroot_libdir` now
+resolves `<sysroot>/lib` directly from the rustup toolchain directory (via `RUSTUP_TOOLCHAIN`, the nearest
+`rust-toolchain.toml` channel, or rustup's default setting, matching the host-suffixed toolchain dir), falling back
+to the query only when the layout is not rustup's. Cold fresh-copy worker-spawn on the two-crate fixture dropped
+from ~59 ms to ~31–48 ms (warmer binary-cache runs; the remaining ~21 ms/worker is the sysroot dylib load in each
+fresh worker). Four unit tests pin the toolchain-dir selection.
