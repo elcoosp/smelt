@@ -1282,3 +1282,28 @@ daemon handoff max latency fell from a 25.6 ms median (min 19.3 ms) to 0.3 ms (m
 end edit and cold wall-clock medians on this host under concurrent load did not separate above the noise (16
 alternating edit pairs: 408.3 ms old vs 399.6 ms new; 4 cold pairs: 123.8 ms vs 133.1 ms), so the pinned gain is
 the removed worker-spawn cost inside each build; the idle daemon holds at most four prewarmed workers.
+
+### W114 — CI jobs fail fast on a hang
+
+The CI workflows now carry explicit bounds: the `gates` job is capped at 75 minutes with step timeouts (rustup
+install 10, fmt 10, clippy 45, allow scan 5, tests 60, benches 45), and the release workflow's `universal-macos` job
+is capped the same way. A hang that previously ran six hours before GitHub cancelled it now fails within the step's
+budget. YAML parses and `actionlint` passes.
+
+### W115 — the release CLI uses release driver and plugin artifacts
+
+`crates/smelt/src/run.rs`'s `workspace_target()` always resolved `target/debug`, so a release `smelt` binary loaded
+the debug `smelt-codegen` dylib and debug `smelt-driver` — including for `scripts/compare-engines.py`'s release
+benchmarks. A `BuildProfile` helper now selects `target/<profile>` and matching cargo flags from the binary's own
+profile (`debug_assertions`), covering the driver, plugin and test fork-server paths. Debug builds and tests are
+unchanged. The steady-state timings on the shared host were noise-dominated (cold 241.1 → 264.7 ms, edit
+143.5 → 149.9 ms, test no-op 19.8 → 19.6 ms); the build output confirms the release binary now resolves
+`target/release/libsmelt_codegen.dylib`.
+
+### W117 — the measured perf rows re-baselined after W105–W113
+
+`perf/baselines.json` was re-measured on `mac-mini-m4-macos-arm64` at `c3b0dc5` through `scripts/perf-measure.py`
+(3 discarded warmups + 21 samples) and written back through `scripts/perf-ratchet.py --update-baselines`:
+`du-walk` 10.580 → 5.610 ms, `build-noop` 25.103 → 8.961 ms, `replay` 24.797 → 9.358 ms, `test-noop`
+96.220 → 9.701 ms, `wrap-hit` 21.022 → 18.947 ms. `bounds:no-op-rebuild` is absent from the canonical report and
+left untouched. The ratchet self-test and the perf-tooling tests pass.
