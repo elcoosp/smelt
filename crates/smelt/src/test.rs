@@ -47,7 +47,7 @@
 //! proves the fold has teeth, and a later slice's instrumented reads
 //! plug into the same [`TestSpec`] without a key-format change).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -55,14 +55,15 @@ use std::process::Command;
 use std::time::Duration;
 
 use smelt_cas::{
-    Attempt, CodeId, ExecViolation, FileStore, Graph, Lockfile, Manifest, Outcome, Postings,
-    Record, SelectionRecord, Store, Tag, TargetKind, TestSpec, Verdict, covered_emit_key,
-    drive_exec, harness_selection_key, harness_session_key, result_key, select, selection_key,
-    test_key,
+    Attempt, CodeId, ExecViolation, FileStore, Graph, Ingot, Lockfile, Manifest, Outcome, Postings,
+    Record, RelocKind, SelectionRecord, Store, Tag, TargetKind, TestSpec, Verdict,
+    covered_emit_key, drive_exec, harness_selection_key, harness_session_key, result_key, select,
+    selection_key, test_key,
 };
 use smelt_engine::{BuildReport, DriverError};
 use smelt_image::{
-    bind_stock_panic, dev_image_for, host_isa, link_crate_ingots, register_crate_unwind,
+    IngotBinding, bind_stock_panic, dev_image_for, host_isa, link_crate_ingots_mixed,
+    register_crate_unwind,
 };
 
 use crate::fork_server::{AttemptRequest, ForkServerPool};
@@ -466,6 +467,62 @@ fn render_json(context: &RenderContext<'_>) -> String {
     format!("{object}\n")
 }
 
+/// The covered bodies safe for the test-path probe: bodies whose
+/// transitive call graph names no pending foreign extern (only the stock
+/// panic seam is bound by [`bind_stock_panic`]). A mixed harness build can
+/// cover a test body that calls `core::panicking::assert_failed` or another
+/// LLVM-tier helper; linking it is fine (the mixed link reserves its GOT
+/// entry), but calling it under the two-word probe would enter an unbound
+/// slot, so the probe rides only the bodies whose calls all resolve.
+fn probe_safe_symbols(
+    store: &FileStore,
+    bindings: &[IngotBinding],
+    externs: &[u64],
+) -> BTreeSet<u64> {
+    const UNREADABLE: u64 = u64::MAX;
+    let mut graph: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for bound in bindings {
+        let targets = store
+            .get(&bound.key)
+            .ok()
+            .flatten()
+            .and_then(|(_, bytes)| Ingot::from_bytes(&bytes).ok())
+            .map_or_else(
+                || vec![UNREADABLE],
+                |ingot| {
+                    ingot
+                        .relocs()
+                        .iter()
+                        .filter(|reloc| reloc.kind_enum().is_some_and(RelocKind::is_got_call))
+                        .map(|reloc| reloc.target)
+                        .collect()
+                },
+            );
+        graph.insert(bound.binding.symbol, targets);
+    }
+    let mut unsafe_symbols: BTreeSet<u64> = externs.iter().copied().collect();
+    unsafe_symbols.insert(UNREADABLE);
+    loop {
+        let mut changed = false;
+        for (symbol, targets) in &graph {
+            if !unsafe_symbols.contains(symbol)
+                && targets.iter().any(|target| unsafe_symbols.contains(target))
+            {
+                unsafe_symbols.insert(*symbol);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    graph
+        .keys()
+        .filter(|symbol| !unsafe_symbols.contains(symbol))
+        .copied()
+        .collect()
+}
+
 /// The covered crates' image ride (the W53 slice-2 executor seam in the
 /// test path): every covered crate's emitted ingots — the plugin attempt's
 /// records, the W53 panic edges included — link into the dev image (the
@@ -504,9 +561,13 @@ fn covered_image_ride(store: &FileStore, crates: &[String]) -> Vec<String> {
     };
     let mut handles: Vec<(String, u64, smelt_cas::EntryHandle)> = Vec::new();
     for crate_name in covered {
-        match link_crate_ingots(store, &mut image, crate_name) {
+        match link_crate_ingots_mixed(store, &mut image, crate_name) {
             Ok(link) => {
-                for bound in link.bindings {
+                let safe = probe_safe_symbols(store, &link.link.bindings, &link.externs);
+                for bound in link.link.bindings {
+                    if !safe.contains(&bound.binding.symbol) {
+                        continue;
+                    }
                     match image.entry_handle(bound.binding.symbol) {
                         Ok(handle) => {
                             handles.push((crate_name.clone(), bound.binding.symbol, handle));

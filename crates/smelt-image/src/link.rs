@@ -23,6 +23,8 @@
 //! The loader reads; it never writes the store — the CAS mapping stays
 //! read-only on the hot path (§1.3: "Workers open the mapping read-only").
 
+use std::collections::BTreeMap;
+
 use smelt_cas::{
     Binding, CrateIngotIndex, Error, FileStore, Image, ImagePlan, Ingot, Isa, Key, RelocKind,
     Store, Tag, crate_ingot_index_key,
@@ -752,6 +754,56 @@ pub fn link_crate_ingots_ride(
     link_indexed_ingots(store, image, crate_name, true, false).map(|(link, _)| link)
 }
 
+/// Order an index's ingots callees first: a deterministic DFS over the
+/// intra-index call graph in increasing key order, emitting each body
+/// after the bodies its code-control relocations name. A relocation whose
+/// target is not defined by the set (a pending extern or the panic seam)
+/// adds no edge; a cycle is left to the key-order backbone and still
+/// surfaces honestly when the image link finds an unbound symbol.
+fn order_callees_first(ingots: Vec<(Key, Ingot)>) -> Vec<(Key, Ingot)> {
+    fn visit(
+        index: usize,
+        ingots: &[(Key, Ingot)],
+        symbols: &BTreeMap<u64, usize>,
+        state: &mut [u8],
+        order: &mut Vec<usize>,
+    ) {
+        if state[index] != 0 {
+            return;
+        }
+        state[index] = 1;
+        for reloc in ingots[index].1.relocs() {
+            if !is_control_kind(reloc.kind_enum()) {
+                continue;
+            }
+            if let Some(&dependency) = symbols.get(&reloc.target)
+                && state[dependency] == 0
+            {
+                visit(dependency, ingots, symbols, state, order);
+            }
+        }
+        state[index] = 2;
+        order.push(index);
+    }
+    let mut ingots = ingots;
+    ingots.sort_by_key(|(key, _)| *key);
+    let symbols: BTreeMap<u64, usize> = ingots
+        .iter()
+        .enumerate()
+        .map(|(index, (_, ingot))| (ingot.header().symbol, index))
+        .collect();
+    let mut state = vec![0_u8; ingots.len()];
+    let mut order = Vec::with_capacity(ingots.len());
+    for index in 0..ingots.len() {
+        visit(index, &ingots, &symbols, &mut state, &mut order);
+    }
+    let mut slots: Vec<Option<(Key, Ingot)>> = ingots.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|index| slots[index].take().expect("each index appears once"))
+        .collect()
+}
+
 /// The shared link body: fetch + vouch the index's set, reserve the panic
 /// extern, link callees first, and report the bindings. `version_moves`
 /// selects the Conflict lever (see [`link_crate_ingots_ride`]).
@@ -829,19 +881,7 @@ fn link_indexed_ingots(
         externs.dedup();
     }
 
-    // Link callees first (a leaf carries no code-control relocation, a
-    // caller's patch names a bound symbol), then increasing key order.
-    ingots.sort_by(|(left_key, left), (right_key, right)| {
-        let left_calls = left
-            .relocs()
-            .iter()
-            .any(|reloc| is_control_kind(reloc.kind_enum()));
-        let right_calls = right
-            .relocs()
-            .iter()
-            .any(|reloc| is_control_kind(reloc.kind_enum()));
-        left_calls.cmp(&right_calls).then(left_key.cmp(right_key))
-    });
+    let ingots = order_callees_first(ingots);
 
     let mut bindings = Vec::with_capacity(ingots.len());
     for (key, ingot) in &ingots {
