@@ -42,26 +42,33 @@ jobs:
             name: macos-arm64-nightly
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: "rustc-dev, rustfmt, clippy, llvm-tools-preview"
       - name: install the pinned nightly and its components
+        timeout-minutes: 10
         run: rustup toolchain install
       - name: fmt
+        timeout-minutes: 10
         run: cargo fmt --all -- --check
       - name: clippy
+        timeout-minutes: 45
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::pedantic
       - name: allow-attribute scan (must be empty)
+        timeout-minutes: 5
         run: |
           grep -rnE '#!?\[(allow|expect)\(|cfg_attr\([^)]*_allow\(' src/ crates/ tests/ benches/ examples/ build.rs 2>/dev/null && exit 1 || true
       - name: tests
         # Several acceptance tests pin process-global env (CARGO_HOME) for
         # an in-process build and document a single-threaded-per-binary
         # contract; the harness default runs them in parallel.
+        timeout-minutes: 60
         env:
           RUST_TEST_THREADS: 1
         run: cargo test --workspace --all-features
       - name: benches
+        timeout-minutes: 45
         run: cargo test --workspace --benches --all-features

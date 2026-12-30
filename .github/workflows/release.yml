@@ -15,20 +15,24 @@ on:
 jobs:
   universal-macos:
     runs-on: macos-15
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: "rustc-dev, rustfmt, clippy, llvm-tools-preview"
       - name: install the pinned nightly and both macOS targets
+        timeout-minutes: 10
         run: |
           rustup toolchain install
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: build both slices
+        timeout-minutes: 60
         run: |
           cargo build --release -p smelt --target aarch64-apple-darwin
           cargo build --release -p smelt --target x86_64-apple-darwin
       - name: lipo the universal binary and hash it
+        timeout-minutes: 10
         run: |
           lipo -create \
             target/aarch64-apple-darwin/release/smelt \
