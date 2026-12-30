@@ -502,6 +502,18 @@ fn probe_safe_symbols(
     }
     let mut unsafe_symbols: BTreeSet<u64> = externs.iter().copied().collect();
     unsafe_symbols.insert(UNREADABLE);
+    // Probe only leaf bodies of the index: a body that calls another
+    // covered body can take that callee's panic edge while the probe's
+    // two-word call stack has no registered frame for the nested unwind on
+    // x86-64 (the stock panic initiation aborts). The callee itself stays
+    // probeable; the cross-crate calls (libb -> liba) are bound in the
+    // image and are not edges of this index's graph.
+    let defined: BTreeSet<u64> = graph.keys().copied().collect();
+    for (symbol, targets) in &graph {
+        if targets.iter().any(|target| defined.contains(target)) {
+            unsafe_symbols.insert(*symbol);
+        }
+    }
     loop {
         let mut changed = false;
         for (symbol, targets) in &graph {

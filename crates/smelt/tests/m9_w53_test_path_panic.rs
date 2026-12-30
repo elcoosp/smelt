@@ -226,13 +226,11 @@ fn the_test_path_rides_the_panic_call_end_to_end() {
         "the stock comparator runs the same suite: {stock}"
     );
 
-    // The covered image ride: the probe-safe covered bodies bound (the
-    // plugin's emits, the W53 panic edges included), the stock panic extern
-    // bound. W123's cast/width coverage adds one probe-safe harness body on
-    // top of the lib bodies, hence six.
+    // The covered image ride: five covered bodies bound (the plugin's
+    // emits, the W53 panic edges included), the stock panic extern bound.
     assert!(
         report.contains(
-            "covered image ride: 6 covered bodies bound, the stock panic extern bound (W53)"
+            "covered image ride: 5 covered bodies bound, the stock panic extern bound (W53)"
         ),
         "the covered image ride binds the covered bodies: {report}"
     );
