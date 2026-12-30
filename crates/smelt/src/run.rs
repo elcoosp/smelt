@@ -1019,16 +1019,57 @@ pub(crate) fn plugin_dylib() -> Result<PathBuf, RunError> {
     }
 }
 
+/// The cargo profile this binary was built under: the profile dir and
+/// cargo flags the driver and plugin artifacts follow, so a release
+/// `smelt` never mixes in debug artifacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuildProfile {
+    Debug,
+    Release,
+}
+
+impl BuildProfile {
+    /// The profile the running binary was built with (`debug_assertions`
+    /// is on for `debug` and off for `release`).
+    fn current() -> Self {
+        if cfg!(debug_assertions) {
+            Self::Debug
+        } else {
+            Self::Release
+        }
+    }
+
+    /// The cargo target profile directory name.
+    fn dir_name(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Release => "release",
+        }
+    }
+
+    /// The flags `cargo build` takes to select this profile.
+    fn cargo_flags(self) -> &'static [&'static str] {
+        match self {
+            Self::Debug => &[],
+            Self::Release => &["--release"],
+        }
+    }
+}
+
+/// The `target/<profile>` dir for `root` and `profile`.
+fn profile_target(root: &Path, profile: BuildProfile) -> PathBuf {
+    root.join("target").join(profile.dir_name())
+}
+
 /// Build a workspace member: `cargo build` at the workspace root this
-/// binary was compiled from (the same discovery the xtask binary uses).
+/// binary was compiled from (the same discovery the xtask binary uses),
+/// under the same profile this binary was built with.
 pub(crate) fn build_workspace_member(args: &[&str]) -> Result<(), RunError> {
-    let root = workspace_target()
-        .parent()
-        .and_then(Path::parent)
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let root = workspace_root();
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let status = std::process::Command::new(cargo)
         .args(["build"])
+        .args(BuildProfile::current().cargo_flags())
         .args(args)
         .current_dir(&root)
         .status()
@@ -1044,9 +1085,6 @@ pub(crate) fn build_workspace_member(args: &[&str]) -> Result<(), RunError> {
     }
 }
 
-/// The workspace's `target/debug` dir, from the crate this binary was
-/// built from (compile-time discovery: the CLI is a workspace artifact,
-/// the same rule the xtask binary's `workspace_root` follows).
 /// The workspace root this binary was compiled from.
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1087,12 +1125,48 @@ fn artifact_is_fresh(artifact: &Path, sources: &Path) -> bool {
     seen_any
 }
 
+/// The workspace's `target/<profile>` dir for the profile this binary
+/// was built with, from the crate it was compiled from (compile-time
+/// discovery: the CLI is a workspace artifact, the same rule the xtask
+/// binary's `workspace_root` follows).
 pub(crate) fn workspace_target() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map_or_else(
-            || PathBuf::from("target/debug"),
-            |root| root.join("target/debug"),
-        )
+    profile_target(&workspace_root(), BuildProfile::current())
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::{BuildProfile, Path, PathBuf, profile_target, workspace_target};
+
+    #[test]
+    fn debug_profile_targets_debug_without_cargo_flags() {
+        let profile = BuildProfile::Debug;
+        assert_eq!(profile.dir_name(), "debug");
+        assert_eq!(profile.cargo_flags(), &[] as &[&str]);
+        assert_eq!(
+            profile_target(Path::new("/repo"), profile),
+            PathBuf::from("/repo/target/debug")
+        );
+    }
+
+    #[test]
+    fn release_profile_targets_release_with_release_flag() {
+        let profile = BuildProfile::Release;
+        assert_eq!(profile.dir_name(), "release");
+        assert_eq!(profile.cargo_flags(), ["--release"]);
+        assert_eq!(
+            profile_target(Path::new("/repo"), profile),
+            PathBuf::from("/repo/target/release")
+        );
+    }
+
+    #[test]
+    fn current_profile_matches_the_profile_this_test_binary_was_built_with() {
+        let expected = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        assert_eq!(BuildProfile::current().dir_name(), expected);
+        assert!(workspace_target().ends_with(expected));
+    }
 }
