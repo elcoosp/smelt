@@ -143,6 +143,7 @@ fn build_bench(schema: &Schema) {
         .collect();
     let report = BuildReport {
         generation: 7,
+        answer_key: Key::from_bytes([0; 32]),
         trace: SchedTrace::default(),
         already_built: false,
         units,

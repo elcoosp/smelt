@@ -77,7 +77,7 @@ pub use native::{
 };
 pub use pool::{
     BuildReport, BuildRequest, BuildSession, Certificate, DriverError, GenerationRecord, Pool,
-    UnitOutcome, UnitRecord, UnitWhy, WhySummary, generation_certificate,
+    UnitOutcome, UnitRecord, UnitWhy, WhySummary, checkout_answer, generation_certificate,
     generation_certificate_key, incremental_root, latest_generation_record, run_build, run_why,
 };
 pub use proc_macro::{

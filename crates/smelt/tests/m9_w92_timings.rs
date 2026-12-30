@@ -129,6 +129,7 @@ fn planted_crate_name_with_html_metacharacters_is_escaped() {
     let payload = "<script>alert(\"x&y\"')</script>";
     let report = BuildReport {
         generation: 1,
+        answer_key: Key::from_bytes([0; 32]),
         trace: SchedTrace::default(),
         already_built: false,
         units: vec![UnitOutcome {

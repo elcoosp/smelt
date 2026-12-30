@@ -568,15 +568,9 @@ fn start_daemon(driver: &Path, arena: &Path, incremental: &Path) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(libdir) = sysroot_libdir() {
-        #[cfg(target_os = "macos")]
-        start.env(
-            "DYLD_LIBRARY_PATH",
-            loader_path("DYLD_LIBRARY_PATH", &libdir),
-        );
-        #[cfg(not(target_os = "macos"))]
-        start.env("LD_LIBRARY_PATH", loader_path("LD_LIBRARY_PATH", &libdir));
-    }
+    // The daemon host is this rustc-free binary; the loader path its
+    // workers need is set when `spawn_worker_child` spawns them inside the
+    // daemon, so the CLI never pays the `rustc --print sysroot` query here.
     // Detached: it outlives this invocation, and a losing racer exits on
     // its own bind failure.
     let _ = start.spawn();
@@ -780,6 +774,28 @@ pub fn generation_certificate(root: &Path) -> Result<Option<Certificate>, Driver
     load_certificate(&mut records, &generation_certificate_key(root))
 }
 
+/// The checkout answer of record (§2.2.6): the store's generation and the
+/// committed certificate's latest record key — opened once against the
+/// records store, never twice.
+///
+/// # Errors
+///
+/// Returns [`DriverError::Io`] when the records store cannot open or the
+/// certificate fails to decode.
+pub fn checkout_answer(root: &Path) -> Result<Option<(u64, smelt_cas::Key)>, DriverError> {
+    let smelt_dir = root.join("target/smelt");
+    let records_path = smelt_dir.join("records.cas");
+    if !records_path.exists() {
+        return Ok(None);
+    }
+    let mut records = open_records(&records_path)?;
+    let Some(certificate) = load_certificate(&mut records, &generation_certificate_key(root))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((records.generation(), certificate.latest)))
+}
+
 /// The latest committed generation record for a root, if the root has one:
 /// every recorded unit's key, read-list, and output keys. This is the same
 /// record `smelt why` diffs, exposed whole for `smelt replay` (W63).
@@ -927,6 +943,10 @@ fn read_string(bytes: &[u8], cursor: &mut usize) -> Result<String, DriverError> 
 pub struct BuildReport {
     /// The committed generation number (the records store's generation).
     pub generation: u64,
+    /// The generation record key the committed certificate points at — the
+    /// answer a command leases (§2.2.6) without re-opening the records store
+    /// the build just committed to.
+    pub answer_key: Key,
     /// The two-phase scheduler's observed run (§2.3.6, W14): every FE/CG
     /// node's window and class, with the edge audit over it.
     pub trace: crate::sched::SchedTrace,
@@ -1271,11 +1291,10 @@ impl BuildSession {
         let answer = drive_units(&pass, &mut *records, &mut *arena, &mut *pool, covered)?;
         stage_row(&mut stages, "drive_schedule", drive_started);
         let commit_started = Instant::now();
-        let generation = commit_generation(records, &cert_key, certificate, &answer.unit_records)?;
+        let committed = commit_generation(records, &cert_key, certificate, &answer.unit_records)?;
         records.flush()?;
         stage_row(&mut stages, "generation_commit", commit_started);
-
-        let report = Self::assemble_report(answer, generation, pre_passes, &build_slice, stages);
+        let report = Self::assemble_report(answer, committed, pre_passes, &build_slice, stages);
         crate::trace_file::emit(root, &report);
         Ok(report)
     }
@@ -1288,11 +1307,12 @@ impl BuildSession {
     /// forbids inline allows).
     fn assemble_report(
         answer: BuildAnswer,
-        generation: u64,
+        committed: (u64, Key),
         pre_passes: PrePasses,
         built_slice: &[usize],
         stages: Vec<smelt_cas::stats::PhaseRow>,
     ) -> BuildReport {
+        let (generation, answer_key) = committed;
         let phases = assemble_breakdown(&answer, stages);
         let units = built_slice
             .iter()
@@ -1300,6 +1320,7 @@ impl BuildSession {
             .collect();
         BuildReport {
             generation,
+            answer_key,
             trace: answer.trace,
             already_built: answer.already_built,
             units,
@@ -2772,7 +2793,7 @@ fn commit_generation(
     cert_key: &Key,
     certificate: Option<Certificate>,
     unit_records: &[UnitRecord],
-) -> Result<u64, DriverError> {
+) -> Result<(u64, Key), DriverError> {
     let record = GenerationRecord {
         units: unit_records.to_vec(),
     };
@@ -2788,7 +2809,7 @@ fn commit_generation(
         Tag::Certificate.pack(false),
         &certificate.encode(),
     )?;
-    Ok(records.commit()?)
+    Ok((records.commit()?, record_key))
 }
 
 /// The recorded answer for `smelt why`: the units that reran, and the
