@@ -527,7 +527,7 @@ pub(crate) fn spawn_worker_child(
     }
     // The rustc private crates are dynamic libraries in the sysroot;
     // the worker process finds them through the loader path.
-    if let Some(libdir) = sysroot_libdir() {
+    if let Some(libdir) = sysroot_libdir(arena) {
         // The rustc private crates are dynamic libraries in the
         // sysroot; the loader variable is per platform.
         #[cfg(target_os = "macos")]
@@ -3519,26 +3519,98 @@ pub(crate) fn driver_binary() -> PathBuf {
 }
 
 /// The pinned toolchain's libdir, where the rustc private dylibs live
-/// (`<sysroot>/lib`). One `rustc --print sysroot` query, cached: the plan's
-/// pinned toolchain is the one `rustc` resolves to under rust-toolchain.toml.
-fn sysroot_libdir() -> Option<PathBuf> {
+/// (`<sysroot>/lib`), resolved once per process. The rustup toolchain
+/// directory gives the same answer without a `rustc --print sysroot`
+/// subprocess (W119: that query was ~45 ms of the cold worker spawn); the
+/// query stays as the fallback when the layout is not rustup's.
+fn sysroot_libdir(hint: &Path) -> Option<PathBuf> {
     static LIBDIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     LIBDIR
-        .get_or_init(|| {
-            let output = Command::new("rustc")
-                .arg("--print")
-                .arg("sysroot")
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            let sysroot = String::from_utf8(output.stdout).ok()?;
-            let sysroot = PathBuf::from(sysroot.trim());
-            let libdir = sysroot.join("lib");
-            libdir.is_dir().then_some(libdir)
-        })
+        .get_or_init(|| rustup_toolchain_libdir(hint).or_else(rustc_sysroot_libdir))
         .clone()
+}
+
+/// Resolve `<sysroot>/lib` directly from the rustup toolchain directory
+/// named by `RUSTUP_TOOLCHAIN`, the checkout's `rust-toolchain.toml`, or
+/// rustup's default toolchain, in that order.
+fn rustup_toolchain_libdir(hint: &Path) -> Option<PathBuf> {
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".rustup")))?;
+    let channel = std::env::var("RUSTUP_TOOLCHAIN")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| pinned_toolchain_channel(hint))
+        .or_else(|| {
+            let cwd = std::env::current_dir().ok()?;
+            pinned_toolchain_channel(&cwd)
+        })
+        .or_else(|| {
+            let settings = std::fs::read_to_string(rustup_home.join("settings.toml")).ok()?;
+            toml_string(&settings, "default_toolchain")
+        })?;
+    toolchain_libdir(&rustup_home.join("toolchains"), &channel)
+}
+
+/// One channel's libdir under the rustup toolchains directory: exact name
+/// when rustup keeps it un-suffixed, otherwise the single host-suffixed
+/// directory that carries `<channel>-<host>`.
+fn toolchain_libdir(toolchains: &Path, channel: &str) -> Option<PathBuf> {
+    let exact = toolchains.join(channel).join("lib");
+    if exact.is_dir() {
+        return Some(exact);
+    }
+    let prefix = format!("{channel}-");
+    let mut matches = std::fs::read_dir(toolchains)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+                && path.join("lib").is_dir()
+        });
+    let found = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(found.join("lib"))
+}
+
+/// The `channel = "..."` value of the nearest ancestor's
+/// `rust-toolchain.toml`, if present.
+fn pinned_toolchain_channel(dir: &Path) -> Option<String> {
+    dir.ancestors().find_map(|ancestor| {
+        let text = std::fs::read_to_string(ancestor.join("rust-toolchain.toml")).ok()?;
+        toml_string(&text, "channel")
+    })
+}
+
+/// The string value of `key = "..."` in a flat TOML table.
+fn toml_string(text: &str, key: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let line = line.trim();
+        let value = line.strip_prefix(key)?.trim_start();
+        let value = value.strip_prefix('=')?.trim();
+        let value = value.strip_prefix('"')?.strip_suffix('"')?;
+        Some(value.to_owned())
+    })
+}
+
+/// The fallback sysroot probe: one `rustc --print sysroot` subprocess.
+fn rustc_sysroot_libdir() -> Option<PathBuf> {
+    let output = Command::new("rustc")
+        .arg("--print")
+        .arg("sysroot")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sysroot = String::from_utf8(output.stdout).ok()?;
+    let libdir = PathBuf::from(sysroot.trim()).join("lib");
+    libdir.is_dir().then_some(libdir)
 }
 
 /// `LD_LIBRARY_PATH` value that keeps any existing loader path in front.
@@ -3551,7 +3623,78 @@ fn loader_path(variable: &str, libdir: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DriverError, Error};
+    use super::{DriverError, Error, pinned_toolchain_channel, toolchain_libdir};
+    use std::path::{Path, PathBuf};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("smelt-w119-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("a scratch directory");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn touch_dir(path: &Path) {
+        std::fs::create_dir_all(path).expect("a scratch directory");
+    }
+
+    #[test]
+    fn a_host_suffixed_rustup_toolchain_resolves_to_its_libdir() {
+        let scratch = Scratch::new("suffixed");
+        let toolchains = scratch.0.join("toolchains");
+        let lib = toolchains
+            .join("nightly-2026-12-06-aarch64-apple-darwin")
+            .join("lib");
+        touch_dir(&lib);
+        assert_eq!(
+            toolchain_libdir(&toolchains, "nightly-2026-12-06"),
+            Some(lib)
+        );
+    }
+
+    #[test]
+    fn an_exact_rustup_toolchain_name_resolves_too() {
+        let scratch = Scratch::new("exact");
+        let toolchains = scratch.0.join("toolchains");
+        let lib = toolchains.join("custom-nightly").join("lib");
+        touch_dir(&lib);
+        assert_eq!(toolchain_libdir(&toolchains, "custom-nightly"), Some(lib));
+    }
+
+    #[test]
+    fn an_ambiguous_prefix_matrix_falls_back_to_rustc() {
+        let scratch = Scratch::new("ambiguous");
+        let toolchains = scratch.0.join("toolchains");
+        touch_dir(&toolchains.join("nightly-2026-12-06-aarch64-apple-darwin/lib"));
+        touch_dir(&toolchains.join("nightly-2026-12-06-x86_64-unknown-linux-gnu/lib"));
+        assert_eq!(toolchain_libdir(&toolchains, "nightly-2026-12-06"), None);
+    }
+
+    #[test]
+    fn the_pinned_channel_is_read_from_an_ancestor_checkout() {
+        let scratch = Scratch::new("pinned");
+        std::fs::write(
+            scratch.0.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"nightly-2026-12-06\"\n",
+        )
+        .expect("a toolchain file");
+        let nested = scratch.0.join("target/smelt");
+        touch_dir(&nested);
+        assert_eq!(
+            pinned_toolchain_channel(&nested),
+            Some("nightly-2026-12-06".to_owned())
+        );
+    }
 
     // §2.1's exit-3 class must survive the driver edge: the store error
     // keeps its typed variant on `DriverError::Store` instead of
