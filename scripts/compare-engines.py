@@ -7,7 +7,8 @@ One host, one project, five engines:
   * `kache`    — `RUSTC_WRAPPER=kache cargo build`
   * `whizzler` — `whizzler build`
   * `blaze`    — `blaze-* build`
-  * `smelt`    — `smelt build` (the workspace's `target/debug/smelt`)
+  * `smelt`    — `smelt build` (the workspace's `target/release/smelt`, else
+    `target/debug/smelt`)
 
 Each engine runs `--reps` independent cycles on a fresh copy of the project
 (so every cold build starts clean), preceded by `--warmups` discarded cycles:
