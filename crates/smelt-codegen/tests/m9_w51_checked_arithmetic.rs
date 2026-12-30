@@ -235,10 +235,6 @@ fn symbol_of(qualified: &str) -> u64 {
 /// record lands (W46's telemetry), the ingots link into the W16 image,
 /// and the executed words are value-identical to the host's stock
 /// semantics on every covered pair.
-#[cfg_attr(
-    target_arch = "aarch64",
-    ignore = "the encoding pins are x86-64 words (SETO/MOVZX/NOP span); the AArch64 encoders are byte-pinned by their own suite"
-)]
 #[test]
 fn checked_bodies_emit_ingots_and_execute_value_identically() {
     let driver = driver_binary();
@@ -278,47 +274,66 @@ fn checked_bodies_emit_ingots_and_execute_value_identically() {
 
     // The overflow edge is INSIDE the encoded words: SETO (0F 90) and the
     // MOVZX (0F B6) fold the flag; the check's UD2 (0F 0B) is the trap.
-    let add_symbol = symbol_of("checked::add");
-    let add_ingot = &ingots
-        .iter()
-        .find(|(_, ingot)| ingot.header().symbol == add_symbol)
-        .expect("the add body's symbol names exactly one emitted ingot")
-        .1;
-    let code = add_ingot.code();
-    assert!(
-        code.windows(2).any(|w| w == [0x0F, 0x90]),
-        "the add body encodes the overflow flag (SETO)"
-    );
-    assert!(
-        code.windows(2).any(|w| w == [0x0F, 0xB6]),
-        "the flag word materializes as 0/1 (MOVZX)"
-    );
-    // W53: the overflow edge calls the stock panic body through the
-    // GOT-indirect seam — the record RESERVES the 6-byte span (the NOPs)
-    // the link patches, and the GotIndirectCall relocation naming the
-    // foreign panic symbol is the record's own witness; the linked slot's
-    // `FF 15` is the link-time write (asserted in the differential leg).
-    assert!(
-        code.windows(6).any(|w| w == [0x90; 6]),
-        "the overflow edge reserves the GOT-indirect call span the link patches"
-    );
-    assert!(
-        !code.windows(2).any(|w| w == [0x0F, 0x0B]),
-        "the overflow edge no longer traps (the W51 UD2 deviation is closed)"
-    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        let add_symbol = symbol_of("checked::add");
+        let add_ingot = &ingots
+            .iter()
+            .find(|(_, ingot)| ingot.header().symbol == add_symbol)
+            .expect("the add body's symbol names exactly one emitted ingot")
+            .1;
+        let code = add_ingot.code();
+        assert!(
+            code.windows(2).any(|w| w == [0x0F, 0x90]),
+            "the add body encodes the overflow flag (SETO)"
+        );
+        assert!(
+            code.windows(2).any(|w| w == [0x0F, 0xB6]),
+            "the flag word materializes as 0/1 (MOVZX)"
+        );
+        // W53: the overflow edge calls the stock panic body through the
+        // GOT-indirect seam — the record RESERVES the 6-byte span (the NOPs)
+        // the link patches, and the GotIndirectCall relocation naming the
+        // foreign panic symbol is the record's own witness; the linked slot's
+        // `FF 15` is the link-time write (asserted in the differential leg).
+        assert!(
+            code.windows(6).any(|w| w == [0x90; 6]),
+            "the overflow edge reserves the GOT-indirect call span the link patches"
+        );
+        assert!(
+            !code.windows(2).any(|w| w == [0x0F, 0x0B]),
+            "the overflow edge no longer traps (the W51 UD2 deviation is closed)"
+        );
+    }
 
     // The differential execution: every covered pair through the W16
     // image link path, the forged word against the host's stock word.
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
     execute_value_identically(&ingots);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Execute one linked body with the mini-ABI's two word arguments on the
+/// host's lane.
+fn call_words(handle: &smelt_cas::EntryHandle, a: u64, b: u64) -> u64 {
+    if cfg!(target_arch = "aarch64") {
+        handle.call_aarch64_words(a, b)
+    } else {
+        handle.call_x86_64_words(a, b)
+    }
 }
 
 /// The link-and-execute loop: all three bodies link into one image and
 /// execute through their symbols; the forged words equal the host's
 /// stock-semantics words (differential control, the acceptance's
 /// "value-identical on the covered bodies").
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 fn execute_value_identically(ingots: &[(Key, Ingot)]) {
     // The executor selects the executing lane's dialect: the image's
     // default ISA is the §2.5.3 primary target (AArch64), and every
@@ -327,7 +342,7 @@ fn execute_value_identically(ingots: &[(Key, Ingot)]) {
     // the W53 session's pending rerun named).
     let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
         .expect("the dual-map W^X image opens on Linux")
-        .with_isa(smelt_cas::Isa::X86_64);
+        .with_isa(smelt_image::host_isa());
     // The W53 panic seam: the covered bodies' overflow edges call the
     // stock panic body through the foreign symbol's GOT entry — reserved
     // before any link (pending; the differential pairs never take the
@@ -358,17 +373,29 @@ fn execute_value_identically(ingots: &[(Key, Ingot)]) {
                 .expect("the body published through the GOT")
         };
         assert_eq!(
-            handle("checked::add").call_x86_64_words(a.cast_unsigned(), b.cast_unsigned()),
+            call_words(
+                &handle("checked::add"),
+                a.cast_unsigned(),
+                b.cast_unsigned()
+            ),
             add_stock(a, b).cast_unsigned(),
             "the forged add is value-identical to stock on ({a}, {b})"
         );
         assert_eq!(
-            handle("checked::sub").call_x86_64_words(a.cast_unsigned(), b.cast_unsigned()),
+            call_words(
+                &handle("checked::sub"),
+                a.cast_unsigned(),
+                b.cast_unsigned()
+            ),
             sub_stock(a, b).cast_unsigned(),
             "the forged sub is value-identical to stock on ({a}, {b})"
         );
         assert_eq!(
-            handle("checked::mul").call_x86_64_words(a.cast_unsigned(), b.cast_unsigned()),
+            call_words(
+                &handle("checked::mul"),
+                a.cast_unsigned(),
+                b.cast_unsigned()
+            ),
             mul_stock(a, b).cast_unsigned(),
             "the forged mul is value-identical to stock on ({a}, {b})"
         );
@@ -379,7 +406,10 @@ fn execute_value_identically(ingots: &[(Key, Ingot)]) {
 /// differential pairs ride — checked wrapping helpers are nightly-stable
 /// only for the wrapping forms, and the fixture's own semantics ARE
 /// checked).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 fn add_stock(a: i64, b: i64) -> i64 {
     assert!(
         a.checked_add(b).is_some(),
@@ -388,7 +418,10 @@ fn add_stock(a: i64, b: i64) -> i64 {
     a + b
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 fn sub_stock(a: i64, b: i64) -> i64 {
     assert!(
         a.checked_sub(b).is_some(),
@@ -397,7 +430,10 @@ fn sub_stock(a: i64, b: i64) -> i64 {
     a - b
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 fn mul_stock(a: i64, b: i64) -> i64 {
     assert!(
         a.checked_mul(b).is_some(),
@@ -421,7 +457,10 @@ fn mul_stock(a: i64, b: i64) -> i64 {
 /// wrapping-instead-of-checked encoding would return the wrapped word and
 /// the catch would see `Ok`, which fails the leg.
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 fn the_overflow_edge_panics_with_the_stock_message() {
     use std::panic::AssertUnwindSafe;
     let driver = driver_binary();
@@ -449,7 +488,7 @@ fn the_overflow_edge_panics_with_the_stock_message() {
             .1;
         let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
             .expect("the dual-map image opens")
-            .with_isa(smelt_cas::Isa::X86_64);
+            .with_isa(smelt_image::host_isa());
         image
             .reserve_extern(smelt_cas::panic_extern_symbol())
             .expect("the panic symbol reserves");
@@ -464,7 +503,7 @@ fn the_overflow_edge_panics_with_the_stock_message() {
             .entry_handle(symbol)
             .expect("the body published through the GOT");
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            handle.call_x86_64_words(a.cast_unsigned(), b.cast_unsigned())
+            call_words(&handle, a.cast_unsigned(), b.cast_unsigned())
         }));
         let payload = outcome
             .err()
@@ -479,6 +518,10 @@ fn the_overflow_edge_panics_with_the_stock_message() {
             "the forged {op} panics with the stock message class"
         );
         let _ = std::fs::remove_dir_all(&dir);
+        // Keep the mapping alive until the test ends: the FDE registration
+        // is process-wide and a later image reusing this slot would be
+        // shadowed by this body's rows.
+        std::mem::forget(image);
     }
 }
 

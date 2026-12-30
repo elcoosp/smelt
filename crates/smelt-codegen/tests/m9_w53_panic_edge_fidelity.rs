@@ -216,6 +216,16 @@ fn symbol_of(qualified: &str) -> u64 {
     u64::from_le_bytes(raw)
 }
 
+/// Execute one linked body with the mini-ABI's two word arguments on the
+/// host's lane.
+fn call_words(handle: &smelt_cas::EntryHandle, a: u64, b: u64) -> u64 {
+    if cfg!(target_arch = "aarch64") {
+        handle.call_aarch64_words(a, b)
+    } else {
+        handle.call_x86_64_words(a, b)
+    }
+}
+
 /// The differential `should_panic` leg (the acceptance's named control
 /// replacement): every covered overflow arm panics with the STOCK message
 /// class through the GOT-indirect call, `catch_unwind` catches it through
@@ -225,7 +235,10 @@ fn symbol_of(qualified: &str) -> u64 {
 /// driver's plugin-attempted emit, linked into the real dual-map image
 /// with the stock panic extern bound before any link.
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 fn the_differential_should_panic_leg_panics_with_the_stock_message_class() {
     use std::panic::AssertUnwindSafe;
     let driver = driver_binary();
@@ -268,7 +281,7 @@ fn the_differential_should_panic_leg_panics_with_the_stock_message_class() {
         // SIGSEGV the W53 session's pending rerun named).
         let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
             .expect("the dual-map image opens")
-            .with_isa(smelt_cas::Isa::X86_64);
+            .with_isa(smelt_image::host_isa());
         image
             .reserve_extern(smelt_cas::panic_extern_symbol())
             .expect("the panic symbol reserves");
@@ -290,7 +303,7 @@ fn the_differential_should_panic_leg_panics_with_the_stock_message_class() {
             .entry_handle(symbol)
             .expect("the body published through the GOT");
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            handle.call_x86_64_words(a.cast_unsigned(), b.cast_unsigned())
+            call_words(&handle, a.cast_unsigned(), b.cast_unsigned())
         }));
         let payload = outcome
             .err()
@@ -304,6 +317,10 @@ fn the_differential_should_panic_leg_panics_with_the_stock_message_class() {
             message, expected,
             "the forged {op} panics with the stock message class"
         );
+        // Keep the mapping alive until the test ends: the FDE registration
+        // is process-wide and a later image reusing this slot would be
+        // shadowed by this body's rows.
+        std::mem::forget(image);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -314,7 +331,10 @@ fn the_differential_should_panic_leg_panics_with_the_stock_message_class() {
 /// through the real image link path with the panic extern reserved (the
 /// clean pairs never take the edge, so the entry stays unfilled).
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 fn the_non_overflow_arms_stay_value_identical_to_stock() {
     let driver = driver_binary();
     let plugin = plugin_dylib();
@@ -327,7 +347,7 @@ fn the_non_overflow_arms_stay_value_identical_to_stock() {
     // before any link (the §6 lane convention the §2.5 image serves).
     let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
         .expect("the dual-map image opens")
-        .with_isa(smelt_cas::Isa::X86_64);
+        .with_isa(smelt_image::host_isa());
     image
         .reserve_extern(smelt_cas::panic_extern_symbol())
         .expect("the panic symbol's GOT entry reserves");
@@ -353,17 +373,29 @@ fn the_non_overflow_arms_stay_value_identical_to_stock() {
                 .expect("the body published through the GOT")
         };
         assert_eq!(
-            handle("checked::add").call_x86_64_words(a.cast_unsigned(), b.cast_unsigned()),
+            call_words(
+                &handle("checked::add"),
+                a.cast_unsigned(),
+                b.cast_unsigned()
+            ),
             stock_pair(a, b, i64::checked_add).cast_unsigned(),
             "the forged add is value-identical to stock on ({a}, {b})"
         );
         assert_eq!(
-            handle("checked::sub").call_x86_64_words(a.cast_unsigned(), b.cast_unsigned()),
+            call_words(
+                &handle("checked::sub"),
+                a.cast_unsigned(),
+                b.cast_unsigned()
+            ),
             stock_pair(a, b, i64::checked_sub).cast_unsigned(),
             "the forged sub is value-identical to stock on ({a}, {b})"
         );
         assert_eq!(
-            handle("checked::mul").call_x86_64_words(a.cast_unsigned(), b.cast_unsigned()),
+            call_words(
+                &handle("checked::mul"),
+                a.cast_unsigned(),
+                b.cast_unsigned()
+            ),
             stock_pair(a, b, i64::checked_mul).cast_unsigned(),
             "the forged mul is value-identical to stock on ({a}, {b})"
         );
@@ -373,7 +405,10 @@ fn the_non_overflow_arms_stay_value_identical_to_stock() {
 
 /// The host's stock semantics on pairs that cannot overflow (the guard the
 /// differential pairs ride).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 fn stock_pair(a: i64, b: i64, checked: fn(i64, i64) -> Option<i64>) -> i64 {
     checked(a, b).expect("the differential pair must not overflow")
 }
@@ -486,7 +521,7 @@ fn the_no_silent_wrapping_invariant_holds_at_the_panic_edge() {
     // three bodies (the executor's lane discipline applies).
     let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
         .expect("the dual-map image opens")
-        .with_isa(smelt_cas::Isa::X86_64);
+        .with_isa(smelt_image::host_isa());
     image
         .reserve_extern(smelt_cas::panic_extern_symbol())
         .expect("the panic symbol reserves");

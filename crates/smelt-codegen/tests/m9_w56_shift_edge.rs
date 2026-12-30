@@ -282,6 +282,16 @@ fn the_shift_leaves_cover_through_the_real_plugin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Execute one linked body with the mini-ABI's two word arguments on the
+/// host's lane.
+fn call_words(handle: &smelt_cas::EntryHandle, a: u64, b: u64) -> u64 {
+    if cfg!(target_arch = "aarch64") {
+        handle.call_aarch64_words(a, b)
+    } else {
+        handle.call_x86_64_words(a, b)
+    }
+}
+
 /// The differential `should_panic` leg at the shift overflow edge: every
 /// covered overflow arm panics with the STOCK message class through the
 /// W53 GOT-indirect call, `catch_unwind` catches it through the forged
@@ -289,7 +299,10 @@ fn the_shift_leaves_cover_through_the_real_plugin() {
 /// would return the wrapped word and the catch would see `Ok`, which
 /// fails the leg.
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 fn the_differential_should_panic_leg_panics_with_the_stock_message_class() {
     use std::panic::AssertUnwindSafe;
     let driver = driver_binary();
@@ -316,7 +329,7 @@ fn the_differential_should_panic_leg_panics_with_the_stock_message_class() {
             .1;
         let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
             .expect("the dual-map image opens")
-            .with_isa(smelt_cas::Isa::X86_64);
+            .with_isa(smelt_image::host_isa());
         image
             .reserve_extern(smelt_cas::panic_extern_symbol())
             .expect("the panic symbol reserves");
@@ -331,7 +344,7 @@ fn the_differential_should_panic_leg_panics_with_the_stock_message_class() {
             .entry_handle(symbol)
             .expect("the body published through the GOT");
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let _ = handle.call_x86_64_words(a, b);
+            let _ = call_words(&handle, a, b);
         }));
         let payload = outcome
             .err()
@@ -345,6 +358,10 @@ fn the_differential_should_panic_leg_panics_with_the_stock_message_class() {
             message, expected,
             "the forged {op} panics with the stock message class"
         );
+        // Keep the mapping alive until the test ends: the FDE registration
+        // is process-wide and a later image reusing this slot would be
+        // shadowed by this body's rows.
+        std::mem::forget(image);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -354,7 +371,10 @@ fn the_differential_should_panic_leg_panics_with_the_stock_message_class() {
 /// cannot overflow (the count below the width), executed through the real
 /// image link path with the panic extern reserved.
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 fn the_non_overflow_arms_stay_value_identical_to_stock() {
     let driver = driver_binary();
     let plugin = plugin_dylib();
@@ -365,7 +385,7 @@ fn the_non_overflow_arms_stay_value_identical_to_stock() {
     let ingots = crate_ingots(&evidence, CRATE);
     let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
         .expect("the dual-map image opens")
-        .with_isa(smelt_cas::Isa::X86_64);
+        .with_isa(smelt_image::host_isa());
     image
         .reserve_extern(smelt_cas::panic_extern_symbol())
         .expect("the panic symbol's GOT entry reserves");
@@ -393,12 +413,12 @@ fn the_non_overflow_arms_stay_value_identical_to_stock() {
                     .expect("the body published through the GOT")
             };
             assert_eq!(
-                handle("shifty::shl").call_x86_64_words(a, b),
+                call_words(&handle("shifty::shl"), a, b),
                 a.wrapping_shl(u32::try_from(b).expect("the count fits u32")),
                 "the forged shl is value-identical to stock on ({a}, {b})"
             );
             assert_eq!(
-                handle("shifty::shr").call_x86_64_words(a, b),
+                call_words(&handle("shifty::shr"), a, b),
                 a.wrapping_shr(u32::try_from(b).expect("the count fits u32")),
                 "the forged shr is value-identical to stock on ({a}, {b})"
             );

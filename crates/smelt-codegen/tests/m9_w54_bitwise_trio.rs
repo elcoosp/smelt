@@ -229,6 +229,16 @@ fn symbol_of(qualified: &str) -> u64 {
     u64::from_le_bytes(raw)
 }
 
+/// Execute one linked body with the mini-ABI's two word arguments on the
+/// host's lane.
+fn call_words(handle: &smelt_cas::EntryHandle, a: u64, b: u64) -> u64 {
+    if cfg!(target_arch = "aarch64") {
+        handle.call_aarch64_words(a, b)
+    } else {
+        handle.call_x86_64_words(a, b)
+    }
+}
+
 /// The W54 acceptance: the trio's coverage clause (refused→covered), the
 /// differential value-identical vs stock on the acceptance's operand sets,
 /// the honest fallback for the refused body, and build-twice byte-identity
@@ -278,7 +288,7 @@ fn the_bitwise_trio_flips_refused_to_covered_and_executes_value_identically() {
     // magnitudes.
     let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
         .expect("the dual-map image opens")
-        .with_isa(smelt_cas::Isa::X86_64);
+        .with_isa(smelt_image::host_isa());
     for ingot in &bitwise {
         image
             .link(ingot)
@@ -302,7 +312,7 @@ fn the_bitwise_trio_flips_refused_to_covered_and_executes_value_identically() {
             .entry_handle(symbol_of(body))
             .unwrap_or_else(|error| panic!("{body}'s entry resolves: {error:?}"));
         for (a, b) in operands {
-            let got = handle.call_x86_64_words(a, b);
+            let got = call_words(&handle, a, b);
             assert_eq!(
                 got,
                 stock(a, b),

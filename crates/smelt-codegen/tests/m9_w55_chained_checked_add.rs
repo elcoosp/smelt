@@ -287,6 +287,17 @@ fn ingot_of<'a>(ingots: &'a [Ingot], qualified: &str) -> &'a Ingot {
         .unwrap_or_else(|| panic!("`{qualified}` is among the emitted ingots"))
 }
 
+/// Execute one linked body with the mini-ABI's no-argument signature on
+/// the host's lane (the result arrives in `x0` on `AArch64`, `rax` on
+/// x86-64).
+fn call_words(handle: &smelt_cas::EntryHandle) -> u32 {
+    if cfg!(target_arch = "aarch64") {
+        handle.call_aarch64()
+    } else {
+        handle.call_x86_64()
+    }
+}
+
 /// The chained checked-add differential (the M1a first failing test, the
 /// acceptance's value clause at the corpus mix shape): the four-crate
 /// workspace builds through the REAL driver + loaded plugin with every
@@ -345,11 +356,7 @@ fn the_chained_checked_add_survives_the_cross_crate_got_calls_value_identically(
     let mut image = smelt_cas::Image::dual_mapped(smelt_cas::ImagePlan::dev())
         .expect("the dual-map W^X image opens")
         // The executing lane's dialect: the ingots are emitted for the host.
-        .with_isa(if cfg!(target_arch = "x86_64") {
-            smelt_cas::Isa::X86_64
-        } else {
-            smelt_cas::Isa::Aarch64
-        });
+        .with_isa(smelt_image::host_isa());
     image
         .reserve_extern(smelt_cas::panic_extern_symbol())
         .expect("the panic symbol's GOT entry reserves");
@@ -374,7 +381,7 @@ fn the_chained_checked_add_survives_the_cross_crate_got_calls_value_identically(
         .entry_handle(symbol_of("chained::mix"))
         .unwrap_or_else(|error| panic!("mix's entry resolves: {error:?}"));
     assert_eq!(
-        handle.call_x86_64(),
+        call_words(&handle),
         expected_mix,
         "the forged chained::mix answers the stock value across the three GOT calls \
          (the P13 named red, fixture scale)"
@@ -391,8 +398,7 @@ fn the_chained_checked_add_survives_the_cross_crate_got_calls_value_identically(
     let ov_handle = image
         .entry_handle(symbol_of("chained::mix_ov"))
         .expect("the mix_ov entry resolves");
-    let outcome =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ov_handle.call_x86_64()));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call_words(&ov_handle)));
     let payload = outcome
         .err()
         .unwrap_or_else(|| panic!("the overflowing mix_ov returned instead of panicking"));
