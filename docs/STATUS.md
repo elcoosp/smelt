@@ -1437,3 +1437,23 @@ nested unwind through a forged frame aborted on x86-64); `smelt test` no longer 
 non-leaf bodies. `m9_w123_casts` (4) and `m9_w123_sar_encodings` (4) pin the new
 lowerings and encodings; the W53 test-path and W58 mixed-link suites stay green and
 the W53 bound-body count returns to 5. Full CI green on both lanes.
+### W125 — Forge control-flow joins (loops / φ / multi-arm switch)
+
+The Forge SSA gains `Op::Phi = 32` (a zero-byte join definition) and
+`Op::PhiMove = 33` (a predecessor-edge register move: `imm` names the φ
+handle, `a` the incoming value). The codegen lowering computes MIR block
+liveness and natural loops, mints a φ at joins for live-in locals whose
+incoming values differ (and loop-header locals modified in the loop),
+and emits explicit edge moves on every predecessor edge — including the
+loop back edge. Multi-arm `SwitchInt` lowers to a `CmpNe` + `Bz` chain
+over synthetic Forge blocks reserved by the layout. The register
+allocator now widens live ranges across CFG back edges so loop-invariant
+values are not clobbered by body temporaries. Both encoders carry the
+phi move (`MOV r64, r64` / `MOV Xd, Xm`), pinned by
+`m9_w125_phi_encodings` (5). Acceptance: `m9_w125_control_flow` (5) —
+if/else diamond and multi-arm match execute value-identical to stock,
+the counted loop sums correctly, a loop overflow edge panics with the
+stock message class through the GOT panic seam, the refused neighbour
+still records its honest mixed fallback, and INV-03 byte identity holds.
+The W123/W58/W59 loop-refusal controls migrated to a refused aggregate
+neighbour; the refuse machinery stays intact.

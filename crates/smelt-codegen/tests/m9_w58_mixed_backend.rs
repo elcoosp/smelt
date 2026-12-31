@@ -45,8 +45,8 @@ use smelt_cas::{FileStore, Ingot, Key, Store, Tag};
 use smelt_image::{dev_image_for, host_isa, link_crate_ingots_mixed};
 
 /// The mixed fixture crate: `covered` is inside the D-04 subset (a call
-/// plus a checked add), `uncovered` carries a loop (a φ-needing back
-/// edge — refused per body, never per crate).
+/// plus a checked add), `uncovered` builds an array aggregate (outside the
+/// subset — refused per body, never per crate).
 const MIXED_LIB: &str = "\
 #[inline(never)]
 pub fn covered(a: u64, b: u64) -> u64 {
@@ -55,13 +55,8 @@ pub fn covered(a: u64, b: u64) -> u64 {
 
 #[inline(never)]
 pub fn uncovered(a: u64, b: u64) -> u64 {
-    let mut total = 0u64;
-    let mut i = 0u64;
-    while i < b {
-        total += a + i;
-        i += 1;
-    }
-    total
+    let pair = [a, b];
+    pair[0]
 }
 ";
 
@@ -288,8 +283,10 @@ fn a_mixed_crate_emits_the_covered_bodies_and_records_the_refused_ones() {
         "the refused body's symbol is recorded"
     );
     assert!(
-        mixed.refused()[0].reason.contains("loop back edge"),
-        "the refusal reason names the loop: {}",
+        mixed.refused()[0]
+            .reason
+            .contains("outside the D-04 v1 subset"),
+        "the refusal reason names the aggregate: {}",
         mixed.refused()[0].reason
     );
     let identity = evidence

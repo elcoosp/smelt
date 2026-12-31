@@ -26,7 +26,7 @@ use std::process::Command;
 use smelt_cas::{FileStore, Ingot, Key, Store, Tag};
 
 /// The W123 fixture: the cast bodies plus a narrow checked add/mul and two
-/// refused neighbours (a float cast and a loop).
+/// refused neighbours (a float cast and an aggregate-index body).
 const CAST_LIB: &str = "\
 #[inline(never)]
 pub fn widen_u32(x: u32) -> u64 { x as u64 }
@@ -71,14 +71,9 @@ pub fn narrow_mul(x: i32, y: i32) -> i32 { x * y }
 pub fn refused_float(x: f64) -> i64 { x as i64 }
 
 #[inline(never)]
-pub fn refused_loop(a: u64, b: u64) -> u64 {
-    let mut total = 0u64;
-    let mut i = 0u64;
-    while i < b {
-        total += a + i;
-        i += 1;
-    }
-    total
+pub fn refused_aggregate(a: u64, b: u64) -> u64 {
+    let pair = [a, b];
+    pair[0]
 }
 ";
 
@@ -428,16 +423,16 @@ fn the_refused_neighbours_record_honest_fallbacks() {
             .unwrap_or_else(|| panic!("the refused symbol {symbol:#x} is recorded"))
     };
     let float_symbol = symbol_of(&format!("{CRATE}::refused_float"));
-    let loop_symbol = symbol_of(&format!("{CRATE}::refused_loop"));
+    let aggregate_symbol = symbol_of(&format!("{CRATE}::refused_aggregate"));
     assert!(
         reason_of(float_symbol).contains("outside the one-word values"),
         "the float argument refuses honestly: {}",
         reason_of(float_symbol)
     );
     assert!(
-        reason_of(loop_symbol).contains("loop back edge"),
-        "the loop refuses honestly: {}",
-        reason_of(loop_symbol)
+        reason_of(aggregate_symbol).contains("outside the D-04 v1 subset"),
+        "the aggregate neighbour refuses honestly: {}",
+        reason_of(aggregate_symbol)
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

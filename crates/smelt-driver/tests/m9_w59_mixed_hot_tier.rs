@@ -44,8 +44,8 @@ use smelt_cas::{
 use smelt_driver::{BuildReport, BuildRequest, BuildSession, run_build};
 
 /// The mixed fixture crate: `covered` is inside the D-04 subset (a call
-/// plus a checked add) and calls `uncovered`, whose loop is refused per
-/// body — the crate is mixed, never all-or-nothing.
+/// plus a checked add) and calls `uncovered`, whose array aggregate is
+/// refused per body — the crate is mixed, never all-or-nothing.
 const MIXED_LIB: &str = "\
 #[inline(never)]
 pub fn covered(a: u64, b: u64) -> u64 {
@@ -54,13 +54,8 @@ pub fn covered(a: u64, b: u64) -> u64 {
 
 #[inline(never)]
 pub fn uncovered(a: u64, b: u64) -> u64 {
-    let mut total = 0u64;
-    let mut i = 0u64;
-    while i < b {
-        total += a + i;
-        i += 1;
-    }
-    total
+    let pair = [a, b];
+    pair[0]
 }
 ";
 
@@ -521,21 +516,16 @@ fn a_stale_mixed_record_is_not_trusted() {
         .1;
     let old_identity_key = Key::of(&old_identity);
 
-    // The edit: the covered body becomes a loop too, so this attempt emits
-    // nothing and writes no mixed record — the previous record survives
-    // beside the new identity derivation.
+    // The edit: the covered body becomes an array aggregate too, so this
+    // attempt emits nothing and writes no mixed record — the previous
+    // record survives beside the new identity derivation.
     fs::write(
         dir.join(MIXED).join("src/lib.rs"),
         "\
 #[inline(never)]
 pub fn covered(a: u64, b: u64) -> u64 {
-    let mut total = 0u64;
-    let mut i = 0u64;
-    while i < b {
-        total += a + i;
-        i += 1;
-    }
-    total
+    let pair = [a, b];
+    pair[0]
 }
 ",
     )
