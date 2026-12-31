@@ -40,7 +40,7 @@ fn emit_words(target: Target, id: u8) -> Vec<u8> {
 fn the_sar_op_round_trips_through_its_discriminant() {
     assert_eq!(Op::Sar.code(), 31);
     assert_eq!(Op::from_code(31), Some(Op::Sar));
-    assert_eq!(Op::from_code(32), None);
+    assert_eq!(Op::from_code(34), None);
     assert!(Op::Sar.reads_a(), "the SAR op reads a");
     assert!(Op::Sar.reads_b(), "the SAR op reads b");
     assert!(Op::Sar.defines_dst(), "the SAR op defines dst");
