@@ -1416,3 +1416,24 @@ ZERO (`cargo clippy --workspace --all-targets --all-features -- -D warnings -W
 clippy::pedantic`); no new `#[allow]`/`#[expect]`; `m2_identity` 3/3 and
 `smelt-codegen --lib` 8/8 with `RUST_TEST_THREADS=1`. Not-run (honest): the full
 workspace suite on this session's wall budget; REF-MAC/cross-host/macOS lanes.
+
+### W123 — Forge integer casts and word-width canonicalization
+
+Measured refusal reasons on a 15-body realistic fixture put integer casts first (6 of
+14 refusals), ahead of narrow scalar argument types (4), loop/φ joins (2), multi-arm
+switch (1), and tuple aggregates (1). The D-04 v9 subset adds `CastKind::IntToInt`
+(mask for unsigned destinations, `Shl`+`Sar` for signed), thin-pointer/function-pointer
+and pointer↔integer casts as word identities, narrow scalar argument admission with
+entry canonicalization, and width-correct narrow checked/unchecked `Add`/`Sub`/`Mul`.
+The core gains `Op::Sar = 31` with x86-64 `SAR r/m64, CL` and AArch64 `ASRV` encoders.
+Floats, fat pointers, 128-bit scalars, transmutes, narrow division/shifts/negation,
+loops/φ, multi-arm switch, and aggregates remain refused honestly.
+
+The wider coverage exposed and fixed three latent mixed test-path defects:
+`smelt-image::link_indexed_ingots` now orders ingots callees-first by a deterministic
+DFS over the intra-index call graph; `smelt::covered_image_ride` uses the mixed link
+with pending externs reserved and probes only leaf bodies whose calls all resolve (the
+nested unwind through a forged frame aborted on x86-64); `smelt test` no longer probes
+non-leaf bodies. `m9_w123_casts` (4) and `m9_w123_sar_encodings` (4) pin the new
+lowerings and encodings; the W53 test-path and W58 mixed-link suites stay green and
+the W53 bound-body count returns to 5. Full CI green on both lanes.
