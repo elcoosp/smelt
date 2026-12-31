@@ -10,13 +10,6 @@ build matches `cargo test` (same feature flags, same set of test targets
 and doc tests); each binary still runs under `RUST_TEST_THREADS=1` and in
 its own package directory with the same runtime env cargo would pass it.
 
-The CORPUS-50 gates (50 ten-kLOC crates, ~2 GB scratch target each) are
-the one measured exception: they build whole corpora through the driver
-and a concurrent second corpus build has been observed to abort a session
-under the runner's memory budget (`m2_gate_why.rs`'s INV-12 comment).
-Those binaries run one at a time on their own lane while the remaining
-binaries share the other lane(s).
-
 Concurrency is capped at 2 by default (bounded CPU/memory on the 2-3
 vCPU CI runners); override with `SMELT_TEST_SHARDS`.
 """
@@ -30,14 +23,6 @@ import threading
 import time
 
 LIBMARK = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
-
-EXCLUSIVE_BINARIES = {
-    "m2_gate_why",
-    "m2_sched_real",
-    "m9_corpus_covered_artifact",
-    "m9_w55_covered_warm_load",
-    "m8_small_host_shape",
-}
 
 
 def shard_count():
@@ -151,7 +136,7 @@ def main():
         env["CARGO"] = cargo
         env["RUSTC"] = rustc
         previous = env.get(LIBMARK, "")
-        paths = [deps, os.path.join(sysroot, "lib"), previous]
+        paths = [target_debug, deps, os.path.join(sysroot, "lib"), previous]
         env[LIBMARK] = ":".join(part for part in paths if part)
         begin = time.time()
         with tempfile.TemporaryFile() as log:
@@ -169,11 +154,10 @@ def main():
                 print(f"  FAIL {elapsed:7.1f}s {name} (exit {rc})", flush=True)
                 failures.append((name, output))
 
-    exclusive = [entry for entry in binaries if entry[0] in EXCLUSIVE_BINARIES]
-    general = [entry for entry in binaries if entry[0] not in EXCLUSIVE_BINARIES]
-    shards = shard_count()
+    queue = list(binaries)
+    queue_lock = threading.Lock()
 
-    def worker(queue, queue_lock):
+    def worker():
         while True:
             with queue_lock:
                 if not queue:
@@ -181,14 +165,7 @@ def main():
                 name, executable, manifest_dir = queue.pop()
             run_binary(name, executable, manifest_dir)
 
-    threads = []
-    if shards == 1 or not exclusive:
-        threads.append(threading.Thread(target=worker, args=(list(binaries), threading.Lock())))
-    else:
-        threads.append(threading.Thread(target=worker, args=(exclusive, threading.Lock())))
-        general_lock = threading.Lock()
-        for _ in range(shards - 1):
-            threads.append(threading.Thread(target=worker, args=(general, general_lock)))
+    threads = [threading.Thread(target=worker) for _ in range(shard_count())]
     for thread in threads:
         thread.start()
     for thread in threads:
