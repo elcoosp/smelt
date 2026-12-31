@@ -27,8 +27,9 @@
 //! never silently"):
 //!
 //! * arriving arguments: at most two ([`MAX_ARGS`] — the mini-ABI's two
-//!   call-argument registers), each a 64-bit-class integer, bool, char, or
-//!   thin pointer to such a word;
+//!   call-argument registers), each a one-word scalar (any integer up to
+//!   64 bits, bool, or char) or a thin pointer/function pointer; narrow
+//!   scalars canonicalize into their type's 64-bit word at entry;
 //! * `Operand::Constant` scalars (integers, bools, chars, and zero-sized
 //!   placeholders for unit values — by value, the width the type names,
 //!   sign- or zero-extended into the Forge word);
@@ -51,8 +52,15 @@
 //!   panic edge with the stock negate class). The W81 D-04 v8 sub-order
 //!   adds the pure word bitwise NOT (`!a` on integer words, the core's
 //!   `Not` word op; the bool `!` stays refused because it is a 0/1
-//!   inversion rather than the word complement). Every other binop and
-//!   unary op records a fallback reason;
+//!   inversion rather than the word complement). The W123 D-04 v9
+//!   sub-order adds MIR integer casts (`IntToInt` canonicalizes the word
+//!   to the destination width/signedness through mask or `Shl`+`Sar`,
+//!   the core's new arithmetic right shift; thin-pointer, int-to-pointer,
+//!   and pointer-to-integer casts ride the one-word identity) and keeps
+//!   narrow `Add`/`Sub`/`Mul` (checked or unchecked) width-correct via
+//!   the same canonicalization; narrow division/shift and 128-bit,
+//!   float, fat-pointer, and transmute casts stay refused. Every other
+//!   binop and unary op records a fallback reason;
 //! * loads/stores through a pointer whose pointee is a word ([`Op::Load`]
 //!   / [`Op::Store`]); other pointee widths, and indexed places (arrays,
 //!   slices, fields — they need address arithmetic the core does not
@@ -570,10 +578,11 @@ impl<'tcx> Lowering<'tcx> {
         for index in 1..=body.arg_count {
             let local = mir::Local::from_usize(index);
             let ty = body.local_decls[local].ty;
-            if !is_word_ty(ty) {
+            if !is_one_word_ty(ty, tcx, typing) {
                 return Err(format!(
-                    "argument {index} has type `{ty}`, outside the 64-bit-class words the \
-                     mini-ABI arrives"
+                    "argument {index} has type `{ty}`, outside the one-word values the \
+                     mini-ABI arrives (the D-04 v9 slice admits scalar words up to 64 bits \
+                     and thin pointers)"
                 ));
             }
         }
@@ -619,6 +628,7 @@ impl<'tcx> Lowering<'tcx> {
         for index in 0..body.basic_blocks.len() {
             lowering.visit(mir::BasicBlock::from_usize(index));
         }
+        lowering.canonicalize_args()?;
         Ok(lowering)
     }
 
@@ -734,6 +744,47 @@ impl<'tcx> Lowering<'tcx> {
             }
             _ => None,
         }
+    }
+
+    /// Canonicalize each arriving scalar argument into its type's 64-bit
+    /// word representation: unsigned values zero-extend, signed values
+    /// sign-extend, bool/char mask their width. The prelude lands in the
+    /// entry block before any statement, so every read sees a canonical
+    /// word (and the cast slice can rely on its operands' bit patterns).
+    fn canonicalize_args(&mut self) -> Result<(), String> {
+        for index in 0..self.body.arg_count {
+            let local = mir::Local::from_usize(index + 1);
+            let ty = self.body.local_decls[local].ty;
+            let Some((bits, signed)) = scalar_bits(ty) else {
+                continue;
+            };
+            if bits == 64 {
+                continue;
+            }
+            let handle = self.read(local)?;
+            let canonical = self.canonicalize(0, handle, bits, signed);
+            self.current.insert(local, canonical);
+        }
+        Ok(())
+    }
+
+    /// Canonicalize `handle` as a `bits`-wide scalar of the given
+    /// signedness: unsigned values mask to their width, signed values
+    /// sign-extend through the W123 `Sar` op. A 64-bit scalar is already
+    /// canonical and returns unchanged.
+    fn canonicalize(&mut self, block: u32, handle: u32, bits: u32, signed: bool) -> u32 {
+        if bits == 64 {
+            return handle;
+        }
+        if !signed {
+            let mask = (1_u64 << bits) - 1;
+            let mask_const = self.out.push(Inst::const_(block, mask));
+            return self.out.push(Inst::and(block, handle, mask_const));
+        }
+        let shift = 64 - bits;
+        let shift_const = self.out.push(Inst::const_(block, u64::from(shift)));
+        let shifted = self.out.push(Inst::shl(block, handle, shift_const));
+        self.out.push(Inst::sar(block, shifted, shift_const))
     }
 
     /// Emit every block in layout order.
@@ -1017,6 +1068,13 @@ impl<'tcx> Lowering<'tcx> {
                 // The W65 unary negation lowers through the existing Sub:
                 // `dst = 0 - a` (two's complement, so `-i64::MIN` wraps to
                 // itself; the MIR negate-overflow assert guards the edge).
+                let ty = operand.ty(self.body, self.tcx);
+                if !is_64bit_int(ty) {
+                    return Err(format!(
+                        "the unary negation on `{ty}` is outside the D-04 v9 width slice: \
+                         the core's word negation is 64-bit"
+                    ));
+                }
                 let value = self.emit_operand(operand)?;
                 let zero = self.out.push(Inst::const_(self.at, 0));
                 Ok(self.out.push(Inst::sub(self.at, zero, value)))
@@ -1025,7 +1083,9 @@ impl<'tcx> Lowering<'tcx> {
                 // The W81 bitwise NOT: the MIR `Not` unary on an integer
                 // word lowers to the core's pure `Op::Not`. The bool `!`
                 // also arrives as `Not` but is a 0/1 inversion, not the
-                // word complement, so it stays refused.
+                // word complement, so it stays refused. The W123 cast slice
+                // canonicalizes a narrow integer's bitwise complement back
+                // into its width's word representation.
                 let ty = operand.ty(self.body, self.tcx);
                 if !is_word_ty(ty) || matches!(ty.kind(), rustc_middle::ty::TyKind::Bool) {
                     return Err(
@@ -1035,18 +1095,84 @@ impl<'tcx> Lowering<'tcx> {
                     );
                 }
                 let value = self.emit_operand(operand)?;
-                Ok(self.out.push(Inst::not(self.at, value)))
+                let inverted = self.out.push(Inst::not(self.at, value));
+                if let Some((bits, signed)) = scalar_bits(ty) {
+                    Ok(self.canonicalize(self.at, inverted, bits, signed))
+                } else {
+                    Ok(inverted)
+                }
             }
             Rvalue::UnaryOp(op, _) => Err(format!(
                 "the unary op `{op:?}` is outside the D-04 v8 subset: only integer \
                  negation (`-a`) and integer bitwise not (`!a`) cover"
             )),
-            Rvalue::Cast(_, _, _) => Err(
-                "casts are outside the D-04 v1 subset: the core encodes no width changes"
-                    .to_owned(),
-            ),
+            Rvalue::Cast(kind, operand, ty) => self.emit_cast(*kind, operand, *ty),
             other => Err(format!(
                 "the rvalue `{other:?}` is outside the D-04 v1 subset"
+            )),
+        }
+    }
+
+    /// Emit one MIR cast (the W123 D-04 v9 sub-order). Integer/char/bool
+    /// casts canonicalize the source word to the destination width and
+    /// signedness (mask for unsigned, `Shl`+`Sar` for signed); thin-pointer
+    /// and pointer-integer casts are word identities (with the integer
+    /// side canonicalized when it is narrow). Fat-pointer coercions,
+    /// floats, 128-bit scalars, and transmutes stay refused.
+    fn emit_cast(
+        &mut self,
+        kind: mir::CastKind,
+        operand: &mir::Operand<'tcx>,
+        dest_ty: rustc_middle::ty::Ty<'tcx>,
+    ) -> Result<u32, String> {
+        use rustc_middle::mir::CastKind;
+        let source_ty = operand.ty(self.body, self.tcx);
+        let value = self.emit_operand(operand)?;
+        match kind {
+            CastKind::IntToInt => {
+                if scalar_bits(source_ty).is_none() {
+                    return Err(format!(
+                        "the cast source `{source_ty}` is outside the D-04 v9 cast slice: \
+                         only integer, bool, and char scalars up to 64 bits encode"
+                    ));
+                }
+                let Some((bits, signed)) = scalar_bits(dest_ty) else {
+                    return Err(format!(
+                        "the cast target `{dest_ty}` is outside the D-04 v9 cast slice: \
+                         only integer, bool, and char scalars up to 64 bits encode"
+                    ));
+                };
+                Ok(self.canonicalize(self.at, value, bits, signed))
+            }
+            CastKind::PtrToPtr | CastKind::FnPtrToPtr | CastKind::Subtype => {
+                if !is_one_word_ty(source_ty, self.tcx, self.typing)
+                    || !is_one_word_ty(dest_ty, self.tcx, self.typing)
+                {
+                    return Err(format!(
+                        "the cast `{source_ty}` to `{dest_ty}` is outside the D-04 v9 \
+                         cast slice: only one-word pointers and scalars encode"
+                    ));
+                }
+                Ok(value)
+            }
+            CastKind::PointerExposeProvenance | CastKind::PointerWithExposedProvenance => {
+                if !is_one_word_ty(source_ty, self.tcx, self.typing)
+                    || !is_one_word_ty(dest_ty, self.tcx, self.typing)
+                {
+                    return Err(format!(
+                        "the pointer-integer cast `{source_ty}` to `{dest_ty}` is outside \
+                         the D-04 v9 cast slice: only one-word values encode"
+                    ));
+                }
+                if let Some((bits, signed)) = scalar_bits(dest_ty) {
+                    Ok(self.canonicalize(self.at, value, bits, signed))
+                } else {
+                    Ok(value)
+                }
+            }
+            other => Err(format!(
+                "the cast `{other:?}` is outside the D-04 v9 subset: only integer/char/bool \
+                 word casts and thin-pointer casts encode"
             )),
         }
     }
@@ -1058,6 +1184,19 @@ impl<'tcx> Lowering<'tcx> {
         pair: &(mir::Operand<'tcx>, mir::Operand<'tcx>),
         op: Op,
     ) -> Result<u32, String> {
+        let ty = pair.0.ty(self.body, self.tcx);
+        if matches!(op, Op::Div | Op::Rem | Op::Shl | Op::Shr) && !is_64bit_int(ty) {
+            return Err(format!(
+                "the arithmetic op `{op:?}` on `{ty}` is outside the D-04 v9 width \
+                 slice: division and shifts encode the 64-bit word only"
+            ));
+        }
+        if matches!(op, Op::Add | Op::Sub | Op::Mul) && scalar_bits(ty).is_none() {
+            return Err(format!(
+                "the arithmetic op `{op:?}` on `{ty}` is outside the D-04 v9 width slice: \
+                 only integer scalars up to 64 bits encode"
+            ));
+        }
         let left = self.emit_operand(&pair.0)?;
         let right = self.emit_operand(&pair.1)?;
         let inst = match op {
@@ -1079,7 +1218,14 @@ impl<'tcx> Lowering<'tcx> {
             Op::CmpGe => Inst::cmp_ge(self.at, left, right),
             _ => return Err("the op is not a Forge binary op".to_owned()),
         };
-        Ok(self.out.push(inst))
+        let result = self.out.push(inst);
+        if matches!(op, Op::Add | Op::Sub | Op::Mul)
+            && let Some((bits, signed)) = scalar_bits(ty)
+            && bits < 64
+        {
+            return Ok(self.canonicalize(self.at, result, bits, signed));
+        }
+        Ok(result)
     }
 
     /// Emit one W51 checked-op assign: the MIR `AddWithOverflow` family
@@ -1104,25 +1250,50 @@ impl<'tcx> Lowering<'tcx> {
                  subset: the tuple mints its handles at a bare local"
             ));
         }
+        let ty = pair.0.ty(self.body, self.tcx);
+        let Some((bits, signed)) = scalar_bits(ty) else {
+            return Err(format!(
+                "the checked arithmetic `{op:?}` on `{ty}` is outside the D-04 v9 width \
+                 slice: only integer scalars up to 64 bits encode"
+            ));
+        };
         let left = self.emit_operand(&pair.0)?;
         let right = self.emit_operand(&pair.1)?;
-        let (value_inst, flag_inst) = match op {
-            BinOp::AddWithOverflow => (
-                Inst::add(self.at, left, right),
-                Inst::add_ov(self.at, left, right),
-            ),
-            BinOp::SubWithOverflow => (
-                Inst::sub(self.at, left, right),
-                Inst::sub_ov(self.at, left, right),
-            ),
-            BinOp::MulWithOverflow => (
-                Inst::mul(self.at, left, right),
-                Inst::mul_ov(self.at, left, right),
-            ),
-            _ => return Err("the op is not a Forge checked binary op".to_owned()),
+        let (value, flag) = if bits == 64 {
+            let (value_inst, flag_inst) = match op {
+                BinOp::AddWithOverflow => (
+                    Inst::add(self.at, left, right),
+                    Inst::add_ov(self.at, left, right),
+                ),
+                BinOp::SubWithOverflow => (
+                    Inst::sub(self.at, left, right),
+                    Inst::sub_ov(self.at, left, right),
+                ),
+                BinOp::MulWithOverflow => (
+                    Inst::mul(self.at, left, right),
+                    Inst::mul_ov(self.at, left, right),
+                ),
+                _ => return Err("the op is not a Forge checked binary op".to_owned()),
+            };
+            let raw = self.out.push(value_inst);
+            let flag = self.out.push(flag_inst);
+            (raw, flag)
+        } else {
+            // Narrow scalars: the canonical operands' exact result fits
+            // the 64-bit word (widths up to 32), so the wrapping value is
+            // its canonicalization and the overflow flag is simply
+            // whether that canonicalization changed the exact result.
+            let value_inst = match op {
+                BinOp::AddWithOverflow => Inst::add(self.at, left, right),
+                BinOp::SubWithOverflow => Inst::sub(self.at, left, right),
+                BinOp::MulWithOverflow => Inst::mul(self.at, left, right),
+                _ => return Err("the op is not a Forge checked binary op".to_owned()),
+            };
+            let raw = self.out.push(value_inst);
+            let value = self.canonicalize(self.at, raw, bits, signed);
+            let flag = self.out.push(Inst::cmp_ne(self.at, raw, value));
+            (value, flag)
         };
-        let value = self.out.push(value_inst);
-        let flag = self.out.push(flag_inst);
         let local = place.local;
         self.tuple_parts.insert((local, 0), value);
         self.tuple_parts.insert((local, 1), flag);
@@ -1508,6 +1679,14 @@ impl<'tcx> Lowering<'tcx> {
         let returned = self
             .out
             .push(Inst::call(self.at, symbol, handles[0], handles[1]));
+        let dest_ty = destination.ty(self.body, self.tcx).ty;
+        let returned = if let Some((bits, signed)) = scalar_bits(dest_ty)
+            && bits < 64
+        {
+            self.canonicalize(self.at, returned, bits, signed)
+        } else {
+            returned
+        };
         self.define(destination, returned)?;
         let Some(successor) = target else {
             return Err("a diverging call is outside the D-04 v1 subset".to_owned());
@@ -1587,6 +1766,58 @@ fn is_word_ty(ty: rustc_middle::ty::Ty<'_>) -> bool {
         ),
         TyKind::Bool | TyKind::Char => true,
         TyKind::Ref(_, pointee, _) | TyKind::RawPtr(pointee, _) => is_word_ty(*pointee),
+        _ => false,
+    }
+}
+
+/// The width and signedness of a scalar the W123 cast/word slice covers:
+/// every integer up to 64 bits, `bool` (a 1-bit unsigned scalar), and
+/// `char` (32-bit unsigned). The 128-bit integers are two words and return
+/// `None`, as do non-scalars.
+fn scalar_bits(ty: rustc_middle::ty::Ty<'_>) -> Option<(u32, bool)> {
+    use rustc_middle::ty::{IntTy, TyKind, UintTy};
+    match ty.kind() {
+        TyKind::Int(kind) => match kind {
+            IntTy::I8 => Some((8, true)),
+            IntTy::I16 => Some((16, true)),
+            IntTy::I32 => Some((32, true)),
+            IntTy::I64 | IntTy::Isize => Some((64, true)),
+            IntTy::I128 => None,
+        },
+        TyKind::Uint(kind) => match kind {
+            UintTy::U8 => Some((8, false)),
+            UintTy::U16 => Some((16, false)),
+            UintTy::U32 => Some((32, false)),
+            UintTy::U64 | UintTy::Usize => Some((64, false)),
+            UintTy::U128 => None,
+        },
+        TyKind::Bool => Some((1, false)),
+        TyKind::Char => Some((32, false)),
+        _ => None,
+    }
+}
+
+/// Whether a scalar type is a 64-bit integer word — the width the core's
+/// unchecked/checked arithmetic, shifts, and negation encode exactly.
+fn is_64bit_int(ty: rustc_middle::ty::Ty<'_>) -> bool {
+    matches!(scalar_bits(ty), Some((64, _)))
+}
+
+/// Whether `ty` arrives in one 64-bit register word: a covered scalar up
+/// to 64 bits, a function pointer, or a thin pointer/reference. Fat
+/// pointers (`&str`, `&[T]`, trait objects) are two words and refuse.
+fn is_one_word_ty<'tcx>(
+    ty: rustc_middle::ty::Ty<'tcx>,
+    tcx: TyCtxt<'tcx>,
+    typing: rustc_middle::ty::TypingEnv<'tcx>,
+) -> bool {
+    use rustc_middle::ty::TyKind;
+    if scalar_bits(ty).is_some() {
+        return true;
+    }
+    match ty.kind() {
+        TyKind::Ref(_, pointee, _) | TyKind::RawPtr(pointee, _) => pointee.is_sized(tcx, typing),
+        TyKind::FnPtr(..) => true,
         _ => false,
     }
 }
