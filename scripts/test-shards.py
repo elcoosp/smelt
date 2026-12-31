@@ -13,6 +13,7 @@ its own package directory with the same runtime env cargo would pass it.
 Concurrency is capped at 2 by default (bounded CPU/memory on the 2-3
 vCPU CI runners); override with `SMELT_TEST_SHARDS`.
 """
+import collections
 import json
 import os
 import shutil
@@ -23,6 +24,22 @@ import threading
 import time
 
 LIBMARK = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+
+# The measured long poles (corpus-tier build gates, in CI wall order).
+# Starting them first keeps the shard pool's makespan balanced.
+HEAVY_FIRST = (
+    "m2_gate_why",
+    "m9_w55_covered_warm_load",
+    "m9_corpus_covered_artifact",
+    "w49_corpus_rg",
+    "m9_serde_derive_build",
+    "m2_sched_real",
+    "m9_warm_path_reuse",
+    "m8_warm_edit_scale",
+    "m9_fe_red_green_reuse",
+    "m8_small_host_shape",
+    "m9_plugin_warm_speed",
+)
 
 
 def shard_count():
@@ -154,7 +171,10 @@ def main():
                 print(f"  FAIL {elapsed:7.1f}s {name} (exit {rc})", flush=True)
                 failures.append((name, output))
 
-    queue = list(binaries)
+    rank = {name: index for index, name in enumerate(HEAVY_FIRST)}
+    queue = collections.deque(
+        sorted(binaries, key=lambda entry: rank.get(entry[0], len(HEAVY_FIRST)))
+    )
     queue_lock = threading.Lock()
 
     def worker():
@@ -162,7 +182,7 @@ def main():
             with queue_lock:
                 if not queue:
                     return
-                name, executable, manifest_dir = queue.pop()
+                name, executable, manifest_dir = queue.popleft()
             run_binary(name, executable, manifest_dir)
 
     threads = [threading.Thread(target=worker) for _ in range(shard_count())]
