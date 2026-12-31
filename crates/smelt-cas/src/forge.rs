@@ -243,6 +243,15 @@ pub enum Op {
     /// operands alone. The MIR integer casts use it to sign-extend a
     /// narrow signed value into the canonical 64-bit word.
     Sar = 31,
+    /// `dst = φ(...)` — the W125 control-flow join value. It emits no
+    /// machine instruction: the definition is the register the incoming
+    /// edge moves write. The `aux`/operand fields are unused.
+    Phi = 32,
+    /// Move one predecessor's value into a join's [`Op::Phi`] value:
+    /// `imm` names the phi handle and `a` names the incoming handle. It
+    /// has no dst (the move writes the phi's fixed register on that
+    /// edge) and stands before its block's terminator.
+    PhiMove = 33,
 }
 
 impl Op {
@@ -288,6 +297,8 @@ impl Op {
             29 => Some(Self::CmpGe),
             30 => Some(Self::Not),
             31 => Some(Self::Sar),
+            32 => Some(Self::Phi),
+            33 => Some(Self::PhiMove),
             _ => None,
         }
     }
@@ -296,7 +307,7 @@ impl Op {
     #[must_use]
     pub const fn reads_a(self) -> bool {
         match self {
-            Self::Nop | Self::Const | Self::Br | Self::RodataRef => false,
+            Self::Nop | Self::Const | Self::Br | Self::RodataRef | Self::Phi => false,
             Self::Add
             | Self::Sub
             | Self::Mul
@@ -324,6 +335,7 @@ impl Op {
             | Self::Div
             | Self::Rem
             | Self::Not
+            | Self::PhiMove
             | Self::PanicCall => true,
         }
     }
@@ -339,7 +351,9 @@ impl Op {
             | Self::Ret
             | Self::Load
             | Self::RodataRef
-            | Self::Not => false,
+            | Self::Not
+            | Self::Phi
+            | Self::PhiMove => false,
             Self::Add
             | Self::Sub
             | Self::Mul
@@ -397,6 +411,7 @@ impl Op {
                 | Self::Rem
                 | Self::Not
                 | Self::RodataRef
+                | Self::Phi
         )
     }
 
@@ -596,6 +611,35 @@ impl Inst {
         let mut inst = Self::add(block, a, b);
         inst.op = Op::Sar.code();
         inst
+    }
+
+    /// A [`Op::Phi`] in `block` — the handle is assigned by [`Body::push`].
+    #[must_use]
+    pub const fn phi(block: u32) -> Self {
+        Self {
+            op: Op::Phi.code(),
+            block,
+            imm: 0,
+            dst: NO_VALUE,
+            a: 0,
+            b: 0,
+            aux: 0,
+        }
+    }
+
+    /// A [`Op::PhiMove`] in `block` writing `incoming` into the phi handle
+    /// `phi` (stored in `imm`).
+    #[must_use]
+    pub const fn phi_move(block: u32, phi: u32, incoming: u32) -> Self {
+        Self {
+            op: Op::PhiMove.code(),
+            block,
+            imm: phi as u64,
+            dst: NO_VALUE,
+            a: incoming,
+            b: 0,
+            aux: 0,
+        }
     }
 
     /// A [`Op::And`] in `block` over `a`, `b` (the W54 trio).
@@ -1088,6 +1132,15 @@ pub fn verify(body: &Body) -> Vec<ForgeViolation> {
                 }
             }
         }
+        if op == Op::PhiMove {
+            let target = u32::try_from(inst.imm).ok();
+            let is_phi = target
+                .and_then(|handle| def_at.get(&handle))
+                .is_some_and(|&def| body.insts[def].op_enum() == Some(Op::Phi));
+            if !is_phi {
+                violations.push(ForgeViolation::DanglingHandle);
+            }
+        }
     }
     // Block rules: every block ends at its terminator; branches name
     // contained blocks.
@@ -1201,7 +1254,204 @@ fn live_ranges(body: &Body) -> Vec<LiveRange> {
             }
         }
     }
+    for (position, inst) in body.insts().iter().enumerate() {
+        if inst.op_enum() != Some(Op::PhiMove) {
+            continue;
+        }
+        if let Ok(target) = u32::try_from(inst.imm) {
+            let h = usize::try_from(target).unwrap_or(usize::MAX);
+            if h < values {
+                ranges[h].last_use = ranges[h].last_use.max(position);
+                ranges[h].def = ranges[h].def.min(position);
+            }
+        }
+    }
+    extend_ranges_across_cfg(body, &mut ranges);
     ranges
+}
+
+/// Widen every handle's linear live range across the CFG's blocks: a
+/// value live in a loop (the loop-invariant argument read on every
+/// iteration) must stay reserved through the back edge, not merely until
+/// its last textual use. The block liveness uses the Forge successor
+/// edges (a `Bz` falls through to the next physical block).
+struct CfgUseDef {
+    block_bounds: BTreeMap<u32, (usize, usize)>,
+    ordered: Vec<u32>,
+    uses: BTreeMap<u32, Vec<bool>>,
+    defs: BTreeMap<u32, Vec<bool>>,
+    successors_of: BTreeMap<u32, Vec<u32>>,
+}
+
+fn cfg_use_def(body: &Body, values: usize) -> CfgUseDef {
+    let mut block_bounds: BTreeMap<u32, (usize, usize)> = BTreeMap::new();
+    let mut ordered: Vec<u32> = Vec::new();
+    for (position, inst) in body.insts().iter().enumerate() {
+        if let Some(bounds) = block_bounds.get_mut(&inst.block) {
+            bounds.1 = position;
+        } else {
+            block_bounds.insert(inst.block, (position, position));
+            ordered.push(inst.block);
+        }
+    }
+    let mut uses: BTreeMap<u32, Vec<bool>> = BTreeMap::new();
+    let mut defs: BTreeMap<u32, Vec<bool>> = BTreeMap::new();
+    let mut successors_of: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (index, &block) in ordered.iter().enumerate() {
+        let (start, end) = block_bounds[&block];
+        let mut block_uses = vec![false; values];
+        let mut block_defs = vec![false; values];
+        for inst in &body.insts()[start..=end] {
+            let Some(op) = inst.op_enum() else {
+                continue;
+            };
+            if op.reads_a()
+                && let Ok(h) = usize::try_from(inst.a)
+                && h < values
+            {
+                block_uses[h] = true;
+            }
+            if op.reads_b()
+                && let Ok(h) = usize::try_from(inst.b)
+                && h < values
+            {
+                block_uses[h] = true;
+            }
+            if op == Op::PhiMove
+                && let Ok(target) = u32::try_from(inst.imm)
+                && let Ok(h) = usize::try_from(target)
+                && h < values
+            {
+                block_uses[h] = true;
+            }
+            if let Some(dst) = inst.defines()
+                && let Ok(h) = usize::try_from(dst)
+                && h < values
+            {
+                block_defs[h] = true;
+            }
+            if let Ok(target) = u32::try_from(inst.imm)
+                && block_bounds.contains_key(&target)
+            {
+                if op == Op::Br {
+                    successors_of.entry(block).or_default().push(target);
+                } else if op == Op::Bz {
+                    successors_of.entry(block).or_default().push(target);
+                    if let Some(&next) = ordered.get(index + 1) {
+                        successors_of.entry(block).or_default().push(next);
+                    }
+                }
+            }
+        }
+        for index in 0..values {
+            if block_defs[index] {
+                block_uses[index] = false;
+            }
+        }
+        uses.insert(block, block_uses);
+        defs.insert(block, block_defs);
+    }
+    CfgUseDef {
+        block_bounds,
+        ordered,
+        uses,
+        defs,
+        successors_of,
+    }
+}
+
+fn cfg_live_sets(
+    cfg: &CfgUseDef,
+    values: usize,
+) -> (BTreeMap<u32, Vec<bool>>, BTreeMap<u32, Vec<bool>>) {
+    let mut live_in: BTreeMap<u32, Vec<bool>> = cfg
+        .ordered
+        .iter()
+        .map(|&block| (block, vec![false; values]))
+        .collect();
+    let mut live_out: BTreeMap<u32, Vec<bool>> = live_in.clone();
+    loop {
+        let mut changed = false;
+        for &block in cfg.ordered.iter().rev() {
+            let mut out = vec![false; values];
+            for successor in cfg.successors_of.get(&block).map_or(&[][..], Vec::as_slice) {
+                if let Some(successor_in) = live_in.get(successor) {
+                    for index in 0..values {
+                        out[index] |= successor_in[index];
+                    }
+                }
+            }
+            let mut next = cfg
+                .uses
+                .get(&block)
+                .cloned()
+                .unwrap_or_else(|| vec![false; values]);
+            let block_defs = cfg
+                .defs
+                .get(&block)
+                .cloned()
+                .unwrap_or_else(|| vec![false; values]);
+            for index in 0..values {
+                if out[index] && !block_defs[index] {
+                    next[index] = true;
+                }
+            }
+            if live_in.get(&block) != Some(&next) || live_out.get(&block) != Some(&out) {
+                live_in.insert(block, next);
+                live_out.insert(block, out);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (live_in, live_out)
+}
+
+/// Widen every handle's linear live range across the CFG's backward edges:
+/// a value live in a loop (the loop-invariant argument read on every
+/// iteration) must stay reserved through the back edge, not merely until
+/// its last textual use.
+fn extend_ranges_across_cfg(body: &Body, ranges: &mut [LiveRange]) {
+    let values = ranges.len();
+    let cfg = cfg_use_def(body, values);
+    if cfg.ordered.is_empty() {
+        return;
+    }
+    let (live_in, _) = cfg_live_sets(&cfg, values);
+    let mut order_of: BTreeMap<u32, usize> = BTreeMap::new();
+    for (index, &block) in cfg.ordered.iter().enumerate() {
+        order_of.insert(block, index);
+    }
+    for &block in &cfg.ordered {
+        let (start, end) = cfg.block_bounds[&block];
+        let block_order = order_of.get(&block).copied().unwrap_or(0);
+        for inst in &body.insts()[start..=end] {
+            let Some(op) = inst.op_enum() else {
+                continue;
+            };
+            if !matches!(op, Op::Br | Op::Bz) {
+                continue;
+            }
+            let Ok(target) = u32::try_from(inst.imm) else {
+                continue;
+            };
+            let Some(target_order) = order_of.get(&target).copied() else {
+                continue;
+            };
+            if target_order > block_order {
+                continue;
+            }
+            if let Some(target_in) = live_in.get(&target) {
+                for (index, &live) in target_in.iter().enumerate() {
+                    if live {
+                        ranges[index].last_use = ranges[index].last_use.max(end);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Allocate registers by linear scan over last-use live ranges: at every
@@ -1231,6 +1481,16 @@ pub fn regalloc(body: &Body) -> Alloc {
         pressure = pressure.max(live.len());
     }
 
+    let mut phi_at: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    for inst in body.insts() {
+        if inst.op_enum() == Some(Op::Phi) {
+            let h = usize::try_from(inst.dst).unwrap_or(usize::MAX);
+            if let Some(range) = ranges.get(h) {
+                phi_at.entry(range.def).or_default().push(inst.dst);
+            }
+        }
+    }
+
     for (position, inst) in body.insts().iter().enumerate() {
         // Retire ranges that ended strictly before this position.
         live.retain(|(last_use, reg)| {
@@ -1243,9 +1503,29 @@ pub fn regalloc(body: &Body) -> Alloc {
                 true
             }
         });
+        if let Some(handles) = phi_at.get(&position) {
+            for &handle in handles {
+                if assigns.contains_key(&handle) {
+                    continue;
+                }
+                let h = usize::try_from(handle).unwrap_or(usize::MAX);
+                let Some(reg) = free.pop() else {
+                    violations.push(ForgeViolation::RegisterPressure);
+                    continue;
+                };
+                assigns.insert(handle, reg);
+                if let Some(range) = ranges.get(h) {
+                    live.push((range.last_use, reg));
+                }
+                pressure = pressure.max(live.len());
+            }
+        }
         let Some(dst) = inst.defines() else {
             continue;
         };
+        if assigns.contains_key(&dst) {
+            continue;
+        }
         let h = usize::try_from(dst).unwrap_or(usize::MAX);
         if h >= ranges.len() {
             continue;
@@ -1357,7 +1637,9 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             | Op::Br
             | Op::Bz
             | Op::Div
-            | Op::Not => 4,
+            | Op::Not
+            | Op::PhiMove => 4,
+            Op::Phi => 0,
             // CmpLt is SUBS + CSET; Ret is the move into x0 plus RET — the
             // value never sits in the return register (x0 is the
             // arriving/call-argument register), so the move is unconditional.
@@ -1395,6 +1677,7 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
         },
         Target::LinuxX86_64 => match op {
             Op::Nop => 1,
+            Op::Phi => 0,
             Op::Const | Op::Ret => 10, // MOV r64, imm64 / move rax + pops + RET
             // Add/Sub/Xor/And/Or are two-operand (`dst = dst op b`), so the
             // SSA `dst = a op b` moves `a` into `dst` before the op — the
@@ -1402,7 +1685,7 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             // differential control caught: `ADD dst, b` alone computed
             // garbage + b whenever the destination was not already `a`).
             Op::Add | Op::Sub | Op::Xor | Op::And | Op::Or | Op::Not => 6,
-            Op::Load | Op::Store => 3,
+            Op::PhiMove | Op::Load | Op::Store => 3,
             // Shl/Shr: the fresh-dst move of `a` into dst (3), the count
             // move of `b` into CL (3) — the x86-64 variable shift reads
             // its count only from CL — and the shift itself (3). Bz weighs
@@ -1497,6 +1780,35 @@ fn encode_aarch64_div(out: &mut Vec<u32>, a: u32, b: u32, dst: u32, remainder: b
     out.push(0x9B00_8000 | (b << 16) | (a << 10) | (0x11 << 5) | dst);
 }
 
+/// Encode the W125 join pair: `Op::Phi` emits no machine instruction (the
+/// definition is the register the edge moves write), `Op::PhiMove` is
+/// `MOV Xd, Xm` (ORR Xd, XZR, Xm) into the φ's allocated register.
+fn encode_aarch64_phi(
+    inst: &Inst,
+    alloc: &Alloc,
+    out: &mut Vec<u32>,
+) -> Result<Option<Reloc>, Error> {
+    let Some(op) = inst.op_enum() else {
+        return Err(Error::Integrity);
+    };
+    if op == Op::Phi {
+        return Ok(None);
+    }
+    let target = u32::try_from(inst.imm).map_err(|_| Error::Integrity)?;
+    let rd = aarch64_reg(
+        alloc
+            .reg_of(target)
+            .expect("verify() proved every used handle is allocated"),
+    );
+    let rm = aarch64_reg(
+        alloc
+            .reg_of(inst.a)
+            .expect("verify() proved every used handle is allocated"),
+    );
+    out.push(0xAA00_03E0 | (rm << 16) | rd);
+    Ok(None)
+}
+
 /// The W81 bitwise NOT: `MVN Xd, Xm` — the ORN alias with XZR as the
 /// first source (the LLVM-pinned `mvn x0, x0` = 0xAA2003E0), byte-pinned
 /// only and not-run on this x86-64 host (the W54/W56 lane convention).
@@ -1521,13 +1833,7 @@ fn encode_aarch64_inst(
     // verify() proved every used handle is defined, and the allocator bound
     // every defined handle — a miss here is an invariant break, never a
     // silent register 0 in the machine code (§3.6 invariant 5).
-    let reg = |handle: u32| -> u32 {
-        aarch64_reg(
-            alloc
-                .reg_of(handle)
-                .expect("verify() proved every used handle is allocated"),
-        )
-    };
+    let reg = |handle: u32| aarch64_reg(alloc.reg_of(handle).expect("allocated handle"));
     match op {
         Op::Nop => {
             out.push(0xD503_201F);
@@ -1579,6 +1885,7 @@ fn encode_aarch64_inst(
             Ok(None)
         }
         Op::Not => Ok(encode_aarch64_not(out, reg(inst.a), reg(inst.dst))),
+        Op::Phi | Op::PhiMove => encode_aarch64_phi(inst, alloc, out),
         // The W56 variable shifts: LSLV/LSRV — the count rides the
         // operand register itself (the LLVM-pinned words, helper-held).
         Op::Shl | Op::Shr | Op::Sar => {
@@ -1905,6 +2212,38 @@ fn encode_x86_64_div(out: &mut Vec<u8>, dst: u8, a: u8, b: u8, remainder: bool) 
     out.push(mod_rm(result, dst));
 }
 
+/// Encode the W125 join pair on x86-64: `Op::Phi` emits no bytes,
+/// `Op::PhiMove` is `MOV r64, r64` into the φ's allocated register.
+fn encode_x86_64_phi(
+    inst: &Inst,
+    alloc: &Alloc,
+    out: &mut Vec<u8>,
+) -> Result<Option<Reloc>, Error> {
+    let Some(op) = inst.op_enum() else {
+        return Err(Error::Integrity);
+    };
+    if op == Op::Phi {
+        return Ok(None);
+    }
+    let target = u32::try_from(inst.imm).map_err(|_| Error::Integrity)?;
+    let dst = X86_REGS[usize::try_from(
+        alloc
+            .reg_of(target)
+            .expect("verify() proved every used handle is allocated"),
+    )
+    .unwrap_or(0)];
+    let src = X86_REGS[usize::try_from(
+        alloc
+            .reg_of(inst.a)
+            .expect("verify() proved every used handle is allocated"),
+    )
+    .unwrap_or(0)];
+    out.push(rex(true, src >= 8, dst >= 8));
+    out.push(0x89);
+    out.push(mod_rm(src, dst));
+    Ok(None)
+}
+
 /// Encode the W81 bitwise NOT (`dst = !a`): the fresh-dst move of `a`
 /// into dst, then the one-operand `NOT r/m64` (REX.W F7 /2) — six bytes,
 /// no scratch clobber.
@@ -1956,6 +2295,7 @@ fn encode_x86_64_inst(
             out.push(0x90);
             Ok(None)
         }
+        Op::Phi | Op::PhiMove => encode_x86_64_phi(inst, alloc, out),
         Op::Const => {
             // MOV r64, imm64: REX.W(B) B8+robc imm64 — one fixed 10-byte
             // form, so the encoding never depends on the value's width.

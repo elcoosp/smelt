@@ -44,7 +44,7 @@ fn the_not_op_round_trips_through_its_discriminant() {
     assert_eq!(Op::Not.code(), 30);
     assert_eq!(Op::from_code(30), Some(Op::Not));
     assert_eq!(Op::from_code(31), Some(Op::Sar));
-    assert_eq!(Op::from_code(32), None);
+    assert_eq!(Op::from_code(34), None);
     assert!(Op::Not.reads_a(), "the NOT op reads a");
     assert!(!Op::Not.reads_b(), "the NOT op reads no b");
     assert!(Op::Not.defines_dst(), "the NOT op defines dst");

@@ -80,10 +80,14 @@
 //!   `RemainderByZero`, a NEW assert kind the shifts never rode) and the
 //!   `i64::MIN / -1` overflow (`Overflow(Div/Rem, ..)`, the W51 kind) —
 //!   both asserting `expected = false` on a violation word whose `Eq`
-//!   assigns now lower through the covered `CmpEq` word (W65). Loops (a back edge
-//!   makes the loop head a value join and Forge SSA has no φ), multi-arm
-//!   switches, drop glue, cleanup unwind edges, inline asm, and tail calls
-//!   record fallback reasons.
+//!   assigns now lower through the covered `CmpEq` word (W65). The W125
+//!   control-flow join slice adds `Op::Phi`/`Op::PhiMove`: a join (an
+//!   `if`/`else` diamond, a multi-arm `match` switch, or a counted loop
+//!   header) mints a φ handle for each live-in local whose incoming
+//!   values differ, predecessor edges move their value into the φ
+//!   register, and multi-arm switches lower to a `CmpNe`+`Bz` chain over
+//!   reserved synthetic blocks. Drop glue, cleanup unwind edges, inline
+//!   asm, and tail calls record fallback reasons.
 //!
 //! Determinism (§3.6 invariant 3): the lowering reads no spans, no names
 //! for its *structure* (only the symbol id hashes the crate-qualified
@@ -99,7 +103,7 @@
 //! [`MAX_ARGS`]: smelt_cas::forge::MAX_ARGS
 //! [`body_identity`]: crate::identity::body_identity
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rustc_middle::mir;
 use rustc_middle::ty::TyCtxt;
@@ -611,6 +615,25 @@ struct Lowering<'tcx> {
     exits: BTreeMap<mir::BasicBlock, BTreeMap<mir::Local, u32>>,
     /// Predecessors per block, from every terminator's continuation.
     preds: BTreeMap<mir::BasicBlock, Vec<mir::BasicBlock>>,
+    /// Locals live into each block (standard backward liveness over the
+    /// MIR CFG): the join φ set is drawn from these so dead locals never
+    /// occupy a home register.
+    live_in: BTreeMap<mir::BasicBlock, BTreeSet<mir::Local>>,
+    /// Locals assigned somewhere inside each natural loop, keyed by the
+    /// loop header: only those need a φ at the header.
+    loop_modified: BTreeMap<mir::BasicBlock, BTreeSet<mir::Local>>,
+    /// The φ handles created at each join: (local, handle), sorted by
+    /// local. Predecessor edges move into these handles.
+    phis_of: BTreeMap<mir::BasicBlock, Vec<(mir::Local, u32)>>,
+    /// Edge moves deferred to a predecessor not yet emitted (a loop back
+    /// edge or an acyclic predecessor the layout reaches after the join).
+    pending_moves: BTreeMap<mir::BasicBlock, Vec<(u32, mir::Local)>>,
+    /// Instruction index of each emitted block's terminator insertion
+    /// point, so a later join can insert edge moves before it.
+    term_pos: BTreeMap<mir::BasicBlock, usize>,
+    /// The first synthetic Forge block reserved for a multi-arm switch's
+    /// comparison chain.
+    switch_base: BTreeMap<mir::BasicBlock, u32>,
     /// Emission order: the DFS that places continuation targets
     /// immediately after their consumer and a `SwitchInt`'s otherwise
     /// branch on the fallthrough.
@@ -686,6 +709,12 @@ impl<'tcx> Lowering<'tcx> {
                 preds.entry(successor).or_default().push(block);
             }
         }
+        for list in preds.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        let live_in = compute_live_in(body);
+        let loop_modified = compute_loop_modified(body, &preds);
         let mut lowering = Self {
             tcx,
             typing,
@@ -694,6 +723,12 @@ impl<'tcx> Lowering<'tcx> {
             tuple_parts: BTreeMap::new(),
             exits: BTreeMap::new(),
             preds,
+            live_in,
+            loop_modified,
+            phis_of: BTreeMap::new(),
+            pending_moves: BTreeMap::new(),
+            term_pos: BTreeMap::new(),
+            switch_base: BTreeMap::new(),
             order: Vec::new(),
             forge_of: BTreeMap::new(),
             at: 0,
@@ -727,6 +762,7 @@ impl<'tcx> Lowering<'tcx> {
         if self.order.contains(&block) {
             return;
         }
+        let extra = self.switch_extra(block);
         let shared = self
             .order
             .last()
@@ -739,6 +775,11 @@ impl<'tcx> Lowering<'tcx> {
             // trap shape's continuation); the W53 panic edge still needs
             // its synthesized block after the SHARED id.
             self.reserve_panic_block(block);
+            if extra > 0 {
+                let base = self.id_count;
+                self.id_count += extra;
+                self.switch_base.insert(block, base);
+            }
         } else {
             let fresh = self.id_count;
             self.id_count += 1;
@@ -746,6 +787,11 @@ impl<'tcx> Lowering<'tcx> {
             self.forge_of.insert(block, fresh);
             self.at = fresh;
             self.reserve_panic_block(block);
+            if extra > 0 {
+                let base = self.id_count;
+                self.id_count += extra;
+                self.switch_base.insert(block, base);
+            }
         }
         // The DFS branches: a continuation target is consumed in place
         // (contiguity); a switch's otherwise branch is placed on the
@@ -767,6 +813,18 @@ impl<'tcx> Lowering<'tcx> {
                 }
             }
         }
+    }
+
+    /// The extra synthetic Forge blocks a multi-arm switch needs: its
+    /// first comparison lives in the switch block, every later arm's
+    /// comparison in one reserved block after it.
+    fn switch_extra(&self, block: mir::BasicBlock) -> u32 {
+        let mir::TerminatorKind::SwitchInt { targets, .. } = &self.body[block].terminator.kind
+        else {
+            return 0;
+        };
+        let arms = targets.iter().count();
+        u32::try_from(arms.saturating_sub(1)).unwrap_or(0)
     }
 
     /// The W53 synthesized panic block for an overflow-assert block: its
@@ -879,6 +937,10 @@ impl<'tcx> Lowering<'tcx> {
     fn emit_all(&mut self) -> Result<(), String> {
         for index in 0..self.order.len() {
             let block = self.order[index];
+            self.at = *self
+                .forge_of
+                .get(&block)
+                .ok_or_else(|| "the layout missed a block".to_owned())?;
             let merged = index > 0 && self.continues(self.order[index - 1], block);
             if merged {
                 // The continuation chain flows: the entry map is the
@@ -886,10 +948,6 @@ impl<'tcx> Lowering<'tcx> {
             } else {
                 self.enter(block)?;
             }
-            self.at = *self
-                .forge_of
-                .get(&block)
-                .ok_or_else(|| "the layout missed a block".to_owned())?;
             // A switch's zero-target branch falls through into the
             // otherwise branch: the layout DFS must have placed it next.
             if let mir::TerminatorKind::SwitchInt { targets, .. } =
@@ -924,64 +982,186 @@ impl<'tcx> Lowering<'tcx> {
     }
 
     /// The entry-map discipline at a fresh (non-continuation) block:
-    /// a single predecessor's exit flows in; a join requires every
-    /// predecessor's exit to be known and identical. Forge has no φ, so a
-    /// disagreement — or the back edge of a loop, whose exit is not yet
-    /// known — records the honest fallback reason: loops are outside the
-    /// v1 emitter.
+    /// a single predecessor's exit flows in; a join (a diamond, a switch
+    /// merge, or a loop header) mints a φ handle for every live-in local
+    /// whose incoming values differ, and every incoming edge carries an
+    /// explicit move into the φ handle. A predecessor emitted later (a
+    /// loop back edge or an out-of-order diamond arm) has its move
+    /// deferred until its block emits.
     fn enter(&mut self, block: mir::BasicBlock) -> Result<(), String> {
-        let Some(list) = self.preds.get(&block) else {
-            // No predecessor reaches this block (unreachable after the
-            // layout walk): the lowering never reads it through control
-            // flow, and its reads stay checked per instruction.
+        let Some(list) = self.preds.get(&block).cloned() else {
             return Ok(());
         };
-        match list.len() {
-            0 => Ok(()),
-            1 => {
-                let predecessor = list[0];
-                let exit = self.exits.get(&predecessor).ok_or_else(|| {
-                    "a loop back edge needs a φ node at the loop head, outside the v1 \
-                     emitter (the subset grows by explicit sub-orders)"
-                        .to_owned()
-                })?;
-                self.current = exit.clone();
-                Ok(())
+        if list.is_empty() {
+            return Ok(());
+        }
+        if list.len() == 1
+            && let Some(exit) = self.exits.get(&list[0])
+        {
+            self.current = exit.clone();
+            return Ok(());
+        }
+        let live_in = self.live_in.get(&block).cloned().unwrap_or_default();
+        let known: Vec<(mir::BasicBlock, BTreeMap<mir::Local, u32>)> = list
+            .iter()
+            .filter_map(|predecessor| {
+                self.exits
+                    .get(predecessor)
+                    .map(|exit| (*predecessor, exit.clone()))
+            })
+            .collect();
+        if known.is_empty() {
+            return Ok(());
+        }
+        let loop_header = self.loop_modified.contains_key(&block);
+        let mut phi_locals: BTreeSet<mir::Local> = BTreeSet::new();
+        if known.len() == list.len() {
+            for local in &live_in {
+                let first = known[0].1.get(local).copied();
+                if known[1..]
+                    .iter()
+                    .any(|(_, map)| map.get(local).copied() != first)
+                {
+                    phi_locals.insert(*local);
+                }
             }
-            _ => {
-                let mut maps: Vec<&BTreeMap<mir::Local, u32>> = Vec::with_capacity(list.len());
-                for predecessor in list {
-                    let Some(exit) = self.exits.get(predecessor) else {
-                        return Err(
-                            "a loop back edge needs a φ node at the join, outside the v1 \
-                             emitter (the subset grows by explicit sub-orders)"
-                                .to_owned(),
-                        );
-                    };
-                    maps.push(exit);
+        } else if loop_header {
+            let modified = self.loop_modified.get(&block).cloned().unwrap_or_default();
+            for local in &live_in {
+                if modified.contains(local) && known.iter().any(|(_, map)| map.contains_key(local))
+                {
+                    phi_locals.insert(*local);
                 }
-                let first = maps[0];
-                if maps[1..].iter().any(|other| first != *other) {
-                    return Err(
-                        "a value join with divergent predecessors needs a φ node, outside \
-                         the v1 emitter (the subset grows by explicit sub-orders)"
-                            .to_owned(),
-                    );
+            }
+        } else {
+            for local in &live_in {
+                if known.iter().any(|(_, map)| map.contains_key(local)) {
+                    phi_locals.insert(*local);
                 }
-                self.current = first.clone();
-                Ok(())
             }
         }
+        let mut phis: Vec<(mir::Local, u32)> = Vec::with_capacity(phi_locals.len());
+        for local in phi_locals {
+            let handle = self.out.push(Inst::phi(self.at));
+            phis.push((local, handle));
+        }
+        if !phis.is_empty() {
+            self.phis_of.insert(block, phis.clone());
+        }
+        let mut current = known[0].1.clone();
+        for &(local, handle) in &phis {
+            current.insert(local, handle);
+        }
+        for local in &live_in {
+            if !current.contains_key(local)
+                && let Some(handle) = known.iter().find_map(|(_, map)| map.get(local).copied())
+            {
+                current.insert(*local, handle);
+            }
+        }
+        for predecessor in &list {
+            if let Some((_, exit)) = known.iter().find(|(p, _)| p == predecessor) {
+                let mut moves: Vec<(u32, u32)> = Vec::with_capacity(phis.len());
+                for &(local, phi) in &phis {
+                    let incoming = exit.get(&local).copied().ok_or_else(|| {
+                        format!(
+                            "a join reads local {local:?} with no value on predecessor \
+                             {predecessor:?} (the subset grows by explicit sub-orders)"
+                        )
+                    })?;
+                    moves.push((phi, incoming));
+                }
+                if !moves.is_empty() {
+                    self.insert_phi_moves(*predecessor, &moves)?;
+                }
+            } else {
+                let pending = self.pending_moves.entry(*predecessor).or_default();
+                for &(local, phi) in &phis {
+                    pending.push((phi, local));
+                }
+            }
+        }
+        self.current = current;
+        Ok(())
     }
 
-    /// Emit one MIR block: its statements, then its terminator.
+    /// Insert `moves` before `predecessor`'s terminator, keeping every
+    /// recorded terminator position past the insertion point current.
+    fn insert_phi_moves(
+        &mut self,
+        predecessor: mir::BasicBlock,
+        moves: &[(u32, u32)],
+    ) -> Result<(), String> {
+        let Some(&at) = self.term_pos.get(&predecessor) else {
+            return Err(
+                "a value join reached a predecessor with no recorded terminator".to_owned(),
+            );
+        };
+        let block_id = *self
+            .forge_of
+            .get(&predecessor)
+            .ok_or_else(|| "the layout missed a predecessor block".to_owned())?;
+        for (offset, &(phi, incoming)) in moves.iter().enumerate() {
+            self.out
+                .insert_raw(at + offset, Inst::phi_move(block_id, phi, incoming));
+        }
+        let count = moves.len();
+        for position in self.term_pos.values_mut() {
+            if *position >= at {
+                *position += count;
+            }
+        }
+        self.term_pos.insert(predecessor, at + count);
+        Ok(())
+    }
+
+    /// Emit one MIR block: its statements, the edge moves into any
+    /// successor φ, then its terminator.
     fn emit_block(&mut self, block: mir::BasicBlock) -> Result<Step, String> {
         let data = &self.body[block];
         for statement in &data.statements {
             self.emit_statement(statement)?;
         }
+        let mut moves: Vec<(u32, u32)> = Vec::new();
+        if let Some(pending) = self.pending_moves.remove(&block) {
+            for (phi, local) in pending {
+                let incoming = self.current.get(&local).copied().ok_or_else(|| {
+                    format!(
+                        "a value join reads local {local:?} with no value on the edge \
+                         from {block:?}"
+                    )
+                })?;
+                moves.push((phi, incoming));
+            }
+        }
+        for successor in successors(&data.terminator.kind) {
+            if let Some(phis) = self.phis_of.get(&successor) {
+                for &(local, phi) in phis {
+                    let incoming = self.current.get(&local).copied().ok_or_else(|| {
+                        format!(
+                            "a loop back edge reads local {local:?} with no value at \
+                             {block:?}"
+                        )
+                    })?;
+                    moves.push((phi, incoming));
+                }
+            }
+        }
+        moves.sort_unstable();
+        moves.dedup();
+        for (phi, incoming) in moves {
+            self.out.push(Inst::phi_move(self.at, phi, incoming));
+        }
+        let before = self.out.insts().len();
         let span = data.terminator.source_info.span;
-        self.emit_terminator(block, &data.terminator.kind, span)
+        let step = self.emit_terminator(block, &data.terminator.kind, span)?;
+        let position = if matches!(step, Step::End) {
+            before
+        } else {
+            self.out.insts().len()
+        };
+        self.term_pos.insert(block, position);
+        Ok(step)
     }
 
     /// The stock overflow-panic message class for one checked op — the
@@ -1554,7 +1734,7 @@ impl<'tcx> Lowering<'tcx> {
                 Ok(Step::End)
             }
             TerminatorKind::Goto { target, .. } => Ok(Step::Continue(*target)),
-            TerminatorKind::SwitchInt { discr, targets } => self.emit_switch(discr, targets),
+            TerminatorKind::SwitchInt { discr, targets } => self.emit_switch(block, discr, targets),
             TerminatorKind::Call {
                 func,
                 args,
@@ -1676,37 +1856,49 @@ impl<'tcx> Lowering<'tcx> {
         }
     }
 
-    /// Emit a one-arm `SwitchInt`: the zero-target branch is the core's
-    /// [`Op::Bz`], and the otherwise branch must be this block's physical
-    /// fallthrough (checked by [`Self::emit_all`]).
+    /// Emit a `SwitchInt`: the one-arm zero hole keeps the direct
+    /// [`Op::Bz`] fast path; every other arm lowers to a chain of
+    /// `CmpNe` + `Bz` tests whose otherwise branch is this block's
+    /// physical fallthrough (checked by [`Self::emit_all`]).
     fn emit_switch(
         &mut self,
+        block: mir::BasicBlock,
         discr: &mir::Operand<'tcx>,
         targets: &mir::SwitchTargets,
     ) -> Result<Step, String> {
-        let arms = targets.iter().count();
-        if arms != 1 {
-            return Err(format!(
-                "a {arms}-arm switch is outside the D-04 v1 subset: the core encodes one \
-                 zero-branch (the subset grows by explicit sub-orders)"
-            ));
+        let arms: Vec<(u128, mir::BasicBlock)> = targets.iter().collect();
+        if arms.is_empty() {
+            return Ok(Step::End);
         }
-        let (value, target) = targets
-            .iter()
-            .next()
-            .expect("the arm count was just checked");
-        if value != 0 {
-            return Err(format!(
-                "a switch on value {value} is outside the D-04 v1 subset: the core \
-                 branches on zero"
-            ));
+        if arms.len() == 1 && arms[0].0 == 0 {
+            let (_, target) = arms[0];
+            let condition = self.emit_operand(discr)?;
+            let target_block = *self
+                .forge_of
+                .get(&target)
+                .ok_or_else(|| "the layout missed a branch target".to_owned())?;
+            self.out.push(Inst::bz(self.at, condition, target_block));
+            return Ok(Step::End);
         }
-        let condition = self.emit_operand(discr)?;
-        let target_block = *self
-            .forge_of
-            .get(&target)
-            .ok_or_else(|| "the layout missed a branch target".to_owned())?;
-        self.out.push(Inst::bz(self.at, condition, target_block));
+        let value = self.emit_operand(discr)?;
+        let base = self.switch_base.get(&block).copied().unwrap_or(self.at);
+        for (index, (arm_value, target)) in arms.into_iter().enumerate() {
+            let arm_value = u64::try_from(arm_value).map_err(|_| {
+                format!("the switch value {arm_value} does not fit the 64-bit Forge word")
+            })?;
+            let arm_block = if index == 0 {
+                self.at
+            } else {
+                base + u32::try_from(index - 1).unwrap_or(0)
+            };
+            let constant = self.out.push(Inst::const_(arm_block, arm_value));
+            let condition = self.out.push(Inst::cmp_ne(arm_block, value, constant));
+            let target_block = *self
+                .forge_of
+                .get(&target)
+                .ok_or_else(|| "the layout missed a branch target".to_owned())?;
+            self.out.push(Inst::bz(arm_block, condition, target_block));
+        }
         Ok(Step::End)
     }
 
@@ -1781,6 +1973,192 @@ impl<'tcx> Lowering<'tcx> {
         };
         Ok(Step::Continue(successor))
     }
+}
+
+/// Per-block local use/def sets, read through the MIR visitor so every
+/// place context (operand copy/move, assignment store, call destination)
+/// lands in the right set.
+struct LocalUses {
+    uses: Vec<bool>,
+    defs: Vec<bool>,
+}
+
+impl mir::visit::Visitor<'_> for LocalUses {
+    fn visit_local(
+        &mut self,
+        local: mir::Local,
+        context: mir::visit::PlaceContext,
+        _location: mir::Location,
+    ) {
+        let index = local.as_usize();
+        if index >= self.uses.len() {
+            return;
+        }
+        if context.is_place_assignment() {
+            self.defs[index] = true;
+        } else if context.is_use() && !context.is_storage_marker() {
+            self.uses[index] = true;
+        }
+    }
+}
+
+/// Per-block use and def bit vectors.
+fn block_use_def(
+    body: &mir::Body<'_>,
+) -> (
+    BTreeMap<mir::BasicBlock, Vec<bool>>,
+    BTreeMap<mir::BasicBlock, Vec<bool>>,
+) {
+    use mir::visit::Visitor as _;
+    let count = body.local_decls.len();
+    let mut uses = BTreeMap::new();
+    let mut defs = BTreeMap::new();
+    for (block, data) in body.basic_blocks.iter_enumerated() {
+        let mut scan = LocalUses {
+            uses: vec![false; count],
+            defs: vec![false; count],
+        };
+        scan.visit_basic_block_data(block, data);
+        uses.insert(block, scan.uses);
+        defs.insert(block, scan.defs);
+    }
+    (uses, defs)
+}
+
+/// The locals live into each block: the standard backward liveness
+/// fixpoint over the MIR CFG. Join φ placement draws from this set so a
+/// dead local never occupies a home register.
+fn compute_live_in(body: &mir::Body<'_>) -> BTreeMap<mir::BasicBlock, BTreeSet<mir::Local>> {
+    let (uses, defs) = block_use_def(body);
+    let mut successors_of: BTreeMap<mir::BasicBlock, Vec<mir::BasicBlock>> = BTreeMap::new();
+    for (block, data) in body.basic_blocks.iter_enumerated() {
+        successors_of.insert(block, successors(&data.terminator.kind));
+    }
+    let count = body.local_decls.len();
+    let blocks: Vec<mir::BasicBlock> = (0..body.basic_blocks.len())
+        .map(mir::BasicBlock::from_usize)
+        .collect();
+    let mut live_in: BTreeMap<mir::BasicBlock, Vec<bool>> = blocks
+        .iter()
+        .map(|&block| (block, vec![false; count]))
+        .collect();
+    loop {
+        let mut changed = false;
+        for &block in blocks.iter().rev() {
+            let mut live_out = vec![false; count];
+            for successor in successors_of.get(&block).map_or(&[][..], Vec::as_slice) {
+                if let Some(successor_in) = live_in.get(successor) {
+                    for index in 0..count {
+                        live_out[index] |= successor_in[index];
+                    }
+                }
+            }
+            let mut next = uses
+                .get(&block)
+                .cloned()
+                .unwrap_or_else(|| vec![false; count]);
+            let block_defs = defs
+                .get(&block)
+                .cloned()
+                .unwrap_or_else(|| vec![false; count]);
+            for index in 0..count {
+                if live_out[index] && !block_defs[index] {
+                    next[index] = true;
+                }
+            }
+            if live_in.get(&block) != Some(&next) {
+                live_in.insert(block, next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    live_in
+        .into_iter()
+        .map(|(block, bits)| {
+            let locals = bits
+                .iter()
+                .enumerate()
+                .filter(|&(_, live)| *live)
+                .map(|(index, _)| mir::Local::from_usize(index))
+                .collect();
+            (block, locals)
+        })
+        .collect()
+}
+
+/// Whether `from` can reach `to` through the CFG.
+fn can_reach(
+    from: mir::BasicBlock,
+    to: mir::BasicBlock,
+    successors_of: &BTreeMap<mir::BasicBlock, Vec<mir::BasicBlock>>,
+) -> bool {
+    let mut stack = vec![from];
+    let mut seen: BTreeSet<mir::BasicBlock> = BTreeSet::new();
+    while let Some(block) = stack.pop() {
+        if block == to {
+            return true;
+        }
+        if !seen.insert(block) {
+            continue;
+        }
+        for &successor in successors_of.get(&block).map_or(&[][..], Vec::as_slice) {
+            if !seen.contains(&successor) {
+                stack.push(successor);
+            }
+        }
+    }
+    false
+}
+
+/// The locals assigned inside each natural loop, keyed by the loop
+/// header. A header's φ set is its live-in locals that are modified in
+/// the loop (an unmodified local keeps its preheader handle).
+fn compute_loop_modified(
+    body: &mir::Body<'_>,
+    preds: &BTreeMap<mir::BasicBlock, Vec<mir::BasicBlock>>,
+) -> BTreeMap<mir::BasicBlock, BTreeSet<mir::Local>> {
+    let (_, defs) = block_use_def(body);
+    let mut successors_of: BTreeMap<mir::BasicBlock, Vec<mir::BasicBlock>> = BTreeMap::new();
+    for (block, data) in body.basic_blocks.iter_enumerated() {
+        successors_of.insert(block, successors(&data.terminator.kind));
+    }
+    let mut modified: BTreeMap<mir::BasicBlock, BTreeSet<mir::Local>> = BTreeMap::new();
+    for (block, data) in body.basic_blocks.iter_enumerated() {
+        for target in successors(&data.terminator.kind) {
+            if !can_reach(target, block, &successors_of) {
+                continue;
+            }
+            let mut loop_blocks: BTreeSet<mir::BasicBlock> = BTreeSet::new();
+            loop_blocks.insert(target);
+            let mut stack = vec![block];
+            while let Some(current) = stack.pop() {
+                if current == target || !loop_blocks.insert(current) {
+                    continue;
+                }
+                if let Some(list) = preds.get(&current) {
+                    for &predecessor in list {
+                        if !loop_blocks.contains(&predecessor) {
+                            stack.push(predecessor);
+                        }
+                    }
+                }
+            }
+            let entry = modified.entry(target).or_default();
+            for loop_block in loop_blocks {
+                if let Some(bits) = defs.get(&loop_block) {
+                    for (index, &assigned) in bits.iter().enumerate() {
+                        if assigned {
+                            entry.insert(mir::Local::from_usize(index));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    modified
 }
 
 /// The Forge word one scalar constant's bits extend into, per its type:
