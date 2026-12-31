@@ -256,6 +256,12 @@ pub(crate) struct Engine {
     /// served bytes never come from here — they come from the chain's
     /// segments, so a torn payload is refused at serve time.
     pub live: BTreeMap<Key, (u16, Vec<u8>)>,
+    /// Whether `live` carries the committed chain's records. The open path
+    /// leaves the map empty and answers lookups from the chain's segments;
+    /// the set materializes lazily on the paths that need it whole (the
+    /// collection and the compaction), while the unchanged-insert guard
+    /// falls back to a verified chain lookup.
+    live_loaded: bool,
     /// Records staged since the last commit — the delta's source (§5 W43's
     /// residual fix): a commit appends ONLY these bytes, not the whole live
     /// set the snapshot-per-commit format re-serialized.
@@ -290,6 +296,7 @@ impl Engine {
         Self {
             arena: Box::new(VecBacking::new()),
             live: BTreeMap::new(),
+            live_loaded: true,
             staged: BTreeMap::new(),
             generation: 0,
             sealed: false,
@@ -300,9 +307,11 @@ impl Engine {
         }
     }
 
-    /// Reopen a store from its serialized mapping. The committed chain
-    /// repopulates the live set (each record's CRC and content address
-    /// verified as it enters); a head with no verifying slot reopens empty.
+    /// Reopen a store from its serialized mapping. The committed chain's
+    /// index repopulates the tip view; the live set stays lazy until a
+    /// path needs it whole, and every served record still verifies its CRC
+    /// and content address at serve time. A head with no verifying slot
+    /// reopens empty.
     ///
     /// # Errors
     ///
@@ -329,6 +338,7 @@ impl Engine {
         let mut engine = Self {
             arena,
             live: BTreeMap::new(),
+            live_loaded: false,
             staged: BTreeMap::new(),
             generation: 0,
             sealed: false,
@@ -339,22 +349,12 @@ impl Engine {
         };
         if let Some((links, slot)) = engine.committed_chain()? {
             engine.generation = slot.generation;
-            // The live set, OLDEST link first so the newest record wins
-            // (the links are stored newest-first — the certificate rewrite's
-            // base copy must not overwrite the delta's answer in the map
-            // the unchanged-insert guard, the merge, and the collection
-            // read). Each record's CRC and content address verified as it
-            // enters (the open-time integrity the serve path relies on).
-            let arena = engine.arena.as_slice();
-            for link in links.iter().rev() {
-                let segment_bytes = &arena[link.offset..link.offset + link.seg_len];
-                for entry in &link.index {
-                    let (tag, bytes) = segment::payload(segment_bytes, entry)?;
-                    engine
-                        .live
-                        .insert(Key::from_bytes(entry.key), (tag, bytes.to_vec()));
-                }
-            }
+            // The live set is NOT populated here: the open path only needs
+            // the chain's index (the tip cache below), and the eager
+            // per-record CRC + copy of a large evidence store was the open
+            // edge's dominant cost (W124). `ensure_live` materializes the
+            // set when a whole-set path runs; lookups serve from the
+            // chain's segments and verify the record at serve time.
             let cache = TipCache {
                 slot0: engine.arena.as_slice()[SLOT0_OFF..SLOT0_OFF + SLOT_LEN]
                     .try_into()
@@ -368,6 +368,57 @@ impl Engine {
             *engine.tip_cache.borrow_mut() = Some(cache);
         }
         Ok(engine)
+    }
+
+    /// Materialize the committed chain into `live` (oldest link first, so
+    /// the newest record wins), keeping any locally inserted records as
+    /// the newest. Called by the whole-set paths (compaction, collection,
+    /// the rare whole-file merge); every record verifies its CRC and
+    /// content address as it enters.
+    ///
+    /// # Errors
+    ///
+    /// Returns the committed chain's or a record's integrity failure.
+    pub(crate) fn ensure_live(&mut self) -> Result<(), Error> {
+        if self.live_loaded {
+            return Ok(());
+        }
+        let own = std::mem::take(&mut self.live);
+        if let Some((links, _slot)) = self.committed_chain()? {
+            let Self { arena, live, .. } = self;
+            let arena = arena.as_slice();
+            for link in links.iter().rev() {
+                let segment_bytes = &arena[link.offset..link.offset + link.seg_len];
+                for entry in &link.index {
+                    let (tag, bytes) = segment::payload(segment_bytes, entry)?;
+                    live.insert(Key::from_bytes(entry.key), (tag, bytes.to_vec()));
+                }
+            }
+        }
+        for (key, record) in own {
+            self.live.insert(key, record);
+        }
+        self.live_loaded = true;
+        Ok(())
+    }
+
+    /// The live-set bytes estimate the commit watermark reads: the cached
+    /// chain's indexed payload lengths plus the locally inserted records.
+    /// A restated key counts twice — the estimate errs high, so the
+    /// watermark never compacts early.
+    fn live_bytes_estimate(&self) -> usize {
+        let mut total = 0_usize;
+        if let Some(cache) = self.tip_cache.borrow().as_ref() {
+            for link in &cache.links {
+                for entry in &link.index {
+                    total = total.saturating_add(entry.len as usize).saturating_add(64);
+                }
+            }
+        }
+        for (_, bytes) in self.live.values() {
+            total = total.saturating_add(bytes.len()).saturating_add(64);
+        }
+        total
     }
 
     /// The byte range of the last commit's delta inside the arena (the
@@ -409,13 +460,19 @@ impl Engine {
         // The no-change commit's guard (§5 W43): a record the live set
         // already carries unchanged — the warm re-ingest's shape, same
         // bytes, same keys — stages nothing new, so the next commit has
-        // nothing to build.
-        let unchanged = self
-            .live
-            .get(&key)
-            .is_some_and(|(staged_tag, staged_bytes)| {
+        // nothing to build. When the live set is still lazy the committed
+        // record is consulted through its verified chain lookup (W124).
+        let unchanged = match self.live.get(&key) {
+            Some((staged_tag, staged_bytes)) => {
                 *staged_tag == tag && staged_bytes.as_slice() == bytes
-            });
+            }
+            None if self.live_loaded => false,
+            None => matches!(
+                self.get(&key)?,
+                Some((staged_tag, staged_bytes))
+                    if staged_tag == tag && staged_bytes.as_slice() == bytes
+            ),
+        };
         if !unchanged {
             self.staged.insert(key, (tag, bytes.to_vec()));
         }
@@ -449,11 +506,7 @@ impl Engine {
         // mapping stays bounded by the records it carries. Staged records
         // live in `self.staged` across the rewrite and join the next delta;
         // uncommitted work was never durable (§2.3.2).
-        let live_bytes: usize = self
-            .live
-            .values()
-            .map(|(_, bytes)| bytes.len().saturating_add(64))
-            .sum();
+        let live_bytes = self.live_bytes_estimate();
         let floor = 64 * 1024 * 1024;
         if self.arena.as_slice().len() > live_bytes.saturating_mul(4).max(floor) {
             self.compact()?;
@@ -746,6 +799,7 @@ impl Engine {
     /// generation (compaction is not a commit). The chain's cached view is
     /// dropped — the next access walks the flattened arena.
     fn compact_inner(&mut self) -> Result<usize, Error> {
+        self.ensure_live()?;
         self.tip_cache.borrow_mut().take();
         self.last_delta.set(None);
         if self.generation == 0 || self.live.is_empty() {
@@ -781,6 +835,7 @@ impl Engine {
     pub(crate) fn collect(&mut self, keep: &BTreeSet<Key>) -> Result<usize, Error> {
         // Collection acts on committed generations; a staged-only store keeps
         // its staged set (filtered) and its (empty) arena.
+        self.ensure_live()?;
         self.tip_cache.borrow_mut().take();
         self.last_delta.set(None);
         self.live.retain(|key, _| keep.contains(key));
@@ -978,7 +1033,7 @@ impl Engine {
                     // staged intent is the one exception: its delta lands
                     // after the adopted tail, so the staged value is the
                     // newest and stays.
-                    if !self.staged.contains_key(&key) {
+                    if self.live_loaded && !self.staged.contains_key(&key) {
                         self.live.insert(key, (tag, bytes.to_vec()));
                     }
                 }
@@ -1064,6 +1119,59 @@ mod delta_commit_tests {
             .expect("the record is present");
         assert_eq!(tag, Tag::Certificate.pack(false));
         assert_eq!(served, v2, "the newest copy wins the lookup");
+    }
+
+    /// W124: a reopened store answers from the chain without eagerly
+    /// populating the live set; the unchanged-insert guard still sees the
+    /// committed record and the collection materializes the set from the
+    /// chain before it rewrites the survivors.
+    #[test]
+    fn a_reopened_store_stays_lazy_and_its_whole_set_paths_still_see_records() {
+        use std::collections::BTreeSet;
+        let mut engine = Engine::new(true);
+        let mut keys = Vec::new();
+        for index in 0..8_u8 {
+            let bytes = vec![index; 512];
+            let key = Key::of(&bytes);
+            engine
+                .insert(key, Tag::Blob.pack(false), &bytes)
+                .expect("the record inserts");
+            keys.push(key);
+        }
+        engine.commit().expect("the base commits");
+        let generation = engine.generation;
+        let arena = engine.into_arena();
+        let mut reopened = Engine::from_bytes(arena, true).expect("the store reopens");
+        assert!(
+            reopened.live.is_empty(),
+            "the reopen does not populate the live set eagerly"
+        );
+        for index in 0..8_u8 {
+            let bytes = vec![index; 512];
+            reopened
+                .insert(keys[usize::from(index)], Tag::Blob.pack(false), &bytes)
+                .expect("the unchanged record is accepted");
+        }
+        assert_eq!(
+            reopened.commit().expect("the no-change commit answers"),
+            generation,
+            "the unchanged records stage nothing"
+        );
+        let mut keep = BTreeSet::new();
+        keep.insert(keys[3]);
+        let reclaimed = reopened.collect(&keep).expect("the collection runs");
+        assert!(reclaimed > 0, "the collection reclaims the dropped records");
+        let served = reopened
+            .get(&keys[3])
+            .expect("the survivor serves")
+            .expect("the survivor is present");
+        assert_eq!(served.1, vec![3_u8; 512]);
+        assert!(
+            reopened
+                .get(&keys[0])
+                .expect("the dropped key answers")
+                .is_none()
+        );
     }
 
     /// The M1 newest-first planted control, at the claim resolution: a
