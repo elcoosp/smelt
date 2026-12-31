@@ -81,12 +81,14 @@ def build_test_binaries(cargo):
     return binaries
 
 
-def toolchain_bin(name, repo):
-    """The concrete toolchain binary, matching what `cargo test` exports.
+def resolve_toolchain(repo):
+    """The repo's active toolchain name and concrete cargo/rustc binaries.
 
     `rustup which` ignores rust-toolchain.toml, so resolve the active
-    toolchain explicitly (the repo's pinned nightly) before asking rustup
-    for its binary.
+    toolchain explicitly (the repo's pinned nightly) and export its name
+    as RUSTUP_TOOLCHAIN: invoking the concrete cargo binary bypasses the
+    rustup proxy, which would otherwise leave cargo's `rustc` call
+    resolving the runner's default toolchain instead of the pinned one.
     """
     rustup = shutil.which("rustup")
     if rustup:
@@ -99,23 +101,29 @@ def toolchain_bin(name, repo):
         )
         if active.returncode == 0 and active.stdout.strip():
             toolchain = active.stdout.split()[0]
-            resolved = subprocess.run(
-                [rustup, "which", "--toolchain", toolchain, name],
-                cwd=repo,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if resolved.returncode == 0:
-                return resolved.stdout.strip()
-    return shutil.which(name) or name
+            binaries = {}
+            for name in ("cargo", "rustc"):
+                resolved = subprocess.run(
+                    [rustup, "which", "--toolchain", toolchain, name],
+                    cwd=repo,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if resolved.returncode != 0:
+                    break
+                binaries[name] = resolved.stdout.strip()
+            if len(binaries) == 2:
+                return toolchain, binaries["cargo"], binaries["rustc"]
+    return None, shutil.which("cargo") or "cargo", shutil.which("rustc") or "rustc"
 
 
 def main():
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     os.chdir(repo)
-    cargo = toolchain_bin("cargo", repo)
-    rustc = toolchain_bin("rustc", repo)
+    toolchain, cargo, rustc = resolve_toolchain(repo)
+    if toolchain:
+        os.environ["RUSTUP_TOOLCHAIN"] = toolchain
     sysroot = subprocess.check_output([rustc, "--print", "sysroot"], text=True).strip()
 
     started = time.time()
