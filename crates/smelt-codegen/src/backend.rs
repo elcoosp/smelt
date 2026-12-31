@@ -172,42 +172,22 @@ impl CodegenBackend for SmeltBackend {
         // absent, and the crate still falls back (§2.4.5) — never a wrong
         // key. The record is kept: the covered-emit write (W46) keys the
         // full-coverage index against this derivation.
-        let identity_record = derive_identity_record(tcx, &crate_name);
-        // §2.4.2 (W26): the behaviour selection is derived from the same
-        // live MIR — per-body compile-key→`CodeId` bindings and the
-        // `#[test]` items' entered-code sets — and the per-crate record
-        // joins the evidence store for the §1.4 postings intersection. The
-        // record lands under the session kind's key (the M1 warm-verdict
-        // fix): a `--test` session's bindings fold the `cfg(test)` items,
-        // so its record rides the harness domain and the lib record stays
-        // the changed set's stable current side. A derivation miss is
-        // honest: the reason names itself, the record is absent, and the
-        // crate still falls back (§2.4.5) — never a wrong identity.
-        let harness = tcx.sess.is_test_crate();
-        match crate::selection::crate_selection(tcx) {
-            Ok(record) => {
-                if let Err(error) = handle::record_selection(&crate_name, &record, harness) {
-                    tcx.sess
-                        .dcx()
-                        .struct_err(format!(
-                            "smelt-codegen: the selection record for `{crate_name}` failed to \
-                             write: {error}"
-                        ))
-                        .emit();
-                    tcx.sess.dcx().abort_if_errors();
-                }
-            }
-            Err(reason) => {
-                tcx.sess
-                    .dcx()
-                    .struct_warn(format!(
-                        "smelt-codegen: the behaviour selection for `{crate_name}` was not \
-                         derived (W26 honest miss): {reason}"
-                    ))
-                    .emit();
-            }
-        }
-        if let Err(error) = handle::record_fallback(&crate_name) {
+        // W121: one evidence-store open serves the retention's prior reads
+        // and every record this attempt writes; the individual env-edge
+        // writers remain the fallback when the coordinator named no store
+        // or the open failed torn.
+        let mut records = handle::SessionStore::open().unwrap_or_else(|_error| None);
+        // W121: ONE fused MIR walk derives the identity record, the
+        // selection record, and the per-body emit plan — the normalized
+        // body stream is hashed once and its def-path spelling computed
+        // once (the separate identity/selection/emit walks re-derived each
+        // body up to four times).
+        let derivation = derive_session_records(tcx, &crate_name, &mut records);
+        let fallback_result = match records.as_mut() {
+            Some(store) => store.insert_fallback(&crate_name),
+            None => handle::record_fallback(&crate_name),
+        };
+        if let Err(error) = fallback_result {
             tcx.sess
                 .dcx()
                 .struct_err(format!(
@@ -234,12 +214,21 @@ impl CodegenBackend for SmeltBackend {
         // to the per-cycle breakdown. The store opens ONCE for the
         // derivation; a failed open re-derives everything, never a
         // wrong byte.
-        let prior_store = crate::handle::prior_ingot_store().unwrap_or_else(|_error| None);
-        let prior: &dyn Fn(smelt_cas::Key) -> Option<Vec<u8>> = match &prior_store {
-            Some(store) => &|key| store.get(&key).ok().flatten().map(|(_tag, bytes)| bytes),
-            None => &|_| None,
+        let prior_store = if records.is_some() {
+            None
+        } else {
+            crate::handle::prior_ingot_store().unwrap_or_else(|_error| None)
         };
-        let emit_result = crate::forge::crate_emit_with(tcx, prior).inspect(|emit| {
+        let prior: &dyn Fn(smelt_cas::Key) -> Option<Vec<u8>> = match (&records, &prior_store) {
+            (Some(store), _) => &|key| store.prior(&key),
+            (None, Some(store)) => &|key| store.get(&key).ok().flatten().map(|(_tag, bytes)| bytes),
+            (None, None) => &|_| None,
+        };
+        let emit_result = match &derivation {
+            Ok(derived) => crate::forge::crate_emit_derived(tcx, &derived.bodies, prior),
+            Err(_) => crate::forge::crate_emit_with(tcx, prior),
+        }
+        .inspect(|emit| {
             smelt_cas::session_clock::note_count("evidence_retained", emit.retained());
             smelt_cas::session_clock::note_count("evidence_derived", emit.derived());
         });
@@ -261,8 +250,9 @@ impl CodegenBackend for SmeltBackend {
             tcx,
             &crate_name,
             tier,
-            identity_record.as_ref(),
+            derivation.as_ref().ok().map(|derived| &derived.identity),
             emit_result,
+            &mut records,
         );
         tcx.sess.dcx().abort_if_errors();
         unreachable!("abort_if_errors raises a fatal error before codegen continues");
@@ -288,6 +278,67 @@ impl CodegenBackend for SmeltBackend {
     }
 }
 
+/// Derive the session's fused derivation (W121) and stage its identity and
+/// selection records into the session's one store view, emitting the
+/// honest diagnostics on a derivation or record-write miss. Returns the
+/// derivation itself for the emit (the `Err` reason is the same miss the
+/// emit's fallback names).
+fn derive_session_records(
+    tcx: TyCtxt<'_>,
+    crate_name: &str,
+    records: &mut Option<handle::SessionStore>,
+) -> Result<crate::selection::CrateDerivation, String> {
+    let derivation = crate::selection::crate_derivation(tcx);
+    let Ok(derived) = &derivation else {
+        if let Err(reason) = &derivation {
+            tcx.sess
+                .dcx()
+                .struct_warn(format!(
+                    "smelt-codegen: the compile identity for `{crate_name}` was not derived \
+                     (W10b honest miss): {reason}"
+                ))
+                .emit();
+            tcx.sess
+                .dcx()
+                .struct_warn(format!(
+                    "smelt-codegen: the behaviour selection for `{crate_name}` was not \
+                     derived (W26 honest miss): {reason}"
+                ))
+                .emit();
+        }
+        return derivation;
+    };
+    let written = match records.as_mut() {
+        Some(store) => store.insert_identity(crate_name, &derived.identity),
+        None => handle::record_identity(crate_name, &derived.identity),
+    };
+    if let Err(error) = written {
+        tcx.sess
+            .dcx()
+            .struct_err(format!(
+                "smelt-codegen: the identity record for `{crate_name}` failed to write: {error}"
+            ))
+            .emit();
+        tcx.sess.dcx().abort_if_errors();
+    }
+    let harness = tcx.sess.is_test_crate();
+    let written = match records.as_mut() {
+        Some(store) => store.insert_selection(crate_name, &derived.selection, harness),
+        None => handle::record_selection(crate_name, &derived.selection, harness),
+    };
+    if let Err(error) = written {
+        tcx.sess
+            .dcx()
+            .struct_err(format!(
+                "smelt-codegen: the selection record for `{crate_name}` failed to write: \
+                 {error}"
+            ))
+            .emit();
+        tcx.sess.dcx().abort_if_errors();
+    }
+    derivation
+}
+
 /// The emit outcome's evidence writes and diagnostics (§2.4.4/§2.4.5, and
 /// the W58 mixed tier): the covered ingots join the evidence store, the
 /// full-coverage emit vouches its index against the identity derivation,
@@ -300,53 +351,12 @@ fn finish_emit(
     tier: smelt_cas::Tier,
     identity_record: Option<&IdentityRecord>,
     emit_result: Result<crate::forge::CrateEmit, String>,
+    records: &mut Option<handle::SessionStore>,
 ) {
     match emit_result {
         Ok(emit) => {
+            stage_emit_records(tcx, crate_name, identity_record, &emit, records);
             let count = emit.ingots().ingots().len();
-            if count > 0
-                && let Err(error) = handle::record_ingots(crate_name, emit.ingots())
-            {
-                tcx.sess
-                    .dcx()
-                    .struct_err(format!(
-                        "smelt-codegen: the ingot records for `{crate_name}` failed to \
-                         write: {error}"
-                    ))
-                    .emit();
-                tcx.sess.dcx().abort_if_errors();
-            }
-            // §5 W46's coverage telemetry: the full-coverage emit is
-            // vouched against THIS attempt's identity derivation, so
-            // the build path's gate can tell this attempt's index from
-            // a stale one (the identity record re-encodes
-            // deterministically; its content key moves when the source
-            // moved).
-            if emit.is_fully_covered() {
-                if let Some(record) = &identity_record
-                    && let Err(error) = handle::record_covered_emit(crate_name, record)
-                {
-                    tcx.sess
-                        .dcx()
-                        .struct_err(format!(
-                            "smelt-codegen: the covered-emit record for `{crate_name}` \
-                             failed to write: {error}"
-                        ))
-                        .emit();
-                    tcx.sess.dcx().abort_if_errors();
-                }
-            } else if emit.is_mixed()
-                && let Err(error) = record_mixed_emit(crate_name, identity_record, &emit)
-            {
-                tcx.sess
-                    .dcx()
-                    .struct_err(format!(
-                        "smelt-codegen: the mixed-emit record for `{crate_name}` failed to \
-                         write: {error}"
-                    ))
-                    .emit();
-                tcx.sess.dcx().abort_if_errors();
-            }
             if emit.is_fully_covered() {
                 tcx.sess
                     .dcx()
@@ -393,6 +403,83 @@ fn finish_emit(
                 .emit();
         }
     }
+    if let Some(store) = records.as_mut()
+        && let Err(error) = store.commit()
+    {
+        tcx.sess
+            .dcx()
+            .struct_err(format!(
+                "smelt-codegen: the evidence records for `{crate_name}` failed to write: \
+                 {error}"
+            ))
+            .emit();
+        tcx.sess.dcx().abort_if_errors();
+    }
+}
+
+/// Stage one covered/mixed emit's evidence records (W121): the ingot set,
+/// its index and emit counter, then the covered-emit or mixed-emit record
+/// — all into the session's single store view (or the per-record env edge
+/// when no store was named). Any write failure aborts the session.
+fn stage_emit_records(
+    tcx: TyCtxt<'_>,
+    crate_name: &str,
+    identity_record: Option<&IdentityRecord>,
+    emit: &crate::forge::CrateEmit,
+    records: &mut Option<handle::SessionStore>,
+) {
+    if !emit.ingots().ingots().is_empty() {
+        let written = match records.as_mut() {
+            Some(store) => store.insert_ingots(crate_name, emit.ingots()),
+            None => handle::record_ingots(crate_name, emit.ingots()),
+        };
+        if let Err(error) = written {
+            tcx.sess
+                .dcx()
+                .struct_err(format!(
+                    "smelt-codegen: the ingot records for `{crate_name}` failed to write: {error}"
+                ))
+                .emit();
+            tcx.sess.dcx().abort_if_errors();
+        }
+    }
+    // §5 W46's coverage telemetry: the full-coverage emit is vouched
+    // against THIS attempt's identity derivation, so the build path's
+    // gate can tell this attempt's index from a stale one.
+    if emit.is_fully_covered() {
+        if let Some(record) = identity_record {
+            let written = match records.as_mut() {
+                Some(store) => store.insert_covered_emit(crate_name, record),
+                None => handle::record_covered_emit(crate_name, record),
+            };
+            if let Err(error) = written {
+                tcx.sess
+                    .dcx()
+                    .struct_err(format!(
+                        "smelt-codegen: the covered-emit record for `{crate_name}` failed to \
+                         write: {error}"
+                    ))
+                    .emit();
+                tcx.sess.dcx().abort_if_errors();
+            }
+        }
+    } else if emit.is_mixed() {
+        let written = match records.as_mut() {
+            Some(store) => mixed_emit_record(identity_record, emit)
+                .and_then(|record| store.insert_mixed_emit(crate_name, &record)),
+            None => record_mixed_emit(crate_name, identity_record, emit),
+        };
+        if let Err(error) = written {
+            tcx.sess
+                .dcx()
+                .struct_err(format!(
+                    "smelt-codegen: the mixed-emit record for `{crate_name}` failed to write: \
+                     {error}"
+                ))
+                .emit();
+            tcx.sess.dcx().abort_if_errors();
+        }
+    }
 }
 
 /// Write the W58 mixed-emit telemetry: the identity derivation's content
@@ -407,6 +494,15 @@ fn record_mixed_emit(
     identity_record: Option<&IdentityRecord>,
     emit: &crate::forge::CrateEmit,
 ) -> Result<(), String> {
+    let record = mixed_emit_record(identity_record, emit)?;
+    handle::record_mixed_emit(crate_name, &record)
+}
+
+/// Build the mixed-emit record from the derivation and the emit.
+fn mixed_emit_record(
+    identity_record: Option<&IdentityRecord>,
+    emit: &crate::forge::CrateEmit,
+) -> Result<smelt_cas::MixedEmitRecord, String> {
     let identity = match identity_record {
         Some(record) => {
             let encoded = record
@@ -426,40 +522,7 @@ fn record_mixed_emit(
         .collect();
     let covered = u32::try_from(emit.ingots().ingots().len())
         .map_err(|_| "the covered-body count does not fit the mixed-emit record".to_owned())?;
-    let record = smelt_cas::MixedEmitRecord::new(identity, covered, refused);
-    handle::record_mixed_emit(crate_name, &record)
-}
-
-/// The §2.4.2/W10b identity derivation and record write, extracted: the
-/// record is kept for the W46 covered-emit vouch (the full-coverage index
-/// keys against this derivation). `None` on the honest derivation miss
-/// (the reason names itself in the warn diagnostic's shadow).
-fn derive_identity_record(tcx: TyCtxt<'_>, crate_name: &str) -> Option<IdentityRecord> {
-    match crate::identity::crate_identity(tcx) {
-        Ok(record) => {
-            if let Err(error) = handle::record_identity(crate_name, &record) {
-                tcx.sess
-                    .dcx()
-                    .struct_err(format!(
-                        "smelt-codegen: the identity record for `{crate_name}` failed to \
-                         write: {error}"
-                    ))
-                    .emit();
-                tcx.sess.dcx().abort_if_errors();
-            }
-            Some(record)
-        }
-        Err(reason) => {
-            tcx.sess
-                .dcx()
-                .struct_warn(format!(
-                    "smelt-codegen: the compile identity for `{crate_name}` was not derived \
-                     (W10b honest miss): {reason}"
-                ))
-                .emit();
-            None
-        }
-    }
+    Ok(smelt_cas::MixedEmitRecord::new(identity, covered, refused))
 }
 
 /// The W46 NOUN B save: the attempt's dep-graph and query cache outlive

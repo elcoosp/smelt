@@ -135,9 +135,22 @@ pub fn crate_identity(tcx: TyCtxt<'_>) -> Result<IdentityRecord, String> {
 /// identity-derived key of the body it carries (INV-01).
 #[must_use]
 pub fn body_identity<'tcx>(tcx: TyCtxt<'tcx>, body: &'tcx mir::Body<'tcx>) -> CompileId {
+    compile_id_of_normalized(&normalized_body(tcx, body))
+}
+
+/// The normalized byte stream one body hashes under (W121): the compile
+/// identity and the selection's `CodeId` both fold these bytes, so the
+/// fused session derivation computes the stream ONCE per body instead of
+/// re-walking the MIR for each derivation.
+pub(crate) fn normalized_body<'tcx>(tcx: TyCtxt<'tcx>, body: &'tcx mir::Body<'tcx>) -> Vec<u8> {
     let mut normalized = Vec::new();
     hash_body(&mut normalized, tcx, body);
-    CompileId::from_bytes(*Key::of(&normalized).as_bytes())
+    normalized
+}
+
+/// The compile identity of a normalized body stream.
+pub(crate) fn compile_id_of_normalized(normalized: &[u8]) -> CompileId {
+    CompileId::from_bytes(*Key::of(normalized).as_bytes())
 }
 
 /// A deterministic tag for an enum arm the walk does not enumerate: the
