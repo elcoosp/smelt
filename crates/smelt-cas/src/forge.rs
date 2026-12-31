@@ -237,6 +237,12 @@ pub enum Op {
     /// (x86-64 MOV + NOT, `AArch64` MVN). Pure: the inverted word is a
     /// function of the operand alone.
     Not = 30,
+    /// `dst = a >> b` — the W123 D-04 v9 sub-order's ARITHMETIC right
+    /// shift (x86-64 SAR-by-CL, `AArch64` ASRV), the sign-propagating
+    /// twin of [`Op::Shr`]. Pure: the shifted word is a function of the
+    /// operands alone. The MIR integer casts use it to sign-extend a
+    /// narrow signed value into the canonical 64-bit word.
+    Sar = 31,
 }
 
 impl Op {
@@ -281,6 +287,7 @@ impl Op {
             28 => Some(Self::CmpGt),
             29 => Some(Self::CmpGe),
             30 => Some(Self::Not),
+            31 => Some(Self::Sar),
             _ => None,
         }
     }
@@ -298,6 +305,7 @@ impl Op {
             | Self::Or
             | Self::Shl
             | Self::Shr
+            | Self::Sar
             | Self::CmpLt
             | Self::CmpEq
             | Self::CmpNe
@@ -340,6 +348,7 @@ impl Op {
             | Self::Or
             | Self::Shl
             | Self::Shr
+            | Self::Sar
             | Self::CmpLt
             | Self::CmpEq
             | Self::CmpNe
@@ -372,6 +381,7 @@ impl Op {
                 | Self::Or
                 | Self::Shl
                 | Self::Shr
+                | Self::Sar
                 | Self::CmpLt
                 | Self::CmpEq
                 | Self::CmpNe
@@ -576,6 +586,15 @@ impl Inst {
     pub const fn shr(block: u32, a: u32, b: u32) -> Self {
         let mut inst = Self::add(block, a, b);
         inst.op = Op::Shr.code();
+        inst
+    }
+
+    /// A [`Op::Sar`] in `block` over `a`, `b` (the W123 arithmetic
+    /// right shift).
+    #[must_use]
+    pub const fn sar(block: u32, a: u32, b: u32) -> Self {
+        let mut inst = Self::add(block, a, b);
+        inst.op = Op::Sar.code();
         inst
     }
 
@@ -1332,6 +1351,7 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             | Op::Or
             | Op::Shl
             | Op::Shr
+            | Op::Sar
             | Op::Load
             | Op::Store
             | Op::Br
@@ -1387,7 +1407,7 @@ fn inst_bytes(inst: &Inst, target: Target) -> usize {
             // move of `b` into CL (3) — the x86-64 variable shift reads
             // its count only from CL — and the shift itself (3). Bz weighs
             // the same nine (TEST + JE rel32).
-            Op::Shl | Op::Shr | Op::Bz => 9,
+            Op::Shl | Op::Shr | Op::Sar | Op::Bz => 9,
             // Mul: the move into the destination (3) plus REX 0F AF (4) —
             // IMUL is two-operand, so `dst = a * b` moves `a` into `dst`
             // first. Ret: move into rax + RET — the value never sits in
@@ -1452,10 +1472,16 @@ const fn aarch64_cmp_cond(op: Op) -> Option<u32> {
     }
 }
 
-/// The W56 variable-shift word: `LSLV|LSRV Xd, Xn, Xm` — the LLVM-pinned
-/// forms (`lsl x0, x0, x1` = 0x9AC12000, `lsr x0, x0, x1` = 0x9AC12400).
-fn encode_aarch64_shift(out: &mut Vec<u32>, a: u32, b: u32, dst: u32, left: bool) {
-    out.push(if left { 0x9AC0_2000 } else { 0x9AC0_2400 } | (b << 16) | (a << 5) | dst);
+/// The variable-shift words: `LSLV|LSRV|ASRV Xd, Xn, Xm` — the
+/// LLVM-pinned forms (`lsl x0, x0, x1` = 0x9AC12000, `lsr` = 0x9AC12400,
+/// the W123 arithmetic shift `asr` = `0x9AC0_2800`).
+fn encode_aarch64_shift(out: &mut Vec<u32>, a: u32, b: u32, dst: u32, op: Op) {
+    let base = match op {
+        Op::Shl => 0x9AC0_2000,
+        Op::Shr => 0x9AC0_2400,
+        _ => 0x9AC0_2800,
+    };
+    out.push(base | (b << 16) | (a << 5) | dst);
 }
 
 /// The W57 division pair: the quotient's SDIV `Xd, Xa, Xb` word (Div), or
@@ -1555,8 +1581,8 @@ fn encode_aarch64_inst(
         Op::Not => Ok(encode_aarch64_not(out, reg(inst.a), reg(inst.dst))),
         // The W56 variable shifts: LSLV/LSRV — the count rides the
         // operand register itself (the LLVM-pinned words, helper-held).
-        Op::Shl | Op::Shr => {
-            encode_aarch64_shift(out, reg(inst.a), reg(inst.b), reg(inst.dst), op == Op::Shl);
+        Op::Shl | Op::Shr | Op::Sar => {
+            encode_aarch64_shift(out, reg(inst.a), reg(inst.b), reg(inst.dst), op);
             Ok(None)
         }
         // The W57 division pins: SDIV Xd, Xn, Xm (0x9AC0_0C00 — the
@@ -1824,7 +1850,7 @@ fn encode_x86_64_mul(out: &mut Vec<u8>, dst: u8, a: u8, b: u8) {
 /// reads its count only from CL — rcx is register 1, never allocatable in
 /// this mini-ABI), then the shift `D3 /4` (SHL) or `D3 /5` (SHR) applies
 /// it to dst.
-fn encode_x86_64_shift(out: &mut Vec<u8>, dst: u8, a: u8, b: u8, left: bool) {
+fn encode_x86_64_shift(out: &mut Vec<u8>, dst: u8, a: u8, b: u8, op: Op) {
     // mov dst, a — REX.W 89 /r (the fresh-dst discipline).
     out.push(rex(true, a >= 8, dst >= 8));
     out.push(0x89);
@@ -1833,10 +1859,17 @@ fn encode_x86_64_shift(out: &mut Vec<u8>, dst: u8, a: u8, b: u8, left: bool) {
     out.push(rex(true, b >= 8, false));
     out.push(0x89);
     out.push(mod_rm(b, 1));
-    // shl/shr r/m64, CL — REX.W D3 /4 (SHL) or /5 (SHR).
+    // SHL/SHR/SAR r/m64, CL — REX.W D3 /4 (SHL), /5 (SHR), /7 (SAR).
     out.push(rex(true, false, dst >= 8));
     out.push(0xD3);
-    out.push(mod_rm(if left { 4 } else { 5 }, dst));
+    out.push(mod_rm(
+        match op {
+            Op::Shl => 4,
+            Op::Shr => 5,
+            _ => 7,
+        },
+        dst,
+    ));
 }
 
 /// Encode the W57 fixed-register division (`dst = a /|%' b`) — IDIV is
@@ -1950,9 +1983,9 @@ fn encode_x86_64_inst(
         }
         // The W56 variable shifts: the fresh-dst move, the count into CL,
         // and the shift — one helper, the arm stays a dispatch.
-        Op::Shl | Op::Shr => {
+        Op::Shl | Op::Shr | Op::Sar => {
             let (dst, a, b) = (reg(inst.dst), reg(inst.a), reg(inst.b));
-            encode_x86_64_shift(out, dst, a, b, op == Op::Shl);
+            encode_x86_64_shift(out, dst, a, b, op);
             Ok(None)
         }
         // The W81 bitwise NOT: the fresh-dst move of `a` into dst, then

@@ -158,6 +158,7 @@ const fn is_pure(op: Op) -> bool {
             | Op::Or
             | Op::Shl
             | Op::Shr
+            | Op::Sar
             | Op::CmpLt
             | Op::CmpEq
             | Op::CmpNe
@@ -342,7 +343,7 @@ const WORD_BITS: u64 = 64;
 /// into the constant result. The folded families are the pure comparisons
 /// ([`Op::CmpLt`], [`Op::CmpEq`], [`Op::CmpNe`], [`Op::CmpLe`], [`Op::CmpGt`],
 /// [`Op::CmpGe`]), [`Op::Not`], and the pure word ops ([`Op::Xor`],
-/// [`Op::And`], [`Op::Or`], [`Op::Shl`], [`Op::Shr`]). A shift by at least
+/// [`Op::And`], [`Op::Or`], [`Op::Shl`], [`Op::Shr`], [`Op::Sar`]). A shift by at least
 /// [`WORD_BITS`] is not well defined and is left alone; the impure ops
 /// (`Div`, `Rem`, the `*Ov` checks) are never folded. Folds to a fixed
 /// point so a second run rewrites nothing. Returns the number of
@@ -391,7 +392,8 @@ fn fold_value(op: Op, a: u32, b: u32, constants: &BTreeMap<u32, u64>) -> Option<
         | Op::And
         | Op::Or
         | Op::Shl
-        | Op::Shr => fold_binary(op, left, *constants.get(&b)?),
+        | Op::Shr
+        | Op::Sar => fold_binary(op, left, *constants.get(&b)?),
         _ => None,
     }
 }
@@ -411,6 +413,7 @@ fn fold_binary(op: Op, a: u64, b: u64) -> Option<u64> {
         Op::Or => Some(a | b),
         Op::Shl if b < WORD_BITS => Some(a << b),
         Op::Shr if b < WORD_BITS => Some(a >> b),
+        Op::Sar if b < WORD_BITS => Some((a.cast_signed() >> b).cast_unsigned()),
         _ => None,
     }
 }
