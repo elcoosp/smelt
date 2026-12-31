@@ -55,7 +55,7 @@ use rustc_hir::ConstContext;
 use rustc_middle::mir;
 use rustc_middle::ty::{Ty, TyCtxt, TyKind};
 use rustc_span::def_id::{DefId, LOCAL_CRATE, LocalDefId};
-use smelt_cas::{CodeId, Key, SelectionRecord, compile_key};
+use smelt_cas::{CodeId, IdentityRecord, Key, SelectionRecord, compile_key, ingot_record_key};
 
 use crate::identity::{panic_of, producer_id, target_of, tier_of};
 
@@ -74,6 +74,31 @@ const REACH_DEPTH: usize = 32;
 /// keyed by compile keys and test keys, INV-04).
 fn def_key(def: DefId) -> (u32, u32) {
     (def.krate.as_u32(), def.index.as_u32())
+}
+
+/// One body's shared session facts (W121): the compile key that keys the
+/// identity record, the ingot record key the retention reads through, the
+/// stable entry symbol, and the compile identity the emit folds.
+pub(crate) struct BodyPlan {
+    /// The body owner.
+    pub def: LocalDefId,
+    /// The body's compile identity (the emit's key input).
+    pub compile_id: smelt_cas::CompileId,
+    /// The ingot record key the retention consults.
+    pub record_key: Key,
+    /// The stable symbol id of the body owner.
+    pub symbol: u64,
+}
+
+/// One session's fused derivation (W121): the identity record, the
+/// selection record, and the per-body plan, all derived from ONE MIR
+/// walk — the body's normalized stream is hashed once and its def-path
+/// spelling computed once, where the separate identity/selection/emit
+/// walks re-derived each body up to four times.
+pub(crate) struct CrateDerivation {
+    pub identity: IdentityRecord,
+    pub selection: SelectionRecord,
+    pub bodies: Vec<BodyPlan>,
 }
 
 /// The crate's selection record (§2.4.2, W26): every body's
@@ -117,9 +142,10 @@ pub fn crate_selection(tcx: TyCtxt<'_>) -> Result<SelectionRecord, String> {
             Some(_) => continue,
         }
         let body = tcx.optimized_mir(*def);
-        let compile_id = crate::identity::body_identity(tcx, body);
+        let normalized = crate::identity::normalized_body(tcx, body);
+        let compile_id = crate::identity::compile_id_of_normalized(&normalized);
         let compile_key = compile_key(&compile_id, tier, target, panic, producer);
-        let (code_id, callees) = derive(tcx, body);
+        let (code_id, callees) = derive(tcx, body, &normalized);
         let did = def.to_def_id();
         identities.insert(def_key(did), code_id);
         edges.insert(def_key(did), callees);
@@ -151,6 +177,81 @@ pub fn crate_selection(tcx: TyCtxt<'_>) -> Result<SelectionRecord, String> {
     }
 
     Ok(SelectionRecord::new(bindings, entered, paths))
+}
+
+/// The fused session derivation (W121): one MIR walk produces the identity
+/// record, the selection record, and the per-body emit plan. The body's
+/// normalized stream is hashed once and its def-path spelling computed
+/// once — the separate [`crate_identity`], [`crate_selection`], and emit
+/// walks otherwise re-hashed every body up to four times per attempt.
+///
+/// # Errors
+///
+/// Returns the honest miss reason when the session's codegen settings have
+/// no plan-named key code (the same miss [`crate_selection`] answers).
+pub(crate) fn crate_derivation(tcx: TyCtxt<'_>) -> Result<CrateDerivation, String> {
+    let tier = tier_of(tcx);
+    let panic = panic_of(tcx)?;
+    let target = target_of(tcx)?;
+    let producer = producer_id();
+    let crate_name = tcx.crate_name(LOCAL_CRATE).to_string();
+
+    let mut bodies: Vec<LocalDefId> = tcx.mir_keys(()).iter().copied().collect();
+    bodies.sort_by_key(|def| def.local_def_index);
+    let mut compile_keys = Vec::with_capacity(bodies.len());
+    let mut bindings = Vec::with_capacity(bodies.len());
+    let mut paths = Vec::with_capacity(bodies.len());
+    let mut identities: BTreeMap<(u32, u32), CodeId> = BTreeMap::new();
+    let mut edges: BTreeMap<(u32, u32), Vec<DefId>> = BTreeMap::new();
+    let mut by_path: BTreeMap<String, DefId> = BTreeMap::new();
+    let mut plans = Vec::with_capacity(bodies.len());
+    for def in &bodies {
+        match tcx.hir_body_const_context(*def) {
+            None | Some(ConstContext::ConstFn) => {}
+            Some(_) => continue,
+        }
+        let body = tcx.optimized_mir(*def);
+        let normalized = crate::identity::normalized_body(tcx, body);
+        let compile_id = crate::identity::compile_id_of_normalized(&normalized);
+        let compile_key = compile_key(&compile_id, tier, target, panic, producer);
+        let (code_id, callees) = derive(tcx, body, &normalized);
+        let did = def.to_def_id();
+        let path = tcx.def_path_str(did);
+        let symbol =
+            crate::forge::symbol_of_path(&format!("{}::{path}", tcx.crate_name(did.krate)));
+        identities.insert(def_key(did), code_id);
+        edges.insert(def_key(did), callees);
+        bindings.push((compile_key, code_id));
+        by_path.insert(path.clone(), did);
+        paths.push((path, code_id));
+        compile_keys.push(compile_key);
+        plans.push(BodyPlan {
+            def: *def,
+            compile_id,
+            record_key: ingot_record_key(compile_key, symbol),
+            symbol,
+        });
+    }
+
+    let mut entered = Vec::new();
+    for item in tcx.hir_free_items() {
+        let Some(marker) = find_attr!(tcx.hir_attrs(item.hir_id()), RustcTestMarker(name) => name)
+        else {
+            continue;
+        };
+        let test = smelt_cas::test_key(&crate_name, marker.as_str());
+        let Some(&test_def) = by_path.get(marker.as_str()) else {
+            continue;
+        };
+        let codes = entered_closure(tcx, test_def, &identities, &edges);
+        entered.push((test, codes));
+    }
+
+    Ok(CrateDerivation {
+        identity: IdentityRecord::new(compile_keys),
+        selection: SelectionRecord::new(bindings, entered, paths),
+        bodies: plans,
+    })
 }
 
 /// The transitive entered-code set of `test`: the test body's `CodeId`
@@ -205,14 +306,16 @@ fn foreign_code_id(tcx: TyCtxt<'_>, def: DefId) -> Option<CodeId> {
 /// the `CodeId` domain label. The overflow bit is session-wide, so the
 /// session's resolved `-C overflow-checks` answer rides every body's
 /// identity identically.
-fn derive<'tcx>(tcx: TyCtxt<'tcx>, body: &'tcx mir::Body<'tcx>) -> (CodeId, Vec<DefId>) {
-    let mut normalized = Vec::new();
-    crate::identity::hash_body(&mut normalized, tcx, body);
+fn derive<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &'tcx mir::Body<'tcx>,
+    normalized: &[u8],
+) -> (CodeId, Vec<DefId>) {
     let reach = walk_reach(tcx, body);
 
     let mut stream = Vec::with_capacity(normalized.len() + 64);
     stream.push(b'C');
-    stream.extend_from_slice(&normalized);
+    stream.extend_from_slice(normalized);
     stream.push(u8::from(tcx.sess.overflow_checks()));
     for interface in &reach.interfaces {
         stream.extend_from_slice(interface.as_bytes());

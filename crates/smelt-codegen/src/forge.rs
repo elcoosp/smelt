@@ -392,6 +392,86 @@ pub fn crate_emit_with(
     })
 }
 
+/// The emit over a precomputed session derivation (W121): the body's
+/// compile identity, record key, and symbol ride in from the one fused
+/// MIR walk, so the retention walk performs no body hashing or symbol
+/// folding of its own — only the prior-record consult and the decode; the
+/// derived bodies (the dirty subgraph) lower from their MIR.
+///
+/// # Errors
+///
+/// The same contract as [`crate_emit_with`]: a retained record's decode or
+/// vouch failure, or the emit's refusal for a derived body.
+pub(crate) fn crate_emit_derived(
+    tcx: TyCtxt<'_>,
+    plans: &[crate::selection::BodyPlan],
+    prior: &dyn Fn(Key) -> Option<Vec<u8>>,
+) -> Result<CrateEmit, String> {
+    let tier = tier_of(tcx);
+    let target = target_of(tcx)?;
+    let panic = panic_of(tcx)?;
+    let producer = producer_id();
+    let retain = tier == Tier::Dev;
+
+    let mut lowered = Vec::with_capacity(plans.len());
+    let mut ingots: Vec<(Key, Ingot)> = Vec::with_capacity(plans.len());
+    let mut refused: Vec<BodyRefusal> = Vec::new();
+    let mut retained_count = 0u64;
+    let mut derived_count = 0u64;
+    let walk_started = std::time::Instant::now();
+    for plan in plans {
+        if retain && let Some(bytes) = prior(plan.record_key) {
+            let ingot = Ingot::from_bytes(&bytes)
+                .map_err(|error| format!("the retained ingot failed to decode: {error}"))?;
+            if Key::from_bytes(ingot.header().key) != plan.record_key {
+                return Err(format!(
+                    "the retained ingot's header does not vouch for its key (INV-01): {:?}",
+                    plan.record_key
+                ));
+            }
+            ingots.push((plan.record_key, ingot));
+            retained_count += 1;
+            continue;
+        }
+        let body = tcx.optimized_mir(plan.def);
+        match lower_body(tcx, plan.def, body) {
+            Ok(ssa) => {
+                lowered.push((plan.compile_id, ssa, plan.symbol, plan.record_key));
+                derived_count += 1;
+            }
+            Err(reason) => refused.push(BodyRefusal {
+                symbol: plan.symbol,
+                reason,
+            }),
+        }
+    }
+    smelt_cas::session_clock::note("retention_walk", walk_started);
+    let callees: std::collections::BTreeMap<u64, Body> = lowered
+        .iter()
+        .map(|(_, ssa, symbol, _)| (*symbol, ssa.clone()))
+        .collect();
+    let mut pass_counts = [0_u64; Pass::ORDER.len()];
+    for (compile_id, mut ssa, symbol, key) in lowered {
+        if tier == Tier::Release {
+            run_pass_pipeline(&mut ssa, &callees, &mut pass_counts)?;
+        }
+        let ingot = emit(&ssa, &compile_id, tier, symbol, target, panic, producer)
+            .map_err(|error| format!("the emit refused the body {symbol:#x}: {error}"))?;
+        ingots.push((key, ingot));
+    }
+    for (pass, count) in Pass::ORDER.into_iter().zip(pass_counts) {
+        smelt_cas::session_clock::note_count(pass_row(pass), count);
+    }
+    refused.sort_by_key(|body| body.symbol);
+    refused.dedup_by_key(|body| body.symbol);
+    Ok(CrateEmit {
+        ingots: CrateIngots::new(ingots),
+        refused,
+        retained: retained_count,
+        derived: derived_count,
+    })
+}
+
 /// The session-clock row a pass's site count rides: the plugin's report
 /// counts every pass in [`Pass::ORDER`] the same way, W88's constant
 /// folding included.
@@ -461,6 +541,14 @@ pub fn symbol_of(tcx: TyCtxt<'_>, def: rustc_span::def_id::DefId) -> u64 {
     } else {
         tcx.def_path_str(def)
     };
+    symbol_of_path(&qualified)
+}
+
+/// The stable symbol id of a crate-qualified def-path spelling (W121: the
+/// fused derivation computes the path once for the selection record and
+/// the symbol together).
+#[must_use]
+pub(crate) fn symbol_of_path(qualified: &str) -> u64 {
     let folded = Key::domain(SYMBOL_LABEL, &[qualified.as_bytes()]);
     let raw: [u8; 8] = folded
         .as_bytes()

@@ -1345,3 +1345,35 @@ resolves `<sysroot>/lib` directly from the rustup toolchain directory (via `RUST
 to the query only when the layout is not rustup's. Cold fresh-copy worker-spawn on the two-crate fixture dropped
 from ~59 ms to ~31–48 ms (warmer binary-cache runs; the remaining ~21 ms/worker is the sysroot dylib load in each
 fresh worker). Four unit tests pin the toolchain-dir selection.
+
+### W121 — CORPUS-50 covered warm-edit FE attempt: one store transaction + one MIR walk
+
+Profiled the covered leaf's warm FE attempt at CORPUS-50 through `xtask bounds --warm-edit --plugin
+--warm-resident --warm-crates 50 --warm-loc 10000 --warm-warmups 1 --warm-reps 3 --corpus CORPUS-50` with the
+session-clock phase rows. The leaf's ~3.3 s session wall decomposed as `fe_attempt` 1.40 s (rustc incremental
+load/typeck), `fe_evidence` 1.32 s — `identity_derive` 0.48 s, `selection_write` 0.25 s, `fallback_record`
+0.25 s, `prior_store_open` 0.23 s, `retention_walk` 0.04 s, `selection_derive` 0.06 s — and `finish_emit`
+0.56 s. Four-to-six whole-store opens of the ~92 MB `fallbacks.cas` (each a full file read + index rebuild)
+dominated the evidence span, and the identity/selection/emit paths each re-hashed every MIR body (up to four
+body walks per attempt).
+
+`smelt-codegen/src/handle.rs`: `SessionStore` opens the evidence store once and stages the identity, selection,
+fallback, ingot-set, and covered/mixed records; one locked commit+flush persists them all (the per-record
+`record_*` entry points stay for the env-edge and test callers). `selection.rs::crate_derivation` now performs
+ONE MIR walk that shares each body's normalized stream and def-path spelling across the identity record, the
+selection record, and the emit plan (`forge.rs::crate_emit_derived`), so the retention walk no longer re-hashes
+bodies.
+
+Measured on the device macOS arm64 host:
+
+- before: `p50 5,851,040 µs / p99 6,003,693 µs` (1 warmup + 3 reps, INV-04 1/50, 100 % Forge coverage,
+  `fe_evidence` 1,318,068 µs, `session_wall` 3,307,871 µs).
+- after the single-store-transaction change: `p50 3,537,176 µs` (1 warmup + 2 reps), `fe_evidence`
+  406,333–445,551 µs, `session_wall` 2,207,450–2,376,361 µs; the separate identity/selection/fallback/ingot
+  store opens collapse into the one `prior_store_open` (~250 ms).
+- the final fused-walk tree re-measured under heavy shared-host contention (load average 28–38): the absolute
+  wall is not comparable, but `fe_evidence` minus the contended store open was 0.22 s vs 1.08 s before the
+  change.
+
+Regression legs green: `m9_w55_covered_warm_load`, `m9_covered_unit_artifact`, `m9_w59_mixed_hot_tier`,
+`m2_gate_why`, and the codegen identity/selection/forge/mixed suites; fmt and clippy pedantic clean.

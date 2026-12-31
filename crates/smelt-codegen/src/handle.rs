@@ -166,6 +166,18 @@ fn commit_locked(
 ///
 /// Returns the store's failure, rendered with its context.
 pub fn record_fallback_at(store: &mut FileStore, crate_name: &str) -> Result<(), String> {
+    insert_fallback_at(store, crate_name)?;
+    store
+        .commit()
+        .map_err(|error| format!("the fallback record failed to commit: {error}"))?;
+    store
+        .flush()
+        .map_err(|error| format!("the fallback record failed to flush: {error}"))
+}
+
+/// Stage the fallback record and its running count without committing
+/// (W121's single-transaction session store).
+fn insert_fallback_at(store: &mut FileStore, crate_name: &str) -> Result<(), String> {
     let record = FallbackRecord { units: Vec::new() }
         .encode()
         .map_err(|error| format!("the fallback record failed to encode: {error}"))?;
@@ -176,13 +188,7 @@ pub fn record_fallback_at(store: &mut FileStore, crate_name: &str) -> Result<(),
             &record,
         )
         .map_err(|error| format!("the fallback record failed to insert: {error}"))?;
-    bump_count_at(store, &plugin_fallback_count_key(crate_name))?;
-    store
-        .commit()
-        .map_err(|error| format!("the fallback record failed to commit: {error}"))?;
-    store
-        .flush()
-        .map_err(|error| format!("the fallback record failed to flush: {error}"))
+    bump_count_at(store, &plugin_fallback_count_key(crate_name))
 }
 
 /// The env-edge wrapper the backend's `codegen_crate` calls: resolve
@@ -217,6 +223,22 @@ pub fn record_identity_at(
     crate_name: &str,
     record: &IdentityRecord,
 ) -> Result<(), String> {
+    insert_identity_at(store, crate_name, record)?;
+    store
+        .commit()
+        .map_err(|error| format!("the identity record failed to commit: {error}"))?;
+    store
+        .flush()
+        .map_err(|error| format!("the identity record failed to flush: {error}"))
+}
+
+/// Stage the identity record without committing (W121's single-transaction
+/// session store).
+fn insert_identity_at(
+    store: &mut FileStore,
+    crate_name: &str,
+    record: &IdentityRecord,
+) -> Result<(), String> {
     let encoded = record
         .encode()
         .map_err(|error| format!("the identity record failed to encode: {error}"))?;
@@ -226,13 +248,7 @@ pub fn record_identity_at(
             Tag::Identity.pack(false),
             &encoded,
         )
-        .map_err(|error| format!("the identity record failed to insert: {error}"))?;
-    store
-        .commit()
-        .map_err(|error| format!("the identity record failed to commit: {error}"))?;
-    store
-        .flush()
-        .map_err(|error| format!("the identity record failed to flush: {error}"))
+        .map_err(|error| format!("the identity record failed to insert: {error}"))
 }
 
 /// The env-edge wrapper the backend's `codegen_crate` calls: resolve
@@ -273,6 +289,23 @@ pub fn record_selection_at(
     record: &SelectionRecord,
     harness: bool,
 ) -> Result<(), String> {
+    insert_selection_at(store, crate_name, record, harness)?;
+    store
+        .commit()
+        .map_err(|error| format!("the selection record failed to commit: {error}"))?;
+    store
+        .flush()
+        .map_err(|error| format!("the selection record failed to flush: {error}"))
+}
+
+/// Stage the selection record without committing (W121's single-transaction
+/// session store).
+fn insert_selection_at(
+    store: &mut FileStore,
+    crate_name: &str,
+    record: &SelectionRecord,
+    harness: bool,
+) -> Result<(), String> {
     let encoded = record
         .encode()
         .map_err(|error| format!("the selection record failed to encode: {error}"))?;
@@ -283,13 +316,7 @@ pub fn record_selection_at(
     };
     store
         .insert(key, Tag::Selection.pack(false), &encoded)
-        .map_err(|error| format!("the selection record failed to insert: {error}"))?;
-    store
-        .commit()
-        .map_err(|error| format!("the selection record failed to commit: {error}"))?;
-    store
-        .flush()
-        .map_err(|error| format!("the selection record failed to flush: {error}"))
+        .map_err(|error| format!("the selection record failed to insert: {error}"))
 }
 
 /// The env-edge wrapper the backend's `codegen_crate` calls: resolve
@@ -374,6 +401,22 @@ pub fn record_ingots_at(
     crate_name: &str,
     ingots: &CrateIngots,
 ) -> Result<(), String> {
+    insert_ingots_at(store, crate_name, ingots)?;
+    store
+        .commit()
+        .map_err(|error| format!("the ingot records failed to commit: {error}"))?;
+    store
+        .flush()
+        .map_err(|error| format!("the ingot records failed to flush: {error}"))
+}
+
+/// Stage the ingot records, the crate's index, and the emit counter without
+/// committing (W121's single-transaction session store).
+fn insert_ingots_at(
+    store: &mut FileStore,
+    crate_name: &str,
+    ingots: &CrateIngots,
+) -> Result<(), String> {
     for (key, ingot) in ingots.ingots() {
         store
             .insert(*key, Tag::Ingot.pack(false), &ingot.to_bytes())
@@ -390,13 +433,7 @@ pub fn record_ingots_at(
             &encoded,
         )
         .map_err(|error| format!("the ingot index failed to insert: {error}"))?;
-    bump_count_at(store, &crate_ingot_write_count_key(crate_name))?;
-    store
-        .commit()
-        .map_err(|error| format!("the ingot records failed to commit: {error}"))?;
-    store
-        .flush()
-        .map_err(|error| format!("the ingot records failed to flush: {error}"))
+    bump_count_at(store, &crate_ingot_write_count_key(crate_name))
 }
 
 /// The env-edge wrapper the backend's `codegen_crate` calls: resolve
@@ -454,6 +491,160 @@ pub fn prior_ingot_store() -> Result<Option<FileStore>, String> {
     opened
 }
 
+/// The per-session evidence store (W121): ONE open serves the retention's
+/// prior reads and every record the attempt writes — identity, selection,
+/// fallback, ingot set, and covered/mixed emit — landed in one locked
+/// commit+flush. The W55 warm cycle measured each record path opening the
+/// whole ~93 MB records store (full file read + index rebuild) and the six
+/// opens per leaf attempt were ~45 % of its FE evidence span; the prior
+/// read view is the same store's, and the final `FileStore::flush` adopts
+/// any concurrent writer's tail before the delta lands (§2.2.1), so the
+/// single transaction keeps the cross-process merge the per-record
+/// `CommitLock` gave.
+pub struct SessionStore {
+    path: PathBuf,
+    store: FileStore,
+}
+
+impl SessionStore {
+    /// Open the session's evidence store when the coordinator named one:
+    /// the same torn-file retry the prior-store read used, one
+    /// `prior_store_open` clock row. `Ok(None)` when `SMELT_FALLBACKS` is
+    /// unset; the caller then falls back to the per-record env edge.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's failure rendered with its context.
+    pub fn open() -> Result<Option<Self>, String> {
+        let Some(path) = fallbacks_path() else {
+            return Ok(None);
+        };
+        let open_started = std::time::Instant::now();
+        let opened = (|| {
+            for attempt in 0..=2 {
+                match FileStore::open(path) {
+                    Ok(store) => {
+                        return Ok(Some(Self {
+                            path: path.clone(),
+                            store,
+                        }));
+                    }
+                    Err(Error::Torn) if attempt < 2 => {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            20 * u64::try_from(attempt + 1).unwrap_or(1),
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(format!("the evidence store failed to open: {error}"));
+                    }
+                }
+            }
+            Ok(None)
+        })();
+        smelt_cas::session_clock::note("prior_store_open", open_started);
+        opened
+    }
+
+    /// The prior emit's bytes at `key` through this session's one view.
+    #[must_use]
+    pub fn prior(&self, key: &Key) -> Option<Vec<u8>> {
+        self.store
+            .get(key)
+            .ok()
+            .flatten()
+            .map(|(_tag, bytes)| bytes)
+    }
+
+    /// Stage the crate's identity record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the encode or insert failure.
+    pub fn insert_identity(
+        &mut self,
+        crate_name: &str,
+        record: &IdentityRecord,
+    ) -> Result<(), String> {
+        insert_identity_at(&mut self.store, crate_name, record)
+    }
+
+    /// Stage the crate's selection record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the encode or insert failure.
+    pub fn insert_selection(
+        &mut self,
+        crate_name: &str,
+        record: &SelectionRecord,
+        harness: bool,
+    ) -> Result<(), String> {
+        insert_selection_at(&mut self.store, crate_name, record, harness)
+    }
+
+    /// Stage the crate's fallback record and its running count.
+    ///
+    /// # Errors
+    ///
+    /// Returns the encode or insert failure.
+    pub fn insert_fallback(&mut self, crate_name: &str) -> Result<(), String> {
+        insert_fallback_at(&mut self.store, crate_name)
+    }
+
+    /// Stage the crate's ingot set, its index, and the emit counter.
+    ///
+    /// # Errors
+    ///
+    /// Returns the encode or insert failure.
+    pub fn insert_ingots(&mut self, crate_name: &str, ingots: &CrateIngots) -> Result<(), String> {
+        insert_ingots_at(&mut self.store, crate_name, ingots)
+    }
+
+    /// Stage the crate's covered-emit record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the encode or insert failure.
+    pub fn insert_covered_emit(
+        &mut self,
+        crate_name: &str,
+        record: &IdentityRecord,
+    ) -> Result<(), String> {
+        insert_covered_emit_at(&mut self.store, crate_name, record)
+    }
+
+    /// Stage the crate's mixed-emit record and its running count.
+    ///
+    /// # Errors
+    ///
+    /// Returns the encode or insert failure.
+    pub fn insert_mixed_emit(
+        &mut self,
+        crate_name: &str,
+        record: &MixedEmitRecord,
+    ) -> Result<(), String> {
+        insert_mixed_emit_at(&mut self.store, crate_name, record)
+    }
+
+    /// Land every staged record of the session in ONE locked commit+flush:
+    /// the cross-process `CommitLock` serializes against a concurrent
+    /// session's transaction, and the flush adopts the concurrent tail
+    /// before appending this session's delta (§2.2.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns the lock, commit, or flush failure.
+    pub fn commit(&mut self) -> Result<(), String> {
+        let _lock = CommitLock::acquire(&self.path)?;
+        self.store
+            .commit()
+            .map_err(|error| format!("the session records failed to commit: {error}"))?;
+        self.store
+            .flush()
+            .map_err(|error| format!("the session records failed to flush: {error}"))
+    }
+}
+
 /// Write the crate's covered-emit record (§5 W46's coverage telemetry)
 /// into `store`: the 32-byte content key of the identity derivation this
 /// attempt's full-coverage ingot index belongs to, under
@@ -472,6 +663,22 @@ pub fn record_covered_emit_at(
     crate_name: &str,
     record: &IdentityRecord,
 ) -> Result<(), String> {
+    insert_covered_emit_at(store, crate_name, record)?;
+    store
+        .commit()
+        .map_err(|error| format!("the covered-emit record failed to commit: {error}"))?;
+    store
+        .flush()
+        .map_err(|error| format!("the covered-emit record failed to flush: {error}"))
+}
+
+/// Stage the covered-emit record without committing (W121's
+/// single-transaction session store).
+fn insert_covered_emit_at(
+    store: &mut FileStore,
+    crate_name: &str,
+    record: &IdentityRecord,
+) -> Result<(), String> {
     let encoded = record
         .encode()
         .map_err(|error| format!("the identity record failed to encode: {error}"))?;
@@ -482,13 +689,7 @@ pub fn record_covered_emit_at(
             Tag::CoveredEmit.pack(false),
             identity_key.as_bytes(),
         )
-        .map_err(|error| format!("the covered-emit record failed to insert: {error}"))?;
-    store
-        .commit()
-        .map_err(|error| format!("the covered-emit record failed to commit: {error}"))?;
-    store
-        .flush()
-        .map_err(|error| format!("the covered-emit record failed to flush: {error}"))
+        .map_err(|error| format!("the covered-emit record failed to insert: {error}"))
 }
 
 /// The env-edge wrapper the backend's `codegen_crate` calls: resolve
@@ -526,6 +727,22 @@ pub fn record_mixed_emit_at(
     crate_name: &str,
     record: &MixedEmitRecord,
 ) -> Result<(), String> {
+    insert_mixed_emit_at(store, crate_name, record)?;
+    store
+        .commit()
+        .map_err(|error| format!("the mixed-emit record failed to commit: {error}"))?;
+    store
+        .flush()
+        .map_err(|error| format!("the mixed-emit record failed to flush: {error}"))
+}
+
+/// Stage the mixed-emit record and its running count without committing
+/// (W121's single-transaction session store).
+fn insert_mixed_emit_at(
+    store: &mut FileStore,
+    crate_name: &str,
+    record: &MixedEmitRecord,
+) -> Result<(), String> {
     let encoded = record
         .encode()
         .map_err(|error| format!("the mixed-emit record failed to encode: {error}"))?;
@@ -536,13 +753,7 @@ pub fn record_mixed_emit_at(
             &encoded,
         )
         .map_err(|error| format!("the mixed-emit record failed to insert: {error}"))?;
-    bump_count_at(store, &mixed_emit_count_key(crate_name))?;
-    store
-        .commit()
-        .map_err(|error| format!("the mixed-emit record failed to commit: {error}"))?;
-    store
-        .flush()
-        .map_err(|error| format!("the mixed-emit record failed to flush: {error}"))
+    bump_count_at(store, &mixed_emit_count_key(crate_name))
 }
 
 /// The env-edge wrapper the backend's `codegen_crate` calls: resolve
