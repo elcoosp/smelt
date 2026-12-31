@@ -247,7 +247,8 @@ impl FileStore {
         expand: &ExpandRoots,
     ) -> Result<crate::gc::Collection, Error> {
         let _lock = StoreLock::hold(&self.path)?;
-        if let Some(tip) = committed_tip(&self.path)? {
+        if let Some(mut tip) = committed_tip(&self.path)? {
+            tip.ensure_live()?;
             merge_tip(&mut self.engine, &tip);
         }
         let mut keep = std::collections::BTreeSet::new();
@@ -304,7 +305,8 @@ impl FileStore {
         let Some((slot0, slot1)) = read_slots(&self.path)? else {
             // The slot region is absent: the file is not a store this
             // writer can bound — the whole-file merge path decides.
-            if let Some(tip) = committed_tip(&self.path)? {
+            if let Some(mut tip) = committed_tip(&self.path)? {
+                tip.ensure_live()?;
                 merge_tip(&mut self.engine, &tip);
             }
             self.persisted_len = None;

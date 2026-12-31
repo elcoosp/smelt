@@ -64,11 +64,14 @@ jobs:
       - name: tests
         # Several acceptance tests pin process-global env (CARGO_HOME) for
         # an in-process build and document a single-threaded-per-binary
-        # contract; the harness default runs them in parallel.
+        # contract; the harness default runs them in parallel. The shard
+        # runner builds every test binary once and runs independent
+        # binaries concurrently (2 shards by default, RUST_TEST_THREADS=1
+        # per binary), preserving that per-binary isolation.
         timeout-minutes: 60
         env:
           RUST_TEST_THREADS: 1
-        run: cargo test --workspace --all-features
+        run: python3 scripts/test-shards.py
       - name: benches
         timeout-minutes: 45
         run: cargo test --workspace --benches --all-features
