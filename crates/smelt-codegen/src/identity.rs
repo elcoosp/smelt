@@ -186,14 +186,32 @@ fn usize_field(out: &mut Vec<u8>, value: usize) {
 pub(crate) struct Shapes {
     visiting: Vec<rustc_span::def_id::DefId>,
     depth: usize,
+    nodes: usize,
 }
+
+/// The per-body type-shape walk's node budget: a deterministic cap so a
+/// recursive or densely shared type graph cannot expand without bound.
+/// Past the budget every further shape folds to the marker, keeping the
+/// derivation finite and content-addressed.
+const TYPE_NODE_BUDGET: usize = 65_536;
 
 impl Shapes {
     pub(crate) fn new() -> Self {
         Self {
             visiting: Vec::new(),
             depth: 0,
+            nodes: 0,
         }
+    }
+
+    /// Account for one type node in this body's shape walk; `false` means
+    /// the budget is exhausted and the caller hashes the marker instead.
+    fn allow_type(&mut self) -> bool {
+        if self.nodes >= TYPE_NODE_BUDGET {
+            return false;
+        }
+        self.nodes += 1;
+        true
     }
 
     /// Enter `def`'s shape; `false` means the walk already carries it (or
@@ -1049,6 +1067,10 @@ pub(crate) fn hash_ty<'tcx>(
     shapes: &mut Shapes,
 ) {
     use rustc_middle::ty::TyKind;
+    if !shapes.allow_type() {
+        tag(out, b'~');
+        return;
+    }
     // The pinned nightly's `Ty::kind()` hands out `&TyKind`; the shape
     // helpers take the primitive kinds by value, so the bindings deref.
     match ty.kind() {
@@ -1228,9 +1250,24 @@ pub(crate) fn hash_generic_args<'tcx>(
 fn hash_def_shape(out: &mut Vec<u8>, def: rustc_span::def_id::DefId, shapes: &mut Shapes) -> bool {
     if shapes.enter(def) {
         tag(out, b'D');
+        shapes.leave();
         true
     } else {
         tag(out, b'~');
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Shapes, TYPE_NODE_BUDGET};
+
+    #[test]
+    fn the_type_shape_walk_has_a_finite_node_budget() {
+        let mut shapes = Shapes::new();
+        for _ in 0..TYPE_NODE_BUDGET {
+            assert!(shapes.allow_type());
+        }
+        assert!(!shapes.allow_type(), "the walk stops at the budget");
     }
 }
