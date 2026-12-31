@@ -81,23 +81,41 @@ def build_test_binaries(cargo):
     return binaries
 
 
-def toolchain_bin(name):
-    """The concrete toolchain binary, matching what `cargo test` exports."""
+def toolchain_bin(name, repo):
+    """The concrete toolchain binary, matching what `cargo test` exports.
+
+    `rustup which` ignores rust-toolchain.toml, so resolve the active
+    toolchain explicitly (the repo's pinned nightly) before asking rustup
+    for its binary.
+    """
     rustup = shutil.which("rustup")
     if rustup:
-        resolved = subprocess.run(
-            [rustup, "which", name], capture_output=True, text=True, check=False
+        active = subprocess.run(
+            [rustup, "show", "active-toolchain"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        if resolved.returncode == 0:
-            return resolved.stdout.strip()
+        if active.returncode == 0 and active.stdout.strip():
+            toolchain = active.stdout.split()[0]
+            resolved = subprocess.run(
+                [rustup, "which", "--toolchain", toolchain, name],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if resolved.returncode == 0:
+                return resolved.stdout.strip()
     return shutil.which(name) or name
 
 
 def main():
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     os.chdir(repo)
-    cargo = toolchain_bin("cargo")
-    rustc = toolchain_bin("rustc")
+    cargo = toolchain_bin("cargo", repo)
+    rustc = toolchain_bin("rustc", repo)
     sysroot = subprocess.check_output([rustc, "--print", "sysroot"], text=True).strip()
 
     started = time.time()
