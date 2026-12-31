@@ -1437,3 +1437,41 @@ nested unwind through a forged frame aborted on x86-64); `smelt test` no longer 
 non-leaf bodies. `m9_w123_casts` (4) and `m9_w123_sar_encodings` (4) pin the new
 lowerings and encodings; the W53 test-path and W58 mixed-link suites stay green and
 the W53 bound-body count returns to 5. Full CI green on both lanes.
+### W124 — Covered warm-edit second cut: lazy evidence-store open
+
+Profiled the CORPUS-50 plugin resident warm-edit row with the xtask bounds protocol
+and the session-clock rows on the current tree. The leaf's per-cycle wall decomposed
+into the rustc session (`fe_attempt` 3.11–3.28 s; `fe_evidence` 0.51–1.61 s, of which
+`prior_store_open` 0.39–0.70 s) plus three full opens of the ~93 MB evidence store
+per cycle: the coordinator's `evidence_open` (0.67–1.14 s), the plugin's own store
+open, and the worker's post-abort `fallback_recorded` probe (0.33–1.04 s). The opens
+were expensive because `Engine::from_backing` eagerly CRC-verified every record and
+copied the whole live set into its `BTreeMap` before the session did anything: a
+standalone 93 MB `FileStore::open` measured 820–1,862 ms in the dev profile, while the
+chain-index walk itself is ~12 ms.
+
+`smelt-cas/src/engine.rs`: `Engine` now reopens with an empty lazy live set
+(`live_loaded`), populating it only on the whole-set paths (`ensure_live` for
+compaction/collection and the rare whole-file merge) and answering the
+unchanged-insert guard through the verified chain lookup (`Engine::get`, which
+re-verifies each record's CRC and content address at serve time). `adopt_appended`
+leaves the lazy set untouched; `filemap.rs` materializes the tip before `merge_tip`.
+Byte layout and serialization are unchanged.
+
+Measured on the device macOS arm64 host with the same command
+(`xtask bounds --warm-edit --plugin --warm-resident --warm-crates 50 --warm-loc 10000
+--warm-warmups 1 --warm-reps 2 --corpus CORPUS-50`; the after run hit heavy shared-host
+contention — `content_hash` 0.57 s → 6.8 s, `reuse_gate` 0.45 s → 6.1 s — so the
+absolute walls are not comparable):
+
+- before: plugin p50 7,093,744 µs; `prior_store_open` 385,818–699,928 µs,
+  `evidence_open` 666,626–1,139,539 µs; standalone store open 820–1,862 ms.
+- after: `prior_store_open` 19,881–38,255 µs, `evidence_open` 18,209–19,886 µs;
+  standalone store open 41 ms. The worker's fallback probe rides the same open.
+
+Regression legs green (`RUST_TEST_THREADS=1`): `smelt-cas --tests`, `smelt-codegen
+--lib`, the W51/W53/W54/W55/W56/W57/W65/W123 codegen differentials, `m2_identity`,
+`m5_selection`, `m9_w58_mixed_backend`, `smelt --test m9_w53_test_path_panic` (W118
+arm64 differentials), `xtask --test m9_plugin_warm_speed` (4/4), `m9_warm_path_reuse`
++ `m8_warm_edit_scale` (12 passed, 1 ignored); fmt and clippy pedantic clean; a unit
+test pins the lazy reopen across unchanged inserts and collection.
